@@ -408,7 +408,10 @@ def clump_template(code, P, planes, nfaces, max_spheres=40, coverage=0.975, res=
     return np.array(cen), np.array(rad)
 
 
-def dem_template(code, P, planes, nfaces, max_spheres=256):
+CONTAIN_SPACING = 0.4      # bead spacing of a rod's containing chain, in radii (dem_template contain=True)
+
+
+def dem_template(code, P, planes, nfaces, max_spheres=256, contain=False):
     """Spheres whose union is the particle, for the particle dynamics: its
     lubrication and contacts act between them (multi-sphere particles).
 
@@ -420,7 +423,10 @@ def dem_template(code, P, planes, nfaces, max_spheres=256):
     would take more than max_spheres the lattice widens, up to touching
     beads two radii apart. A cuboid's lattice reaches its edges exactly;
     other shapes take the deepest point of every lattice cell of their
-    middle region, with the depth there as the radius."""
+    middle region, with the depth there as the radius.
+
+    contain (the packing of a structure, 5.13.0): a rod (cylinder longer than wide) as a chain that holds the whole
+    rod - rims and faces included - so that two rods whose chains do not overlap do not overlap either."""
     if code == 0:
         return np.zeros((1, 3)), np.array([P[0]])
     hx, hy, hz = local_half_extents(code, P, planes, nfaces)
@@ -453,6 +459,18 @@ def dem_template(code, P, planes, nfaces, max_spheres=256):
         pts = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
         if code == 2 and P[1] < P[0]:
             pts = pts[pts[:, 0] ** 2 + pts[:, 1] ** 2 <= (P[0] - r) ** 2 + 1e-12 * r * r]
+        if code == 2 and P[1] >= P[0] and contain:
+            # a chain that holds the whole rod (5.13.0, for packing): beads from end face to end face, spacing
+            # 0.4 r, radius sqrt(r^2 + (s/2)^2) - the chain through the middle (one radius apart, ending a radius short
+            # of the faces) left the rims of the flat ends and the waists between its beads uncovered, the exact
+            # rods overlapped there after the packing, and the overlap repair shrank them: random fibres 1 x 6 um
+            # (length log-normal) reached 27.3 / 31.2 vol% of 30 / 40, 60 / 88 % of them shrunk; with this chain
+            # 29.98 / 39.97 vol%, none shrunk
+            sp_ = CONTAIN_SPACING * r
+            m = int(math.ceil(2.0 * P[1] / sp_)) + 1
+            zs = np.linspace(-P[1], P[1], m)
+            sp_ = zs[1] - zs[0] if m > 1 else 0.0
+            return np.column_stack([np.zeros(m), np.zeros(m), zs]), np.full(m, math.sqrt(r * r + 0.25 * sp_ * sp_))
         return pts, np.full(len(pts), r)
     # any other flat or slender shape: the deepest point of every lattice cell
     from scipy import ndimage

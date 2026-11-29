@@ -434,8 +434,8 @@ def plan(phases, rve=None, props=None, limits=None):
                            "note": "Random sequential addition may not reach this fraction. "
                                    "Aligned orientation or permitted overlap should be considered."})
 
-    mem = memory_estimate(N, props, nz=Nz, elastic=rve.get("elastic_method", "fans"),
-                          thermal=rve.get("thermal_method", "tet"), cond=rve.get("cond_method", "fv"))
+    mem = memory_estimate(N, props, nz=Nz, elastic=rve.get("elastic_method", "tet"),
+                          thermal=rve.get("thermal_method", "tet"), cond=rve.get("cond_method", "tet"))
     # Once the ceilings are raised or switched off, the grid is no longer what
     # stops a run - memory is. So it is reported in the same place and with the
     # actual number, which leaves the decision with whoever knows the machine
@@ -485,9 +485,9 @@ def image_plan(rve, props, q):
     h = float(im["h_um"])
     n = nx * ny * nz
     # an image has no particle shapes: its conduction stays on the voxels (a particle list is meshed)
-    mem = memory_estimate(1, props, nz=n, elastic=rve.get("elastic_method", "fans"),
+    mem = memory_estimate(1, props, nz=n, elastic=rve.get("elastic_method", "tet"),
                           thermal=rve.get("thermal_method", "tet") if im.get("kind") == "particles" else "fv",
-                          cond=rve.get("cond_method", "fv"))
+                          cond=rve.get("cond_method", "tet"))
     if props & {"grains", "viscosity"} and im.get("kind") != "particles":
         # its particles separated (grains.separate): about 100 bytes per voxel of the image at the peak, measured
         mem["particle separation (image)"] = n * 100 / 1e9
@@ -537,7 +537,11 @@ FANS_BYTES = 300
 PUMA_ELASTIC_BYTES = 3 * 24 * 8 * 4 + 240
 
 
-TET_ELASTIC_BYTES = 19000     # body-fitted tetrahedral elasticity, lattice mesh of a dense packing (4.9 GB at 64^3)
+# body-fitted tetrahedral elasticity (the default since 5.13.0): the peak commit of a run, 10 um alumina spheres
+# 55 vol% in epoxy on voxels of 0.6 um, 2026-11-28: 1.23 / 2.70 / 5.03 GB at 48^3 / 64^3 / 80^3 with the Jacobi-smoothed
+# multigrid on its own block matrices (2.09 / 4.78 / 9.22 GB with the energy-smoothed one and CSR copies of 5.10-5.12)
+TET_ELASTIC_BYTES = 9800
+TET_ELASTIC_BASE_GB = 0.2
 # body-fitted tetrahedral conduction (the thermal conductivity by default since 5.12.0): about 10 tetrahedra per voxel.
 # The peak commit of a run (psutil peak_pagefile), 10 um alumina spheres in epoxy on voxels of 0.6 um, 2026-11-28:
 # 55 vol% 1.38 / 3.85 / 8.90 GB at 64^3 / 96^3 / 128^3, 40 vol% 1.11 / 3.39 / 7.83 GB - about 4.1 and 3.6 kB per
@@ -570,8 +574,9 @@ def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv")
         # the mesh is made of the particles (an image or a network stays on the voxels: an upper bound there)
         out["conduction (tetrahedral FEM)"] = TET_COND_BASE_GB + n * TET_COND_BYTES / 1e9
     if props & {"cte", "elastic"}:
-        lab = "thermo-elasticity (FANS)" if elastic_bytes(elastic) == FANS_BYTES else "thermo-elasticity (PuMA FE)"
-        out[lab] = n * elastic_bytes(elastic) / 1e9
+        lab = {"tet": "thermo-elasticity (tetrahedral FEM)", "puma": "thermo-elasticity (PuMA FE)"}.get(
+            elastic, "thermo-elasticity (FANS)")
+        out[lab] = n * elastic_bytes(elastic) / 1e9 + (TET_ELASTIC_BASE_GB if elastic == "tet" else 0.0)
     if props & {"permeability", "acoustics"}:
         out["Stokes flow (PuMA FE)"] = n * 4 * 24 * 8 * 3 / 1e9
     if props & {"porosimetry", "pore_network", "morphology", "grains"}:

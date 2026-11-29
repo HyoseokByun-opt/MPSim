@@ -6,12 +6,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.12.0-0b62c4" alt="version 5.12.0">
+  <img src="https://img.shields.io/badge/version-5.13.0-0b62c4" alt="version 5.13.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
   <a href="https://doi.org/10.5281/zenodo.23120194"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.23120194.svg" alt="DOI 10.5281/zenodo.23120194"></a>
-  <img src="https://img.shields.io/badge/self--test-117%20checks-2da44e" alt="117 self-test checks">
+  <img src="https://img.shields.io/badge/self--test-128%20checks-2da44e" alt="128 self-test checks">
   <a href="#documentation"><img src="https://img.shields.io/badge/user%20guide-EN%20%7C%20KO-8250df" alt="user guide in English and Korean"></a>
 </p>
 
@@ -131,21 +131,36 @@ The main capabilities are listed below.
   to solve can be replaced by small ones solved again with new arrangements until the 95 % interval of every mean is
   within a target (a statistical RVE after the same paper), and the random seed is a DOE factor.
 - **Thin films.** Periodic in x and y, with the real film thickness in z and every particle inside the film.
-- **Finite elements on a mesh fitted to the particles (5.9.0, 5.10.0).** The conduction-type properties and, since 5.10.0,
-  the stiffness and thermal expansion can be solved on a tetrahedral mesh that follows the particles' exact surfaces
-  instead of the voxels - no staircase, and a film of matrix between two particles thinner than a voxel carried at its
-  width - with linear elements that give FEniCSx's values to twelve digits on the same mesh. The mesh is the lattice of
+- **Finite elements on a mesh fitted to the particles (5.9.0, 5.10.0; the default since 5.12.0 / 5.13.0).** The
+  conduction-type properties and the stiffness and thermal expansion are solved on a tetrahedral mesh that follows the
+  particles' exact surfaces instead of the voxels - no staircase, and a film of matrix between two particles thinner than
+  a voxel carried at its width - with linear elements that give FEniCSx's values to twelve digits on the same mesh. The mesh is the lattice of
   the voxel corners or an octree graded by the particles' sizes; the multigrid solve runs on all cores; every FEM result
   is drawn in 3D on the mesh itself, the voxel solver's beside it.
-- **Conduction.** Thermal, electrical, dielectric and magnetic conduction with a periodic finite-volume solver
-  (multi-core, FFT-preconditioned; its operator is NASA PuMA's finite-volume operator, with periodic instead of fixed
-  faces) and, alternatively, the finite elements of NASA PuMA. Interfacial thermal resistance
+- **Conduction.** Thermal, electrical, dielectric and magnetic conduction on the fitted mesh (the default), with a
+  periodic finite-volume solver on the voxels (multi-core, FFT-preconditioned; its operator is NASA PuMA's
+  finite-volume operator, with periodic instead of fixed faces) and the finite elements of NASA PuMA as alternatives.
+  The **contacts between particles** (5.13.0) are taken from the particles' exact shapes and from the contacts of a cured
+  composite - the closest pairs, Z = Z<sub>max</sub> φ / φ<sub>m</sub> per particle (Bueche 1972, Janzen 1975; φ<sub>m</sub>
+  the filler's maximum packing, Z<sub>max</sub> its contacts per particle, 6 for spheres and about 10 for elongated or flat
+  particles after Donev et al. 2004; the network at the 1.5 contacts per particle Gurland measured) - not from the grid:
+  on the voxels the same silver packing conducts 8.9·10<sup>5</sup>, 1.0·10<sup>5</sup> or 10<sup>-12</sup> S/m on three
+  grids. The contacts form among the conductive fillers (metals, carbon), which flocculate in the uncured resin - the
+  case the model was derived and measured for; the other fillers keep the arrangement as drawn, as their measured moduli
+  require (glass spheres in a cast epoxy, Smith 1976: measured 7.94 GPa, 8.15 as drawn, 10.9 with contacts among them),
+  unless every filler is chosen (a pressed or sintered powder). One network serves every property on the FEM: each
+  contact is a spot with Holm's constriction and the contact resistance (R<sub>c,e</sub>, R<sub>c</sub>) in series for
+  the conduction properties, Hertz-Mindlin springs for the elasticity, and the gap the structure has drawn closed
+  through the matrix film around it (Batchelor and O'Brien 1977): spheres drawn 50 nm apart and taken as touching
+  conduct heat within 3.5 % and carry load within 1.3 % of the same spheres drawn touching. A periodic array, a
+  particle list or an image keeps the contacts it has. Interfacial thermal resistance
   between filler and matrix and at filler-filler contacts is applied on the voxel faces. Anisotropic fillers (for
   example h-BN platelets) carry their conductivity tensor rotated with each particle.
-- **Mechanics.** Stiffness, engineering constants and the thermal-expansion tensor from FANS, the periodic voxel finite
-  elements of NASA PuMA solved with an FFT preconditioner whose iteration count does not grow with the grid (seven load
-  cases on 96³ voxels in 49 s, 11 times faster than MINRES on the same discretisation), optionally above the glass
-  transition. A mechanical test in tension or compression, controlled by displacement, strain, force or pressure on a
+- **Mechanics.** Stiffness, engineering constants and the thermal-expansion tensor on the fitted mesh (the default
+  since 5.13.0: within −7 to +5 % of Smith's measured moduli of glass-filled epoxy, where voxel elements of the same grid
+  are 15 to 35 % high) or with FANS, the periodic voxel finite elements of NASA PuMA solved with an FFT preconditioner
+  whose iteration count does not grow with the grid (seven load cases on 96³ voxels in 49 s, 11 times faster than
+  MINRES on the same discretisation), optionally above the glass transition. A mechanical test in tension or compression, controlled by displacement, strain, force or pressure on a
   specimen of given length and area, with free or confined sides, gives the force-displacement line, the apparent
   modulus and Poisson's ratio, the stress and strain fields in the RVE and the load at which the matrix reaches its
   strength.
@@ -217,18 +232,18 @@ of the user guide describes the workspace in detail; chapter 33 is a tutorial fo
 
 | Group | Analysis | Solver | Main results |
 |---|---|---|---|
-| Conduction | Thermal conductivity | Body-fitted tetrahedral FE (default since 5.12.0, with interface and contact resistances), periodic FV, NASA PuMA FE | k tensor, directional k(n), diffusivity, area-specific resistance, bounds and mean-field models |
-| | Electrical conductivity | Periodic FV (default), body-fitted tetrahedral FE, NASA PuMA FE | σ tensor, resistivity, sheet resistance, percolation |
+| Conduction | Thermal conductivity | Body-fitted tetrahedral FE (default since 5.12.0, with interface and contact resistances and, since 5.13.0, the contacts between particles of a cured composite), periodic FV, NASA PuMA FE | k tensor, directional k(n), diffusivity, area-specific resistance, bounds and mean-field models |
+| | Electrical conductivity | Body-fitted tetrahedral FE with the contacts of a cured composite (default since 5.13.0), periodic FV, NASA PuMA FE | σ tensor, resistivity, sheet resistance, percolation, contacts per particle |
 | Electromagnetics | Permittivity and loss | as the electrical conductivity | Dk tensor, Df, local field enhancement per region |
 | | Magnetic permeability | as the electrical conductivity | μr tensor |
 | | EMI shielding | Complex homogenisation → scikit-rf; openEMS FDTD check | SE(f) with reflection, absorption and multiple-reflection terms, validity limits |
-| Mechanics | Elasticity and thermal expansion | FANS voxel FE (default), body-fitted tetrahedral FE, NASA PuMA FE | C\*, S\*, E, G, ν, Hill moduli, anisotropy index, α tensor, thermal stress per region; optionally α2 and E above Tg |
-| | Mechanical test (tension or compression) | Effective stiffness + one FANS solve at the test load | Force-displacement line, apparent modulus, Poisson's ratio or lateral stress, von Mises and axial stress and strain fields, load at the matrix strength |
+| Mechanics | Elasticity and thermal expansion | Body-fitted tetrahedral FE with the contacts between particles (default since 5.13.0), FANS voxel FE, NASA PuMA FE | C\*, S\*, E, G, ν, Hill moduli, anisotropy index, α tensor, thermal stress per region; optionally α2 and E above Tg |
+| | Mechanical test (tension or compression) | Effective stiffness + one solve at the test load with the elasticity's method | Force-displacement line, apparent modulus, Poisson's ratio or lateral stress, von Mises and axial stress and strain fields, load at the matrix strength |
 | Multiphysics | Thermal stress and warpage (thin film) | Film FV heat flow → FANS voxel FE with a thermal eigenstrain per voxel → laminate theory | Temperature field, curvature and warpage, in-plane stress through the film, largest principal and peeling stress per region, substrate stress |
 | | Joule heating (thin film) | Film FV potential and heat solved in turn with σ(T) | Voltage, peak and face temperatures per step, runaway estimate, current-density and Joule-heat fields |
 | | Cure during the compression | Kamal–Sourour + Castro–Macosko in the 3D compression | Conversion, viscosity, stress and temperature against time, gel stop |
 | Rheology | Viscosity and flowability | FANS creeping flow; particle dynamics (lubrication DEM); Krieger–Dougherty with Farr–Groot φm | Relative viscosity, flow curve, φm, underfill filling time, settling, local shear-rate field |
-| Reliability | Moisture uptake and swelling | Periodic FV on the water activity; FANS eigenstrain | D_eff tensor, saturated uptake, uptake curve, swelling strain and CME |
+| Reliability | Moisture uptake and swelling | Periodic FV on the water activity; swelling eigenstrain with the elasticity's method | D_eff tensor, saturated uptake, uptake curve, swelling strain and CME |
 | Porous media | Permeability | NASA PuMA Stokes FE | K tensor, Kozeny–Carman constant, hydraulic tortuosity |
 | | Filtration efficiency | Particle tracking in the Stokes field | Efficiency per particle size, most penetrating size, quality factor |
 | | Diffusion and tortuosity | NASA PuMA | τ, D_eff/D₀, formation factor, MacMullin number, Knudsen and Bosanquet diffusivities |
@@ -337,8 +352,9 @@ diffusivity is 0.400 mm²/s.
 
 ### Thermal expansion and stiffness
 
-The effective stiffness tensor and the thermal-expansion tensor are obtained with FANS from six unit strains and a
-uniform temperature change. The render shows the von Mises stress for a temperature rise of 100 K with the RVE held at
+The effective stiffness tensor and the thermal-expansion tensor are obtained from six unit strains and a uniform
+temperature change - here with FANS on the 240³ voxels of this structure (5.10.2; the FEM, the default since 5.13.0,
+would need about 140 GB there). The render shows the von Mises stress for a temperature rise of 100 K with the RVE held at
 its size.
 
 <p align="center">
@@ -427,8 +443,9 @@ y held (a closed mould), on 60³ voxels in four steps of the three-dimensional r
 
 A voxel solver sees a particle as the voxels whose centres it holds: its surface is a staircase, and two particles
 conduct into each other wherever two of their voxels touch. *Finite elements on a tetrahedral mesh fitted to the
-particles (FEM)* - the default for the thermal conductivity since 5.12.0, at every filler content, and a choice for the
-electrical conductivity, the permittivity and the permeability (*Simulation → Solver settings*) - solves the problem on a
+particles (FEM)* - the default for the thermal conductivity since 5.12.0, at every filler content, and for the
+elasticity and the electrical conductivity, the permittivity and the permeability since 5.13.0 (*Simulation → Solver
+settings*) - solves the problem on a
 tetrahedral mesh that follows the particles' exact surfaces instead: the lattice of the voxel
 corners is cut into tetrahedra, every tetrahedron is cut where it crosses a particle (bisection on the exact shape), and a
 film of matrix between two particles that is thinner than a voxel is carried as an interface element of its width
@@ -686,7 +703,7 @@ in epoxy", about 13 min for the study with the thermal conductivity on the tetra
 
 ## Verification
 
-`5_SELF_TEST.bat` solves **124 problems with known solutions** (79 in the quick set) and compares the results with the
+`5_SELF_TEST.bat` solves **128 problems with known solutions** (79 in the quick set) and compares the results with the
 reference values. A selection:
 
 | Check | Reference | Result |
@@ -695,6 +712,8 @@ reference values. A selection:
 | Interfacial thermal resistance | Hasselman–Johnson | within 0.26 % |
 | Interfacial resistance on the tetrahedral FEM (one sphere, R_int on its true surface) | Hasselman–Johnson | within 0.09 % |
 | Films on the FEM: two slabs with 50 nm films, thermal R_c and electrical contacts | exact series sum | within 0.6 % (thermal, R_c 0 to 10⁻⁶ m²K/W), 2.5 % (electrical contacts) |
+| Electrical contacts on the FEM: touching silver spheres, 2 × 2 × 2 simple cubic cell | exact resistance between two spots on a sphere (Legendre series); the network of contact resistances | +1.6 / +0.9 % on 20 / 40 cells; −0.01 % with R_c,e |
+| Contacts between particles for every property: spheres drawn 50 nm apart, all six neighbours as contacts | the same spheres drawn touching (the mesh's own films) | thermal −3.0 % (alumina), −3.5 % (iron); stiffness −1.3 % |
 | Simple cubic sphere array, extrapolated from 256³ | converged reference | 64³: FV +0.7 %, FE +4.0 % |
 | Built-in periodic FV against PuMA's FV, same field on a three-phase grid | PuMA's operator | equal to 2e-16 |
 | Multi-core PuMA Stokes flow and tortuosity | PuMA's single-threaded path | K within 4e-10, τ within 1e-15 |
@@ -765,7 +784,7 @@ reference values. A selection:
 | Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%) | Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% | [2] | 7.4 / 31.9 / 145.0 | friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9 |
 | Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), 8.85 ppm/K (+8 %, voxel elements); FEM 9.23 ppm/K (+12 %) |
 | mmWave substrate · PTFE + fused silica 60 wt% | Permittivity of PTFE with 60 wt% silica | [5] | Dk 2.9 | Dk 3.01 (+3.8 %) |
-| Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 5.97 (−20 %; spheres, where the printed core's particles touch and align; see the preset) |
+| Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 8.52 (+14 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.12, −32 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset) |
 
 Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the default friction 0.25 with it; that evaluation kept only μ1 of the contact term of their eq. (8). Against the law as printed no single friction coefficient follows it over the three loadings (guide 13.3); the default is still 0.25 - fit it to a measured viscosity where there is one.
 
@@ -849,9 +868,10 @@ package.
 | Browser | Chrome or Edge (WebGL 2) | same |
 
 The RVE grid limit is 500³ by default and can be changed per server. The planner estimates the peak memory of each
-solver before the run and warns with the estimate instead of refusing. Estimates per voxel: conduction about 230 bytes
-(500³ ≈ 29 GB); elasticity about 300 bytes with FANS, the default (240³ measured at 3 GB, 500³ ≈ 38 GB) and 2.5 kB
-with PuMA FE; Stokes flow about 2.3 kB.
+solver before the run and warns with the estimate instead of refusing. Estimates per voxel: conduction on the FEM
+(the default) about 4.3 kB (128³ ≈ 9 GB), on the voxels about 230 bytes (500³ ≈ 29 GB); elasticity on the FEM (the
+default since 5.13.0) about 10 kB (64³ 2.7 GB, 80³ 5.0 GB measured), with FANS about 300 bytes (240³ measured at 3 GB,
+500³ ≈ 38 GB) and 2.5 kB with PuMA FE; Stokes flow about 2.3 kB.
 
 ## Installation
 

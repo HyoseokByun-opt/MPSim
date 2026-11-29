@@ -15,6 +15,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -324,6 +325,180 @@ def _sc_cell(d, overlap_frac, h_frac_shift, permitted=False):
          for i in range(2) for j in range(2) for k in range(2)]
     ph = [dict(_hand_phase("sphere", {"d": d}), overlap=bool(permitted))]
     return ph, _hand_particles(ph, c, [np.eye(3)] * 8, [0] * 8, L), L
+
+
+def _spots_on_sphere(R, a):
+    """sigma x the resistance between two equipotential spots of radius a at the poles of a sphere of radius R: the
+    uniform-flux spots by their Legendre series (exact), less the half-space difference of the two spot
+    conditions, 2 (8/(3 pi^2) - 1/4) / a."""
+    th = math.asin(a / R)
+    xa = math.cos(th)
+    A = 2 * math.pi * R * R * (1 - xa)
+    nmax = int(400 / th)
+    P = np.zeros(nmax + 2)
+    P[0], P[1] = 1.0, xa
+    for n in range(1, nmax + 1):
+        P[n + 1] = ((2 * n + 1) * xa * P[n] - n * P[n - 1]) / (n + 1)
+    phi = 0.0
+    for n in range(1, nmax + 1, 2):
+        dd = P[n - 1] - P[n + 1]
+        phi += (R * dd / A / n) * (2 * math.pi * R * R / A) * dd / (2 * n + 1)
+    return 2 * phi - 2 * (8 / (3 * math.pi ** 2) - 0.25) / a
+
+
+@check("Electrical contacts on the FEM (5.13.0): touching silver spheres on a 2 x 2 x 2 simple cubic cell (a particle "
+       "list off the lattice) against the exact resistance between two spots on a sphere (Legendre series), on 20 and 40 "
+       "cells across the cell; with a contact resistance R_c,e the network of resistances exactly; the contact elements "
+       "carried in the load and the mean flux", quick=False)
+def t_e_contacts_sc():
+    from mpsim import pipeline as PL
+    from mpsim import particle_input as PI
+    d, sig, t0 = 5.0, 6.3e7, 0.005
+    a = math.sqrt(2 * (d / 4) * t0)                                  # um, the spot of two touching spheres
+    out = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        rows = ["X,Y,Z,Diameter,Phase"] + [f"{2.637 + 5 * i},{2.637 + 5 * j},{2.637 + 5 * k},{d},Ag"
+                                         for i in range(2) for j in range(2) for k in range(2)]
+        open(os.path.join(td, "sc.csv"), "w").write("\n".join(rows) + "\n")
+        meta = PI.store(os.path.join(td, "store"), [(os.path.join(td, "sc.csv"), "sc.csv")])
+        for N, rce in ((20, 0.0), (40, 0.0), (40, 1e-12)):
+            f = {"name": "sc8", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+                 "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": 10.0 / N, "box": [10, 10, 10],
+                                  "classes": [{"key": meta["phases"][0]["key"], "material_id": "ag",
+                                               **({"rc_elec": rce} if rce > 0 else {})}]},
+                 "rve": {"quality": "standard"}, "analyses": {"electrical": True},
+                 "options": {"directions": "z", "cond_method": "tet", "particle_contacts": "touching"}}
+            run = os.path.join(td, f"r{N}_{rce:g}")
+            PL.run(f, run, log=lambda *x: None)
+            r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+            s_ = float(r["properties"]["electrical"]["diag"][2])
+            # per column of the cell two contacts in 10 um; each a sphere's spot-to-spot resistance
+            rs = _spots_on_sphere(d / 2, a) / (sig * 1e-6) if rce == 0 else (
+                1 / (2 * sig * a * 1e-6) + rce / (math.pi * (a * 1e-6) ** 2))
+            ref = 1.0 / (rs * d * 1e-6)
+            dev = s_ / ref - 1.0
+            out.append((N, rce, s_, ref, dev))
+            expect(abs(dev) < (0.03 if rce == 0 else 0.01), f"{N} cells, R_c,e {rce:g}: {s_:.4g} against {ref:.4g} S/m")
+    return "; ".join(f"{N} cells{', R_c,e ' + format(rce, 'g') if rce else ''}: {s_:.4g} against {ref:.4g} S/m "
+                     f"({100 * dev:+.1f} %)" for N, rce, s_, ref, dev in out)
+
+
+@check("Electrical contacts on the FEM (5.13.0): silver spheres 5 um at 45 vol% in epoxy - the structure as drawn has "
+       "almost no pairs closer than the thinnest film and no path across the cell; Auto takes Z = 6 phi / phi_m contacts "
+       "per particle, the network crosses the cell, and the conductivity moves less than 5 % from 36 to 54 cells across",
+       quick=False)
+def t_e_contacts_auto():
+    from mpsim import pipeline as PL
+    res = {}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        for N, rule in ((36, "touching"), (36, "auto"), (54, "auto")):
+            f = {"name": "ag", "matrix": {"material_id": "epoxy"},
+                 "phases": [{"material_id": "ag", "shape": "sphere", "size": {"d": 5, "unit": "um"},
+                             "fraction": {"value": 45, "basis": "vol"}}],
+                 "rve": {"auto": False, "L_um": 22.5, "voxel_um": 22.5 / N, "quality": "standard", "seed": 3},
+                 "analyses": {"electrical": True}, "options": {"directions": "z", "cond_method": "tet", "particle_contacts": rule}}
+            lines = []
+            run = os.path.join(td, f"{rule}_{N}")
+            PL.run(f, run, log=lambda *x: lines.append(" ".join(map(str, x))))
+            r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+            ln = next(l for l in lines if "electrical contacts:" in l)
+            z = float(re.search(r"\(Z = ([0-9.]+)", ln).group(1))
+            res[(N, rule)] = (float(r["properties"]["electrical"]["diag"][2]), z, "along no axis" not in ln)
+    st, za, sa = res[(36, "touching")], res[(36, "auto")], res[(54, "auto")]
+    expect(st[1] < 0.5 and not st[2], f"as drawn: Z {st[1]}, crosses {st[2]}")
+    expect(st[0] < 1e-6, f"as drawn the packing conducts {st[0]:.3g} S/m")
+    expect(3.5 < za[1] < 5.0 and za[2], f"Auto: Z {za[1]}, crosses {za[2]}")
+    expect(abs(sa[0] / za[0] - 1) < 0.05, f"Auto {za[0]:.4g} (36) against {sa[0]:.4g} (54) S/m")
+    return (f"as drawn Z {st[1]:.2f}, {st[0]:.2g} S/m; Auto Z {za[1]:.2f}, {za[0]:.4g} S/m at 36 cells, {sa[0]:.4g} at 54 "
+            f"({100 * (sa[0] / za[0] - 1):+.1f} %)")
+
+
+@check("Electrical contacts on the FEM (5.13.0): carbonyl iron 35 vol% whose overlap is permitted (the guide's example C2) - "
+       "the pairs the mesh joins count as contacts and are part of the network, which crosses the cell; drawn as a dispersion "
+       "(only the pairs touching) 30 vol% stays an insulator, and EMI then follows the voxels' spectrum", quick=False)
+def t_e_contacts_joined():
+    from mpsim import pipeline as PL
+    out = {}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        for tag, frac, ov, rule in (("joined", 35, True, "auto"), ("drawn", 30, False, "touching")):
+            f = {"name": tag, "matrix": {"material_id": "epoxy"},
+                 "phases": [{"material_id": "carbonyl_iron", "shape": "sphere", "size": {"d": 3, "unit": "um"},
+                             "fraction": {"value": frac, "basis": "vol"}, **({"overlap": True} if ov else {})}],
+                 "rve": {"auto": False, "L_um": 15, "voxel_um": 0.4, "auto_enlarge": False, "quality": "fast"},
+                 "analyses": {"electrical": True}, "options": {"directions": "z", "particle_contacts": rule}}
+            lines = []
+            run = os.path.join(td, tag)
+            PL.run(f, run, log=lambda *x: lines.append(" ".join(map(str, x))))
+            r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+            ln = next(l for l in lines if "electrical contacts:" in l)
+            j = re.search(r"([0-9,]+) pairs joined", ln)
+            out[tag] = (float(r["properties"]["electrical"]["diag"][2]), int(j.group(1).replace(",", "")) if j else 0,
+                        "along no axis" not in ln)
+    sj, jn, wj = out["joined"]
+    sd, _, wd = out["drawn"]
+    expect(jn > 0 and wj and sj > 1e3, f"overlap permitted: {jn} joined pairs, crosses {wj}, {sj:.3g} S/m")
+    expect(not wd and sd < 1e-6, f"as drawn: crosses {wd}, {sd:.3g} S/m")
+    return f"overlap permitted: {jn} pairs joined by the mesh, {sj:.3g} S/m; as drawn 30 vol%: {sd:.2g} S/m"
+
+
+def _sc8_run(td, tag, cell, rule, mat, an, N, matrix_over=None, cset=None):
+    """A 2 x 2 x 2 simple cubic cell of spheres of 5 um (a particle list off the lattice) in epoxy: the result's
+    property dict and the log."""
+    from mpsim import pipeline as PL
+    from mpsim import particle_input as PI
+    from mpsim import materials as M
+    rows = ["X,Y,Z,Diameter,Phase"] + [f"{0.5274 * cell + cell * i},{0.5274 * cell + cell * j},{0.5274 * cell + cell * k},5,P"
+                                     for i in range(2) for j in range(2) for k in range(2)]
+    csv = os.path.join(td, f"{tag}.csv")
+    open(csv, "w").write("\n".join(rows) + "\n")
+    meta = PI.store(os.path.join(td, f"store_{tag}"), [(csv, f"{tag}.csv")])
+    mtx = {"material_id": "epoxy"}
+    if matrix_over:
+        mtx["props"] = dict(M.library_by_id()["epoxy"]["props"], **matrix_over)
+    f = {"name": tag, "source": "particle_list", "matrix": mtx,
+         "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": 2 * cell / N, "box": [2 * cell] * 3,
+                          "classes": [{"key": meta["phases"][0]["key"], "material_id": mat}]},
+         "rve": {"quality": "standard"}, "analyses": {an: True},
+         "options": {"directions": "z" if an != "cte" else "xyz", "thermal_method": "tet", "cond_method": "tet",
+                     "elastic_method": "tet", "particle_contacts": rule, **({"contact_set": cset} if cset else {})}}
+    run = os.path.join(td, tag)
+    lines = []
+    PL.run(f, run, log=lambda *x: lines.append(" ".join(map(str, x))))
+    r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+    return r["properties"]["thermal" if an == "thermal" else "cte"], lines
+
+
+@check("Contacts between particles for every property on the FEM (5.13.0): spheres drawn 50 nm apart on a 2 x 2 x 2 "
+       "simple cubic cell, all six neighbours taken as contacts, conduct heat (iron; alumina with Every filler) and carry "
+       "load (alumina in a soft matrix) within 5 % of the same spheres drawn touching - the drawn gap closed through the "
+       "matrix film around the spot as the mesh's own films close it - where without contacts they give a fraction; an "
+       "insulating filler by default keeps its arrangement as drawn",
+       quick=False)
+def t_contacts_all_properties():
+    out = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        for mat, cs in (("al2o3", "all"), ("carbonyl_iron", None)):
+            vt, _ = _sc8_run(td, f"t_{mat}", 5.0, "touching", mat, "thermal", 40, cset=cs)
+            vg, _ = _sc8_run(td, f"g_{mat}", 5.05, "touching", mat, "thermal", 40, cset=cs)
+            vc, ln = _sc8_run(td, f"c_{mat}", 5.05, "6", mat, "thermal", 40, cset=cs)
+            kt, kg, kc = (5.0 * vt["diag"][2], 5.05 * vg["diag"][2], 5.05 * vc["diag"][2])
+            expect(any("24 contacts among 8 " in l for l in ln), f"{mat}: the network has not 24 contacts")
+            expect(abs(kc / kt - 1) < 0.05, f"{mat}: closed {kc:.4g} against touching {kt:.4g} (k x cell)")
+            expect(kg < 0.6 * kt, f"{mat}: apart {kg:.4g} against touching {kt:.4g}")
+            out.append(f"{mat} k x cell: touching {kt:.4g}, apart {kg:.4g}, closed {kc:.4g} ({100 * (kc / kt - 1):+.1f} %)")
+        # an insulating filler by default keeps its arrangement as drawn: no contact elements
+        vd, ln = _sc8_run(td, "d_al2o3", 5.05, "6", "al2o3", "thermal", 40)
+        expect(abs(5.05 * vd["diag"][2] / (5.05 * _sc8_run(td, "g2", 5.05, "touching", "al2o3", "thermal", 40)[0]["diag"][2]) - 1)
+               < 1e-6 and not any("contact elements" in l for l in ln), "alumina by default: contact elements were made")
+        soft = {"E": 0.03, "nu": 0.45}
+        ct = 5.0 * _sc8_run(td, "et", 5.0, "touching", "al2o3", "cte", 40, soft, cset="all")[0]["C"][2][2]
+        cg = 5.05 * _sc8_run(td, "eg", 5.05, "touching", "al2o3", "cte", 40, soft, cset="all")[0]["C"][2][2]
+        cc = 5.05 * _sc8_run(td, "ec", 5.05, "6", "al2o3", "cte", 40, soft, cset="all")[0]["C"][2][2]
+        expect(abs(cc / ct - 1) < 0.05, f"elastic: closed {cc:.4g} against touching {ct:.4g} (C33 x cell)")
+        expect(cg < 0.3 * ct, f"elastic: apart {cg:.4g} against touching {ct:.4g}")
+        out.append(f"alumina in a soft matrix C33 x cell: touching {ct:.4g}, apart {cg:.4g}, closed {cc:.4g} "
+                   f"({100 * (cc / ct - 1):+.1f} %)")
+    return "; ".join(out)
 
 
 @check("Tetrahedral FE, films against the exact series sum: two slab particles stacked in z with films of 50 nm between "
@@ -1292,7 +1467,7 @@ def t_rc_elec():
         for rc_ in (0.0, 1e-13):
             form = {"name": "paste", "matrix": {"material_id": "epoxy"},
                     "phases": [{"material_id": "cu", "name": "Cu", "shape": "sphere", "size": {"d": 4, "unit": "um"},
-                                "fraction": {"value": 40, "basis": "vol"}, "overlap": True, "rc_elec": rc_}],
+                                "fraction": {"value": 40, "basis": "vol"}, "rc_elec": rc_}],
                     "rve": {"auto": False, "L_um": 16, "voxel_um": 0.5, "auto_enlarge": False, "seed": 1},
                     "analyses": {"electrical": True}, "options": {"directions": "x"}}
             o_ = os.path.join(d, str(rc_))
@@ -1300,8 +1475,8 @@ def t_rc_elec():
             res = json.load(open(os.path.join(o_, "result.json"), encoding="utf-8"))
             out[rc_] = res["properties"]["electrical"]["diag"][0]
     expect(out[1e-13] < 0.7 * out[0.0], f"paste: {out[0.0]:.4g} S/m without, {out[1e-13]:.4g} with 1e-13 ohm m^2")
-    return (f"pair values; contact plane exact; overlapping Cu spheres 40 vol% {out[0.0]:.3g} S/m, with 1e-13 ohm m^2 "
-            f"on their contacts {out[1e-13]:.3g}")
+    return (f"pair values; contact plane exact; Cu spheres 40 vol% (FEM, Auto contacts) {out[0.0]:.3g} S/m, with "
+            f"1e-13 ohm m^2 on their contacts {out[1e-13]:.3g}")
 
 
 @check("Contact faces per pair of fillers: counted across faces and the periodic boundary")
@@ -4121,9 +4296,9 @@ def t_stop_at_gate():
            "analyses": {"thermal": True, "electrical": True, "dielectric": True, "cte": True},
            # the gate, not the solver, is tested: FV keeps A's solves short (the FEM, thermal's default since
            # 5.12.0, takes A past the wait below)
-           "options": {"directions": "xyz", "thermal_method": "fv"}}
+           "options": {"directions": "xyz", "thermal_method": "fv", "cond_method": "fv", "elastic_method": "fans"}}
     small = dict(big, name="selftest gate B", rve=dict(big["rve"], L_um=16), analyses={"thermal": True},
-                 options={"directions": "z", "thermal_method": "fv"})
+                 options={"directions": "z", "thermal_method": "fv", "cond_method": "fv", "elastic_method": "fans"})
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         # 1 GB to solve each, 1.5 GB for both: B builds its structure beside
         # A's solves, then waits at the gate

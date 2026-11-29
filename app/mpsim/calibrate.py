@@ -586,7 +586,7 @@ def _prepare(job, base, unknowns, out_dir, limits, log, should_stop):
         need = {PROPERTIES[m["property"]].get("key") or "cte"}
         if PROPERTIES[m["property"]]["solver"] == "elastic":
             need = {"cte"}
-        plan = R.plan(PL._plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), elastic_method=spec["options"]["elastic_method"], thermal_method=spec["options"].get("thermal_method", "tet"), cond_method=spec["options"].get("cond_method", "fv")), need,
+        plan = R.plan(PL._plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), elastic_method=spec["options"]["elastic_method"], thermal_method=spec["options"].get("thermal_method", "tet"), cond_method=spec["options"].get("cond_method", "tet")), need,
                       limits or {})
         film = bool(plan.get("film"))
         plan["skin"] = PL.film_skin(spec, plan) if film else None
@@ -618,12 +618,19 @@ def _prepare(job, base, unknowns, out_dir, limits, log, should_stop):
         labels, area_ratio, _ = PL.build_labels(spec, gen_labels, ginfo, plan["h_um"])
         cmask = ginfo.pop("contact_mask", None)
         vf = np.bincount(labels.ravel(), minlength=len(spec["labels"])) / labels.size
-        # a thermal conductivity is solved as the run solves it: the body-fitted tetrahedral FEM by default (5.12.0)
+        # every property is solved as the run solves it: the body-fitted tetrahedral FEM by default for the thermal
+        # conductivity (5.12.0), the permittivity, the electrical conductivity and the elasticity (5.13.0), with the
+        # run's contacts between particles - a value fitted on another solver would mean something else there
         tet = None
-        if m["property"] == "k" and PL.thermal_backend(spec, "puma").partition("+")[0] == "tet":
+        prop = m["property"]
+        solver_ = PROPERTIES[prop]["solver"]
+        want = (PL.thermal_backend(spec, "puma").partition("+")[0] == "tet" if prop == "k" else
+                PL.cond_backend(spec, "puma").partition("+")[0] == "tet" if solver_ == "cond" else
+                spec["options"].get("elastic_method", "tet") == "tet" and not film if solver_ == "elastic" else False)
+        if want:
             from .solvers import tetfem as TF
             why = TF.supported(spec, ginfo, spec["labels"])
-            if why is None and any(M.k_axes(t["props"]) for t in spec["labels"]):
+            if why is None and prop == "k" and any(M.k_axes(t["props"]) for t in spec["labels"]):
                 why = "anisotropic materials"
             if why is None:
                 # the particle-matrix interfaces split for every phase whose R_int is fitted or set
@@ -636,10 +643,10 @@ def _prepare(job, base, unknowns, out_dir, limits, log, should_stop):
                 tet = {"geo": {"ginfo": ginfo, "gen_phases": gen_phases, "N": plan["N"],
                                "nz": int(plan["Nz"]) if film else None, "table": spec["labels"]}, "split": split}
             else:
-                log(f"   sample {i+1}: the thermal conductivity on the voxels ({why})")
+                log(f"   sample {i+1}: the {PROPERTIES[prop]['label'].lower()} on the voxels ({why})")
         log(f"   sample {i+1} ({m.get('label') or 'measurement ' + str(i + 1)}): grid {plan['N']}³, voxel "
             f"{plan['h_um']:.4g} µm, " + ", ".join(f"{t['name']} {100 * v:.1f}%" for t, v in zip(spec["labels"], vf))
-            + (" · thermal conductivity by the body-fitted tetrahedral FEM" if tet else ""))
+            + (f" · {PROPERTIES[prop]['label'].lower()} by the body-fitted tetrahedral FEM" if tet else ""))
         samples.append({"i": i, "m": m, "form": form, "spec": spec, "plan": plan, "labels": labels,
                         "lab_path": None, "cmask": cmask, "cm_path": None, "area_ratio": area_ratio,
                         "vf": vf.tolist(), "film": film, "theory_ok": _theory_k(spec) is not None, "tet": tet})
@@ -669,8 +676,14 @@ def _tet_value(sample, theta_form, tol, should_stop, log):
                                        film=bool(sample["film"]))
         key = tuple(np.asarray(v_used, float).tolist())
         if system is None or key != sys_key:
-            # the contrast policy may cap a value in one direction and not in another
-            system, sys_key = TF.assemble(tt["mesh"], v_used, r_int=r_int, r_c=r_c), key
+            # the contrast policy may cap a value in one direction and not in another; the contacts between
+            # particles as the run has them (the network once per sample, its elements per parameter set)
+            lk = None
+            net = PL.contact_network(spec, tt["geo"], tt["mesh"], sample["labels"], log)
+            if len(net["sel"]):
+                cl = PL.conduction_contact_links(spec, net, tt["mesh"], tt["geo"], "thermal", v_used, r_c=r_c)
+                lk = cl["links"] if cl["n"] else None
+            system, sys_key = TF.assemble(tt["mesh"], v_used, r_int=r_int, r_c=r_c, links=lk), key
         out.append(float(TF.conductivity(tt["mesh"], v_used, di, tol=tol, should_stop=should_stop,
                                          system=system)["k_eff"]))
     return float(np.mean(out))
@@ -788,7 +801,26 @@ def _cond_tasks(sample, theta_form, tol, pool, tag):
     return tasks
 
 
-def _elastic_value(sample, theta_form, tol, should_stop):
+def _tet_cond_value(sample, theta_form, tol, should_stop, log):
+    """The permittivity or the electrical conductivity of one sample at one parameter set on its tetrahedral mesh
+    (made once, kept in the sample), as the run solves it - its contacts between particles and their contrast
+    policy (pipeline._cond_solve): the mean over its directions."""
+    m = sample["m"]
+    prop = m["property"]
+    spec = S.normalize(theta_form)
+    spec["options"]["directions"] = "".join(_dirs(m))
+    tt = sample["tet"]
+    vals = np.array(S.label_values(spec["labels"], prop), float)
+    quiet = (lambda *a, **k: None) if tt.get("logged") else log
+    out = PL._cond_solve(PROPERTIES[prop]["key"], sample["labels"], vals, spec, sample["plan"]["h_um"], "puma",
+                         PL.Progress(lambda *a, **k: None, 1.0), quiet, lambda *a, **k: None, should_stop, None, False,
+                         geo=tt["geo"])
+    tt["logged"] = True
+    T = np.asarray(out["tensor"], float)
+    return float(np.mean([T["xyz".index(d), "xyz".index(d)] for d in _dirs(m)]))
+
+
+def _elastic_value(sample, theta_form, tol, should_stop, log=None):
     from .solvers import elastic as EL
     from .solvers import fans as FA
     m = sample["m"]
@@ -797,7 +829,19 @@ def _elastic_value(sample, theta_form, tol, should_stop):
     E = S.label_values(table, "E")
     nu = S.label_values(table, "nu")
     al = S.label_values(table, "alpha")
-    r = FA.homogenize(sample["labels"], E, nu, al, tol=tol, should_stop=should_stop)
+    tt = sample.get("tet")
+    if tt is not None:
+        # the body-fitted tetrahedral FEM of the run (5.13.0) with its contacts between particles; the mesh once
+        from .solvers import tetelast as TE
+        lg = log if (log is not None and not tt.get("logged")) else (lambda *a, **k: None)
+        if tt.get("mesh") is None:
+            tt["mesh"] = PL._tet_build(tt["geo"], spec, sample["plan"]["h_um"], lg)
+        ef = PL.elastic_links_for(spec, tt["geo"], tt["mesh"], sample["labels"], lg)
+        tt["logged"] = True
+        r = TE.homogenize(tt["mesh"], E, nu, al, tol=tol, should_stop=should_stop,
+                          links=ef(E, nu) if ef is not None else None)
+    else:
+        r = FA.homogenize(sample["labels"], E, nu, al, tol=tol, should_stop=should_stop)
     d = m.get("direction") or "iso"
     if m["property"] == "E":
         c = EL.engineering_constants(np.asarray(r["C"], float))
@@ -819,7 +863,8 @@ def _evaluate(samples, form_of, U, unknowns, tol, pool, should_stop, log, event,
             solver = PROPERTIES[s["m"]["property"]]["solver"]
             if solver == "cond" and s.get("tet"):
                 # the tetrahedral FEM in this process (its multigrid uses the cores)
-                Y[a, s["i"]] = _tet_value(s, f, tol, should_stop, log)
+                Y[a, s["i"]] = (_tet_value(s, f, tol, should_stop, log) if s["m"]["property"] == "k" else
+                                _tet_cond_value(s, f, tol, should_stop, log))
             elif solver == "cond":
                 for t in _cond_tasks(s, f, tol, pool, f"{tag} {a + 1}"):
                     jobs.append(t)
@@ -845,7 +890,7 @@ def _evaluate(samples, form_of, U, unknowns, tol, pool, should_stop, log, event,
                     log(f"   {tag} {a + 1}: sample {s['i'] + 1} jammed at these values (bound layer too thick for "
                         f"its spheres) - not run, ruled out")
             else:
-                Y[a, s["i"]] = _elastic_value(s, f, tol, should_stop)
+                Y[a, s["i"]] = _elastic_value(s, f, tol, should_stop, log)
     if jobs:
         def on_done(res, n_done, n_all):
             event("progress", detail=f"{tag}: {n_done}/{n_all} solves",

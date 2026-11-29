@@ -778,6 +778,13 @@ def _separate_overlaps(oa, ob, de, gedge, film, centers, Lg, gper, cos_min=0.2, 
     else:
         gedge[e] = gedge[e] + dp[inv][sel] / cos[sel]
     film[e] = 1
+    # a pair that only touches (no depth to undo: drawn exactly at contact) is met through the thinnest film too,
+    # not through a vertex the two share (5.13.0): up to 5.12 such a pair conducted metal to metal over a
+    # lattice cell, the area set by the grid
+    rest = pp[film[pp] == 0]
+    if len(rest):
+        film[rest] = 1
+        gedge[rest] = np.maximum(gedge[rest], 0.0)
     return int(np.count_nonzero(dp > 0.0))
 
 
@@ -1088,7 +1095,7 @@ def _tet_fields(tets, points, kt, u, per, L, G, val):
         val[t, 0], val[t, 1], val[t, 2], val[t, 3] = kt[t] * gx, kt[t] * gy, kt[t] * gz, um + xc
 
 
-def assemble(mesh, vals, r_int=None, r_c=None, contact=None):
+def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None):
     """The stiffness matrix (CSR), the load of a unit gradient along each axis, the mesh volume, and a dict the
     solver keeps its multigrid in (one set-up for all directions).
 
@@ -1102,7 +1109,11 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None):
     film the way phonons do: a film between two particles that touch (drawn touching or overlapping, its width the
     thinnest film t0) is a metallic contact - it conducts as the less conductive of the two particles over its
     width, in series with rc where set - while a wider film stays resin (insulating for a metal in epoxy). Only
-    pairs of particles whose rc entry is not negative are contacts (the matrix is never one)."""
+    pairs of particles whose rc entry is not negative are contacts (the matrix is never one).
+
+    links (5.13.0, the contacts between particles of contacts.py, for any conduction property): (vertex a, vertex b,
+    conductance in the stiffness' units, value x um) - the contacts taken from the particles' exact shapes; with
+    them the electrical films all stay resin (no metallic contact by a lattice edge)."""
     tets, points = mesh["tets"], mesh["points"]
     nv = len(points)
     kt = np.asarray(vals, float)[mesh["mat"]]
@@ -1138,6 +1149,8 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None):
             a_ = np.asarray(mesh["spring_a"], float)
             gm = a_ / np.maximum(np.asarray(sw, float), 1e-300)             # the film's width, µm (as for R_c above)
             touch = (rcm >= 0) & (lab[:, 0] > 0) & (lab[:, 1] > 0) & (gm <= float(contact["touch_um"]))
+            if links is not None:
+                touch[:] = False
             mesh["n_contact_springs"] = int(np.count_nonzero(touch))
             if np.any(touch):
                 kp = np.minimum(kv[lab[:, 0]], kv[lab[:, 1]])
@@ -1148,6 +1161,23 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None):
         a, b = sp[:, 0], sp[:, 1]
         K = K + sparse.coo_matrix((np.concatenate([c, c, -c, -c]),
                                    (np.concatenate([a, b, a, b]), np.concatenate([a, b, b, a]))), shape=(nv, nv)).tocsr()
+    extra = {}
+    if links is not None and len(links[0]):
+        la, lb, lg = links[0], links[1], np.asarray(links[2], float)
+        K = K + sparse.coo_matrix((np.concatenate([lg, lg, -lg, -lg]),
+                                   (np.concatenate([la, lb, la, lb]), np.concatenate([la, lb, lb, la]))),
+                                  shape=(nv, nv)).tocsr()
+        # a contact joins vertices micrometres apart: the macroscopic gradient drives it over their distance
+        # (T = G.x + u: the energy g (u_b - u_a + G.dx)^2 adds g dx to the load), and its current is part of the
+        # mean flux (conductivity()) - a film spring's vertices lie a film's width apart, where this is nil
+        dx = np.asarray(points, float)[lb] - np.asarray(points, float)[la]
+        Lp = np.asarray(mesh["L"], float)
+        for ax in range(3):
+            if mesh["per"][ax]:
+                dx[:, ax] -= Lp[ax] * np.round(dx[:, ax] / Lp[ax])
+        np.add.at(F, la, lg[:, None] * dx)
+        np.add.at(F, lb, -lg[:, None] * dx)
+        extra["links"] = (la, lb, lg, dx)
     ifc = mesh.get("iface")
     if ifc is not None and len(ifc):
         if r_int is None:
@@ -1158,7 +1188,7 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None):
         a, b = ifc[:, 0], ifc[:, 1]
         K = K + sparse.coo_matrix((np.concatenate([c, c, -c, -c]),
                                    (np.concatenate([a, b, a, b]), np.concatenate([a, b, b, a]))), shape=(nv, nv)).tocsr()
-    return K, F, vol, {}
+    return K, F, vol, extra
 
 
 def _pcg(A, b, tol, maxiter, callback=None, should_stop=None, x0=None, cache=None, key="mg"):
@@ -1256,10 +1286,20 @@ def conductivity(mesh, vals, direction, tol=1e-8, maxiter=3000, callback=None, s
     if sp is not None and len(sp):
         e_film = float(np.sum(float(np.asarray(vals, float)[0]) * mesh["spring_w"] * (u[sp[:, 0]] - u[sp[:, 1]]) ** 2))
         E[0] += e_film
+    e_link = 0.0
+    lk = cache.get("links") if isinstance(cache, dict) else None
+    if lk is not None:
+        # the current through the contacts: sum g (T_b - T_a) dx, T = G.x + u
+        la, lb, lg, dx = lk
+        dT = (u[lb] - u[la]) + dx @ G
+        qs = qs + (lg * dT) @ dx
+        e_link = float(np.sum(lg * dT * dT))
     col = qs / vol
+    Etot = E.sum() + e_link
     out = {"column": col, "k_eff": float(col[d]), "energy_frac": (E / max(E.sum(), 1e-300)).tolist(),
-           "energy_frac_interface": float(e_film / max(E.sum(), 1e-300)),
-           "hill_mandel_gap": float(abs(E.sum() / vol - col[d]) / max(abs(col[d]), 1e-300)),
+           "energy_frac_interface": float(e_film / max(Etot, 1e-300)),
+           "energy_frac_contacts": float(e_link / max(Etot, 1e-300)),
+           "hill_mandel_gap": float(abs(Etot / vol - col[d]) / max(abs(col[d]), 1e-300)),
            "iterations": int(it), "residual": float(res), "converged": bool(ok), "target": float(tol),
            "seconds": time.time() - t0, "method": "tet-fe" + ("" if per[d] else "-plates"), "preconditioner": how,
            "vf_mesh": (V / max(V.sum(), 1e-300)).tolist(), "n_tets": int(len(mesh["tets"])), "n_dof": int(nv)}

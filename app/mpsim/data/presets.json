@@ -1277,7 +1277,7 @@
   {
    "id": "nss_sendust",
    "name": "Noise-suppression sheet · epoxy + Sendust flakes 25 vol% (permeability)",
-   "description": "Flat magnetic flakes lying in the plane of the sheet: the in-plane permeability is nearly four times the through-plane value (μr 7.04 against 1.86), because the flux crosses fewer resin gaps (guide chapter 10). Compare with spheres of the same content.",
+   "description": "Flat magnetic flakes lying in the plane of the sheet: the in-plane permeability is nearly five times the through-plane value (μr 23.2 against 4.82 on the FEM, the metal flakes in contact as in a cured sheet - 4.9 contacts per flake; guide 8.10), because the flux crosses fewer resin gaps (guide chapter 10). With the arrangement as drawn (Solver settings → Contacts between particles → Only the pairs drawn touching) every gap is a resin film: 5.70 against 1.67. Compare with spheres of the same content.",
    "form": {
     "name": "Sheet · epoxy + Sendust flakes 25 vol%",
     "matrix": {
@@ -1747,7 +1747,7 @@
   {
    "id": "inductor_cip",
    "name": "Package-level power inductor · epoxy + carbonyl iron 54 vol%",
-   "description": "Magnetic core of a planar inductor for package-level power delivery. Sugawa et al. (IEEE Trans. Magn. 49 (2013) 4172-4175, doi:10.1109/TMAG.2013.2250925) report μr 7.5 for a screen-printed 54 vol% carbonyl-iron/epoxy core; spheres of iron (μr 50) in this case, touching where they meet, give 5.97. The resin gaps between the particles, not the iron, set the permeability: a printed paste has particle chains and agglomerates along which the flux crosses fewer gaps - try a higher content, flake-like particles or permitted overlap to see how fast μr rises.",
+   "description": "Magnetic core of a planar inductor for package-level power delivery. Sugawa et al. (IEEE Trans. Magn. 49 (2013) 4172-4175, doi:10.1109/TMAG.2013.2250925) report μr 7.5 for a screen-printed 54 vol% carbonyl-iron/epoxy core; spheres of iron (μr 50) in this case give 8.52 on the FEM with the contacts of a cured composite between the iron particles (Solver settings → Contacts between particles → Auto, 4.8 per particle; guide 8.10), +14 % against the measurement, and 5.12 (−32 %) with the arrangement as drawn, every gap a resin film (Only the pairs drawn touching; 5.97 on the voxels of 5.12). The resin gaps between the particles, not the iron, set the permeability. The thermal conductivity, 4.90 W/m·K, is that of clean metallic contacts (R_c 0); an oxide or insulating coating on the powder enters as a contact resistance.",
    "form": {
     "name": "Epoxy + carbonyl iron 54 vol%",
     "matrix": {
@@ -2810,6 +2810,47 @@
    "benchmark": {
     "kind": "calibrated",
     "ref": "Guo et al. 2014"
+   }
+  },
+  {
+   "id": "fem_contacts_silver",
+   "name": "FEM · contacts between particles · Ag 35 vol% in epoxy (heat, current, stiffness)",
+   "description": "One network of contacts for every property (Solver settings → Contacts between particles, guide 8.10). Silver spheres 5 µm at 35 vol% in epoxy, 22.5 µm RVE, 36³; the thermal and electrical conductivity and the elasticity on the tetrahedral FEM. Auto takes the closest pairs as the contacts of a cured composite, Z = 6 φ / φ_m = 3.3 per particle (silver flocculates in the resin and the cure presses it together): k 6.29 W/m·K, σ 7.7·10⁵ S/m, E 9.07 GPa, α 37.5 ppm/K (about 50 s). The silver network carries heat as it carries current - Wiedemann–Franz, L₀σT = 5.6 W/m·K, the resin the rest - and load through its bonded spots. With the arrangement as drawn (Only the pairs drawn touching: 0.03 contacts per particle, every pair a resin gap apart) the same structure gives k 0.62 W/m·K, an insulator (3·10⁻¹³ S/m), E 7.04 GPa and α 40.9 ppm/K. A contact resistance R_c,e or R_c (Structure tab) carries an oxide or a lubricant on the flakes of a real paste.",
+   "form": {
+    "name": "FEM · contacts between particles · Ag 35 vol% in epoxy",
+    "matrix": {
+     "material_id": "epoxy"
+    },
+    "phases": [
+     {
+      "material_id": "ag",
+      "name": "Ag 5 µm",
+      "shape": "sphere",
+      "size": {
+       "d": 5,
+       "unit": "um"
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 22.5,
+     "voxel_um": 0.625,
+     "quality": "standard",
+     "seed": 3
+    },
+    "analyses": {
+     "thermal": true,
+     "electrical": true,
+     "cte": true
+    },
+    "options": {
+     "directions": "z"
+    }
    }
   },
   {

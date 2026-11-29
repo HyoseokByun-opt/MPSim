@@ -827,6 +827,317 @@ def electrical_contacts(spec, h_um):
     return rc
 
 
+def _particle_values(geo, vals):
+    """Per particle of the structure the value of its material label."""
+    table = geo["table"]
+    lab_of_phase = {t["phase"]: li for li, t in enumerate(table) if t["kind"] == "core" and t["phase"] is not None}
+    gph = [int(q) for q in geo["ginfo"]["particles"]["phase"]]
+    vals = np.asarray(vals, float)
+    return np.array([vals[lab_of_phase.get(q, 0)]
+                     if q < len(geo["gen_phases"]) else vals[0] for q in gph], float)
+
+
+def _count(n, word):
+    """'1 contact', '2,401 contacts'."""
+    return f"{int(n):,} {word}" + ("" if int(n) == 1 else "s")
+
+
+def contact_rule(spec):
+    """options.particle_contacts: "auto" (Z = Z_max phi / phi_m per particle), "touching" (only the pairs drawn
+    touching) or a number of contacts per particle."""
+    o = spec["options"]
+    return o.get("particle_contacts", o.get("e_contacts", "auto"))
+
+
+def contact_set(spec):
+    """options.contact_set: which particles form contacts - "conductive" (default): the conductive fillers (metals,
+    carbon; at least CONDUCTOR_SIGMA = 100 S/m and 1e3 x the matrix's), which flocculate in the uncured resin and
+    touch, the case the contact model of Bueche, Janzen and Gurland was derived and measured for; the other fillers
+    keep the arrangement as drawn (glass spheres in a cast epoxy: Smith's measured modulus 7.94 GPa is met as drawn,
+    8.15, and missed with Auto contacts among them, 10.9-11.0). "all": every filler (a pressed or sintered powder)."""
+    return "all" if spec["options"].get("contact_set") == "all" else "conductive"
+
+
+def _sigma_of_labels(table):
+    """The electrical conductivity of every material label (0 where none is given)."""
+    return np.array([float(t["props"].get("sigma") or 0.0) for t in table], float)
+
+
+# the contrast from which a pair of particles takes part in the contacts of a property: a conductor in an insulating
+# matrix for the electrical conductivity; for the others a particle at least twice the matrix (below it a contact
+# changes nothing measurable: the annulus is nil from alpha < 1.5 at the drawn gaps, the spot adds under 1 %)
+CONTACT_CONTRAST = {"electrical": 1e3}
+# the electrical conductivity from which a filler is an electronic conductor that flocculates in the resin and forms
+# contacts (contact_set "conductive"): the library's metals and carbons are 1e3 S/m (carbon black) and above, its
+# ferrites 0.2 S/m and below
+CONDUCTOR_SIGMA = 1e2
+CONTACT_CONTRAST_DEFAULT = 2.0
+
+
+def contact_network(spec, geo, mesh, labels, log):
+    """The contacts between particles on the tetrahedral mesh (solvers/contacts.py, 5.13.0): one network of the
+    structure for every property solved there - the thermal and electrical conductivity, the permittivity, the
+    permeability and the elasticity - made once and kept in geo. Every pair of particles is measured on the exact
+    shapes; the rule (contact_rule) takes the closest pairs as contacts ("auto": Z = Z_max phi / phi_m per particle,
+    phi the particles' content, phi_m their maximum packing; "touching"; a number); the pairs the mesh joins itself
+    (overlap permitted, bonded necks) count towards Z and are part of the network."""
+    from .solvers import contacts as CT
+    if geo.get("contact_net") is not None:
+        return geo["contact_net"]
+    ginfo = geo["ginfo"]
+    parts = ginfo["particles"]
+    table = spec["labels"]
+    lab_of_phase = {t["phase"]: li for li, t in enumerate(table) if t["kind"] == "core" and t["phase"] is not None}
+    gen = geo["gen_phases"]
+    gph = [int(q) for q in parts["phase"]]
+    # the particles that form contacts: the conductive fillers by default (contact_set), every solid one on request;
+    # pores drawn as particles never
+    solid = np.array([q < len(spec["phases"]) and not spec["phases"][q].get("void") for q in gph], bool)
+    cset = contact_set(spec)
+    sig_l = _sigma_of_labels(table)
+    # an electronic conductor (metals, carbon black upwards; ferrites, semiconductors and ceramics are not) in a
+    # matrix a thousand times less conductive
+    cond_l = (sig_l >= 1e3 * max(float(sig_l[0]), 1e-300)) & (sig_l >= CONDUCTOR_SIGMA)
+    cond_l[0] = False
+    if cset == "conductive":
+        solid &= np.array([bool(cond_l[lab_of_phase.get(q, 0)]) for q in gph], bool)
+    if not solid.any():
+        # no filler forms contacts: the arrangement as drawn for every property
+        log("    contacts between particles: none - " + ("no conductive filler (metal, carbon) forms them; the fillers keep "
+                                                         "the arrangement as drawn (8.10)" if cset == "conductive" else
+                                                         "no solid particles"))
+        empty = np.zeros(0, np.int64)
+        geo["contact_net"] = {"pairs": {"a": empty, "b": empty, "gap": np.zeros(0), "point": np.zeros((0, 3)),
+                                        "dvec": np.zeros((0, 3)), "ra": np.zeros(0), "rb": np.zeros(0), "n": 0},
+                              "sel": empty, "info": {"Z": 0.0, "n_contacts": 0, "n_particles": 0, "touching": 0,
+                                                     "joined": 0}, "joined": (empty, empty, np.zeros((0, 3))),
+                              "t0": float(mesh["t0_um"]), "gph": gph, "lab_of_phase": lab_of_phase,
+                              "rule": contact_rule(spec), "phi": 0.0, "phi_m": None, "Lg": np.asarray(mesh["L"], float),
+                              "gper": np.asarray(mesh["per"], np.bool_), "set": cset}
+        return geo["contact_net"]
+    Lg = np.asarray(mesh["L"], float)
+    gper = np.asarray(mesh["per"], np.bool_)
+    rule = contact_rule(spec)
+    t0 = float(mesh["t0_um"])
+    pr = CT.pairs(ginfo, Lg, gper, solid)
+    # pairs the mesh joins already - particles of a phase whose overlap is permitted (agglomerates, sintered
+    # contacts) and the bonded contacts (necks) - conduct and carry load through their joint, not a contact element
+    if len(pr["a"]):
+        keep = np.ones(len(pr["a"]), bool)
+        meant = np.array([bool(gen[q].get("overlap")) if q < len(gen) else False for q in gph], bool)
+        keep &= ~(meant[pr["a"]] & meant[pr["b"]]) | (pr["gap"] > 0)
+        o = spec["options"]
+        if float(o.get("tet_neck", 0.0)) > 0:
+            law = (float(o["tet_neck_ref_um"]), float(o.get("tet_neck_exp", 2.0 / 3.0))) if o.get("tet_neck_ref_um") else None
+            nk, _ = TF.neck_pairs(ginfo, float(o["tet_neck"]), Lg, gper, law)
+            bk = TF._bonded_keys(nk, len(gph))
+            if len(bk):
+                key_ = np.minimum(pr["a"], pr["b"]) * (len(gph) + 1) + np.maximum(pr["a"], pr["b"])
+                keep &= ~np.isin(key_, bk)
+        joined = (pr["a"][~keep], pr["b"][~keep], pr["dvec"][~keep])
+        if not keep.all():
+            pr = {k: (v[keep] if isinstance(v, np.ndarray) and len(v) == len(keep) else v) for k, v in pr.items()}
+    else:
+        joined = (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)))
+    part_labels = sorted({lab_of_phase[q] for q in lab_of_phase if not spec["phases"][q].get("void")
+                          and (cset == "all" or cond_l[lab_of_phase[q]])})
+    phi = float(np.isin(labels, part_labels).mean()) if part_labels else 0.0
+    # phi_m: the maximum packing of the filler itself (Janzen) - the random close packing of spheres (Farr-Groot), the
+    # jammed packing of the particles' own shapes otherwise (as the viscosity's phi_m): flakes and rods pack far
+    # less densely than spheres of their volume and form their network at lower contents (silver flakes 20 vol%
+    # had gone without contacts with the spheres' 0.64)
+    phi_m, phi_m_how = 0.637, "equal spheres"
+    try:
+        sd = sphere_distribution(spec["phases"])
+        if sd is not None:
+            phi_m, phi_m_how = float(VI.rcp_farr_groot(*sd)), "random close packing of the spheres (Farr-Groot)"
+        else:
+            sol = [p for p in spec["phases"] if not p.get("void") and p["shape"] not in G.NON_PARTICLE]
+            phi_m = float(GEN.jamming_fraction(sol)[0])
+            phi_m_how = "jammed packing of these particles"
+    except Exception as e:                                               # noqa: BLE001
+        log(f"    (the maximum packing of the filler was not found ({e}); equal spheres' 0.637 is used)")
+    idx = np.flatnonzero(solid)
+    planes_, nfaces_ = ginfo["planes"]
+    zmax = CT.z_max(parts["codes"][idx], np.asarray(parts["P"])[idx], planes_, nfaces_) if len(idx) else CT.Z_MAX
+    sel, info = CT.choose(pr, rule, t0, phi, phi_m, joined=len(joined[0]), zmax=zmax)
+    a_spot = CT.spot_radius(pr["ra"][sel], pr["rb"][sel], t0) if len(sel) else np.zeros(0)
+    info["spot_um"] = float(np.median(a_spot)) if len(a_spot) else None
+    if rule == "auto":
+        how = (f"Auto: Z = Z_max φ / φ_m = {info['Z_max']:.3g} x {phi:.3f} / {phi_m:.3f} ({phi_m_how}) = "
+               f"{info['Z_target']:.2f} contacts per particle (Bueche 1972, Janzen 1975; Z_max 6 for spheres, up to 10 for "
+               f"elongated or flat particles, Donev 2004; a network forms at Gurland's 1.5, φ_c = {info['phi_c']:.3f})")
+    elif rule == "touching":
+        how = "the pairs the structure has touching only (films of at most 1.5 t0)"
+    else:
+        how = f"{float(rule):g} contacts per particle (set)"
+    n_j = len(joined[0])
+    who = ("conductive particles (the fillers that flocculate in the resin; the others as drawn)" if cset == "conductive"
+           else "particles (every filler)")
+    log(f"    contacts between particles: {how}; {_count(info['n_contacts'], 'contact')} among {info['n_particles']:,} {who} "
+        f"(Z = {info['Z']:.2f}; {info['touching']:,} drawn touching"
+        + (f", {n_j:,} pairs joined by the mesh itself (overlap permitted, bonded) counted" if n_j else "")
+        + "), the closest pairs"
+        + (f" up to a gap of {1000 * info['gap_max_um']:.0f} nm ({100 * info['gap_rel_max']:.1f} % of 2 R_eff)"
+           if info.get("gap_max_um") is not None else "")
+        + (f"; contact spots of {1000 * info['spot_um']:.0f} nm radius" if info.get("spot_um") else "")
+        + (" - fewer pairs were in reach than asked" if info.get("short") else "")
+        + "; one network for every property on the mesh (8.10)")
+    geo["contact_net"] = {"pairs": pr, "sel": sel, "info": info, "joined": joined, "t0": t0, "gph": gph,
+                          "lab_of_phase": lab_of_phase, "rule": rule, "phi": phi, "phi_m": phi_m, "Lg": Lg,
+                          "gper": gper, "set": cset}
+    return geo["contact_net"]
+
+
+def _contact_patches(net, mesh, ginfo):
+    """Where the network's contacts join this mesh (contacts.patches), kept with the mesh."""
+    from .solvers import contacts as CT
+    if mesh.get("_contact_patches") is None or mesh["_contact_patches"][0] is not net:
+        mesh["_contact_patches"] = (net, CT.patches(mesh, ginfo, net["pairs"], net["sel"], net["t0"]))
+    return mesh["_contact_patches"][1]
+
+
+def _contact_use(net, part_vals, matrix_val, prop):
+    """Per contact of the network whether it takes part in this property: both particles at least
+    CONTACT_CONTRAST x the matrix."""
+    pr, sel = net["pairs"], net["sel"]
+    c = CONTACT_CONTRAST.get(prop, CONTACT_CONTRAST_DEFAULT) * max(float(matrix_val), 1e-300)
+    ok = np.asarray(part_vals, float) >= c
+    return ok[pr["a"][sel]] & ok[pr["b"][sel]] if len(sel) else np.zeros(0, bool)
+
+
+def electrical_subnet(spec, net, sig_part, matrix_sig, log):
+    """The electrical side of the network: the contacts between conductive particles, whether they cross the cell
+    (the contrast policy), the conductivity they carry at least, and the log line."""
+    from .solvers import contacts as CT
+    rcm = electrical_contacts_tet(spec)
+    gph, lop = net["gph"], net["lab_of_phase"]
+
+    def rc_pair(a, b):
+        return max(float(rcm[lop.get(gph[a], 0), lop.get(gph[b], 0)]), 0.0)
+    if net.get("e_sub") is not None:
+        sub = net["e_sub"]
+        if not np.array_equal(sub["rcm"], rcm):
+            s_e = np.asarray(net["sel"])[sub["use"]]
+            sub.update(rcm=rcm, rc_pair=rc_pair,
+                       sigma_network_est=CT.network_sigma(net["pairs"], s_e, sig_part, rc_pair, net["t0"]))
+        return sub
+    pr, sel, info = net["pairs"], net["sel"], net["info"]
+    use = _contact_use(net, sig_part, matrix_sig, "electrical")
+    conductive = np.asarray(sig_part, float) >= CONTACT_CONTRAST["electrical"] * max(float(matrix_sig), 1e-300)
+    ja, jb, jd = net["joined"]
+    jk = conductive[ja] & conductive[jb] if len(ja) else np.zeros(0, bool)
+    s_e = np.asarray(sel)[use]
+    Lg, gper = net.get("Lg"), net.get("gper")
+    wraps = CT.spans(len(sig_part), np.concatenate([pr["a"][s_e], ja[jk]]), np.concatenate([pr["b"][s_e], jb[jk]]),
+                     np.concatenate([pr["dvec"][s_e].reshape(-1, 3), jd[jk].reshape(-1, 3)]), Lg, gper)
+    n_c = int(np.count_nonzero(conductive))
+    z_e = 2.0 * (len(s_e) + int(np.count_nonzero(jk))) / max(n_c, 1)
+    sub = {"use": use, "wraps": [bool(w) for w in wraps], "rc_pair": rc_pair, "rcm": rcm, "n": len(s_e), "Z": z_e,
+           "n_particles": n_c, "joined": int(np.count_nonzero(jk)),
+           "sigma_network_est": CT.network_sigma(pr, s_e, sig_part, rc_pair, net["t0"])}
+    log(f"    electrical contacts: {len(s_e):,} of the network's contacts {'joins' if len(s_e) == 1 else 'join'} two of its "
+        f"{n_c:,} conductive particles "
+        f"(Z = {z_e:.2f}" + (f", {sub['joined']:,} pairs joined by the mesh itself counted" if sub["joined"] else "")
+        + "); a metallic spot each, Holm's constriction" + (" and R_c,e" if np.any(rcm > 0) else "")
+        + "; the network crosses the cell along " + (", ".join(ax for ax, w in zip("xyz", wraps) if w) or "no axis"))
+    net["e_sub"] = sub
+    return sub
+
+
+def conduction_contact_links(spec, net, mesh, geo, prop, v_used, sig_real=None, r_c=None):
+    """The contact elements of a conduction property on this mesh for the values used by the solver: (va, vb, g),
+    with the number of contacts and their median resistance. sig_real: the electrical conductivities before the
+    contrast policy (the contact resistances R_c,e scale with the particles' conductivities when these are lowered
+    for the solver). r_c: per pair of material labels the thermal contact resistance (m²K/W) or None."""
+    from .solvers import contacts as CT
+    v_used = np.asarray(v_used, float)
+    k_part = _particle_values(geo, v_used)
+    key = ((id(mesh), prop) + tuple(np.round(np.log10(np.maximum(v_used, 1e-300)), 9).tolist())
+           + (tuple(np.round(np.asarray(r_c, float).ravel(), 18).tolist()) if r_c is not None else ())
+           + (tuple(np.round(net["e_sub"]["rcm"].ravel(), 24).tolist()) if prop == "electrical" and net.get("e_sub")
+              else ()))
+    cache = net.setdefault("links", {})
+    if key in cache:
+        return cache[key]
+    pats = _contact_patches(net, mesh, geo["ginfo"])
+    gph, lop = net["gph"], net["lab_of_phase"]
+    rc_scale = 1.0
+    if prop == "electrical":
+        sub = net["e_sub"]
+        use, rc_pair = sub["use"], sub["rc_pair"]
+        if sig_real is not None:
+            sr = _particle_values(geo, sig_real)
+            m = sr > 0
+            rc_scale = float(np.median(sr[m] / np.maximum(k_part[m], 1e-300))) if np.any(m) else 1.0
+    else:
+        use = _contact_use(net, k_part, v_used[0], prop)
+        if r_c is not None:
+            rcl = np.asarray(r_c, float)
+
+            def rc_pair(a, b):
+                return max(float(rcl[lop.get(gph[a], 0), lop.get(gph[b], 0)]), 0.0)
+        else:
+            def rc_pair(a, b):
+                return 0.0
+    va, vb, g, res, short = CT.conduction_links(net["pairs"], net["sel"], pats, k_part, float(v_used[0]), rc_pair,
+                                                net["t0"], rc_scale=rc_scale, use=use)
+    for k in [k for k in cache if k[:2] == key[:2]]:
+        del cache[k]
+    cache[key] = {"links": (va, vb, g), "n": int(np.count_nonzero(use)) - int(short), "short": int(short),
+                  "R_median": float(np.median(res)) if len(res) else None}
+    return cache[key]
+
+
+def elastic_contact_links(spec, net, mesh, geo, E, nu):
+    """The contact elements of the elasticity on this mesh for the moduli of the solve (below or above T_g): (va, vb,
+    kn, kt, normal, label a, label b) and the number of contacts."""
+    from .solvers import contacts as CT
+    E = np.asarray(E, float)
+    nu = np.asarray(nu, float)
+    key = (id(mesh), "elastic") + tuple(np.round(E, 9).tolist()) + tuple(np.round(nu, 9).tolist())
+    cache = net.setdefault("links", {})
+    if key in cache:
+        return cache[key]
+    pats = _contact_patches(net, mesh, geo["ginfo"])
+    Ep, nup = _particle_values(geo, E), _particle_values(geo, nu)
+    use = _contact_use(net, Ep, E[0], "elastic")
+    (va, vb, kn, kt, nv), short = CT.elastic_links(net["pairs"], net["sel"], pats, Ep, nup, float(E[0]), float(nu[0]),
+                                                   net["t0"], use=use)
+    gph, lop = net["gph"], net["lab_of_phase"]
+    pr, sel = net["pairs"], np.asarray(net["sel"])
+    # per contact element the material labels of its two particles (their expansion lengthens it)
+    la_c = np.array([lop.get(gph[int(a)], 0) for a in pr["a"]], np.int64)
+    lb_c = np.array([lop.get(gph[int(b)], 0) for b in pr["b"]], np.int64)
+    counts = []
+    for i, q in enumerate(sel):
+        if use[i] and pats[i] is not None:
+            A, B = pats[i][0], pats[i][1]
+            counts.append((q, min(len(A), 32) * min(len(B), 32)))
+    la = np.concatenate([np.full(c, la_c[q]) for q, c in counts]) if counts else np.zeros(0, np.int64)
+    lb = np.concatenate([np.full(c, lb_c[q]) for q, c in counts]) if counts else np.zeros(0, np.int64)
+    for k in [k for k in cache if k[:2] == key[:2]]:
+        del cache[k]
+    cache[key] = {"links": (va, vb, kn, kt, nv, la, lb), "n": len(counts), "short": int(short)}
+    return cache[key]
+
+
+def elastic_links_for(spec, geo, mesh, labels, log):
+    """A function (E, nu) -> the contact elements of the elasticity on this mesh, or None when the contact model is
+    not used (a mesh without particles at hand)."""
+    if geo is None or mesh is None or mesh.get("t0_um") is None:
+        return None
+    net = contact_network(spec, geo, mesh, labels, log)
+    if not len(net["sel"]):
+        return None
+
+    def f(E, nu):
+        c = elastic_contact_links(spec, net, mesh, geo, E, nu)
+        return c["links"] if c["n"] else None
+    f.net = net
+    return f
+
+
 def electrical_contacts_tet(spec):
     """The electrical contacts on the tetrahedral FEM: per pair of material labels the contact resistance per area
     (ohm m², rc_elec, the mean of the two phases'; 0 = a perfect contact), -1 where one side is not a particle (no
@@ -1039,8 +1350,21 @@ def _moisture_values(table):
     return rho, Dw, cs, cme, Dw * cs
 
 
+def _moisture_mesh(spec, geo, res_r, h_um, log):
+    """The tetrahedral mesh of the moisture swelling (5.13.0): the elasticity's when it ran on the mesh; where it
+    did not run, the mesh when the elastic method is the FEM and the structure can be meshed; None: FANS."""
+    cte = res_r.get("cte")
+    if cte is not None:
+        return (geo or {}).get("mesh") if cte.get("method") == "tet-fe" else None
+    if spec["options"].get("elastic_method") != "tet" or geo is None or spec["rve"].get("film"):
+        return None
+    if TF.supported(spec, geo["ginfo"], geo["table"]):
+        return None
+    return _tet_build(geo, spec, h_um, log)
+
+
 def _moisture_solve(labels, table, spec, h_um, vf_labels, prog, log, event, should_stop, viewer, first,
-                    C_known=None, pre=None):
+                    C_known=None, pre=None, mesh=None, elinks=None):
     """Water in the composite moves by the gradient of its activity a = c/c_sat,
     which is continuous across an interface even where the two materials
     take up different amounts. The conduction analogue therefore carries the
@@ -1114,10 +1438,18 @@ def _moisture_solve(labels, table, spec, h_um, vf_labels, prog, log, event, shou
             workers = int(numba.get_num_threads())
         except Exception:                                                # noqa: BLE001
             workers = -1
-        rf = FA.homogenize(labels, E, nu, eps * 1e6, tol=1e-6, workers=workers, should_stop=should_stop,
-                           C_known=C_known,
-                           progress=lambda tag, it, res: event("solver", name=f"Swelling {tag}", it=it, res=res,
-                                                               target=1e-6, progress=None))
+        if mesh is not None:
+            # the swelling eigenstrain on the mesh of the elasticity (5.13.0), with its stiffness when known
+            rf = TE.homogenize(mesh, E, nu, eps * 1e6, tol=1e-6, should_stop=should_stop, C_known=C_known,
+                               loads=["th"] if C_known is not None else None,
+                               links=elinks(E, nu) if elinks is not None else None,
+                               progress=lambda it, res: event("solver", name="Swelling (tetrahedral FE)", it=it,
+                                                              res=res, target=1e-6, progress=None))
+        else:
+            rf = FA.homogenize(labels, E, nu, eps * 1e6, tol=1e-6, workers=workers, should_stop=should_stop,
+                               C_known=C_known,
+                               progress=lambda tag, it, res: event("solver", name=f"Swelling {tag}", it=it, res=res,
+                                                                   target=1e-6, progress=None))
         e_h = np.asarray(rf["alpha"], float) * 1e-6
         out["swelling"] = {"strain": e_h.tolist(), "strain_vol": float(np.mean(e_h[:3])),
                            "cme_eff": (e_h[:3] / (wt / 100.0)).tolist() if wt > 0 else None,
@@ -2932,9 +3264,42 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
     energy, stats = {}, []
     policies = {}
     field_stats = {}
+    e_net = None
+    c_net = None
+    if primary == "tet":
+        # the contacts between particles (8.10): one network of the structure, for every property on the mesh
+        c_net = contact_network(spec, geo, tet_mesh, labels, log)
+        # no network at all: neither contact elements nor pairs the mesh joins itself (a paste whose overlap is
+        # permitted reaches Z through its joints alone, and they cross the cell)
+        if not len(c_net["sel"]) and not len(c_net["joined"][0]):
+            c_net = None
+    # the electrical contact model is that of conductive particles in an insulating matrix; a conductive matrix
+    # (solder with voids, sintered silver) carries the current itself (solder with 15 % voids had gone to 6e-18 S/m)
+    if (c_net is not None and key == "electrical"
+            and float(np.asarray(vals, float)[0]) < 1e-3 * float(np.max(vals))):
+        e_net = electrical_subnet(spec, c_net, _particle_values(geo, vals), float(np.asarray(vals, float)[0]), log)
+    elif primary == "tet" and key == "electrical" and float(np.asarray(vals, float)[0]) < 1e-3 * float(np.max(vals)):
+        # no contact at all: nothing crosses the resin
+        e_net = {"wraps": [False, False, False], "sigma_network_est": 0.0, "none": True}
+    c_used = None
     for d in dirs:
         di = "xyz".index(d)
         v_used, policy = CD.contrast_policy(labels, vals, di, cap, cache, film=bool(spec["rve"].get("film")))
+        if e_net is not None:
+            # the contrast policy of the FEM by its own contact network, not by the voxels' (whose contacts are
+            # the voxel faces): through a network that crosses the cell the resin is raised to max / cap, else the
+            # particles are lowered to min x cap
+            vv = np.maximum(np.asarray(vals, float), float(np.max(vals)) * 1e-30)
+            if float(vv.max() / vv.min()) <= cap:
+                v_used, policy = vv, "none"
+            elif e_net["wraps"][di] or (spec["rve"].get("film") and di == 2 and e_net["wraps"][2]):
+                # the resin raised for the solver, but far below what the network carries: max / cap alone left
+                # it 1 % of a network with contact resistances (silver, R_c,e 1e-12 ohm m^2: +10 %)
+                s_net = float(e_net.get("sigma_network_est") or 0.0)
+                floor = vv.max() / cap if s_net <= 0 else min(vv.max() / cap, max(1e-7 * s_net, vv.min()))
+                v_used, policy = np.maximum(vv, floor), "network"
+            else:
+                v_used, policy = np.minimum(vv, vv.min() * cap), "dispersed"
         policies[d] = policy
         how = {"fv": "periodic FV", "fe": "PuMA periodic FE", "puma_fv": "PuMA FV",
                "tet": "body-fitted tetrahedral FE"}[primary]
@@ -2983,8 +3348,29 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                         # electrons cross where two particles touch, not through the resin films between them
                         contact = ({"rc": electrical_contacts_tet(spec), "touch_um": 1.5 * float(tet_mesh["t0_um"])}
                                    if key == "electrical" else None)
-                        tet_sys[kv] = TF.assemble(tet_mesh, v_used, r_int=r_int_l, r_c=r_c_l, contact=contact)
-                        if contact is not None:
+                        lk = None
+                        if c_net is not None and (key != "electrical" or not e_net.get("none")):
+                            # the contacts of the network on the particles' values as used here
+                            c_used = conduction_contact_links(spec, c_net, tet_mesh, geo, key, v_used,
+                                                              sig_real=vals if key == "electrical" else None,
+                                                              r_c=r_c_l if key == "thermal" else None)
+                            lk = c_used["links"] if c_used["n"] else None
+                        if key == "electrical" and e_net is not None:
+                            # the contact elements replace the touching films' metallic contacts (no lattice edge)
+                            lk = lk if lk is not None else (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0))
+                        tet_sys[kv] = TF.assemble(tet_mesh, v_used, r_int=r_int_l, r_c=r_c_l, contact=contact,
+                                                  links=lk)
+                        if c_used is not None and c_used["n"]:
+                            unit = {"electrical": "ohm", "thermal": "K/W"}.get(key)
+                            rr = (f"median {c_used['R_median']:.3g} {unit} each: " if unit and c_used.get("R_median")
+                                  else "")
+                            xr = (" and R_c,e" if key == "electrical" and np.any(contact["rc"] > 0) else
+                                  " and R_c" if key == "thermal" and r_c_l is not None else "")
+                            log(f"    {info['title']}: {_count(c_used['n'], 'contact')} as contact elements ({rr}Holm's "
+                                f"constriction of the spot{xr}, the drawn gap closed through the matrix around it)"
+                                + ("; every resin film insulates as the resin" if key == "electrical" else "")
+                                + "; contrast policy " + policy)
+                        elif contact is not None:
                             log(f"    {info['title']}: {tet_mesh.get('n_contact_springs', 0):,} interface elements of "
                                 f"touching particles (films at the thinnest width) conduct as metallic contacts"
                                 + (" with the contact resistance R_c,e" if np.any(contact["rc"] > 0) else "")
@@ -2992,7 +3378,7 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                     r = TF.conductivity(tet_mesh, v_used, di, tol=tol, callback=cb_d, should_stop=should_stop,
                                         fields=bool(first), system=tet_sys[kv], flux_h=h_um * 1e-6)
                     r["method"] = "tet-fe" + ("-interface" if (r_int_l is not None or r_c_l is not None) else
-                                              "-contact" if key == "electrical" else "")
+                                              "-contact" if (key == "electrical" or (c_used or {}).get("n")) else "")
                     xq = None
                     if check == "fv":
                         try:
@@ -3068,6 +3454,27 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
            "percolation": cache.get("wraps"), "field_stats": field_stats}
     if primary == "tet":
         out["tet_mesh"] = _tet_info(tet_mesh)
+        out["contacts"] = contact_summary(geo.get("contact_net"), c_used,
+                                          e_net if key == "electrical" and e_net and not e_net.get("none") else None)
+    return out
+
+
+def contact_summary(net, used=None, e_sub=None):
+    """What a result keeps of the contacts between particles: the rule, Z, the network's contacts and those of
+    this property."""
+    if net is None:
+        return None
+    ii = net["info"]
+    out = {"rule": net["rule"], "set": net.get("set"), "Z": ii.get("Z"), "Z_target": ii.get("Z_target"), "n_contacts": ii.get("n_contacts"),
+           "n_particles": ii.get("n_particles"), "touching": ii.get("touching"), "joined": ii.get("joined"),
+           "phi": net.get("phi"), "phi_m": net.get("phi_m"), "gap_max_nm": (1000 * ii["gap_max_um"])
+           if ii.get("gap_max_um") is not None else None, "spot_nm": (1000 * ii["spot_um"]) if ii.get("spot_um") else None}
+    if used is not None:
+        out["n_used"] = used.get("n")
+        out["R_median"] = used.get("R_median")
+    if e_sub is not None:
+        out["electrical"] = {"n": e_sub["n"], "Z": e_sub["Z"], "n_particles": e_sub["n_particles"],
+                             "wraps": e_sub["wraps"]}
     return out
 
 
@@ -3098,7 +3505,7 @@ def _fine_grid(spec, ginfo, gen_phases, N, h, n_max):
 
 
 def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_ratio, results, backend, log,
-                      should_stop, n_max, pre=None, fine=None):
+                      should_stop, n_max, pre=None, fine=None, net=None):
     """The conduction-type properties once more, on the same particles drawn on
     a 1.5x finer grid (first direction, same method). Returns
     {key: {direction, N, N_fine, base, fine, change, extrapolated}} or a
@@ -3138,8 +3545,13 @@ def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_rati
             t0 = time.time()
             geo_f = {"ginfo": ginfo, "gen_phases": gen_phases, "N": Nf, "nz": nzf, "table": spec["labels"]}
             mesh_f = _tet_build(geo_f, spec, hf, lambda *a: None, split=split)
+            # the contacts of the run's network on the finer mesh (the same pairs: only the mesh changes)
+            lk_f = None
+            if net is not None and len(net["sel"]):
+                cl = conduction_contact_links(spec, net, mesh_f, geo_f, "thermal", vals, r_c=r_c_l)
+                lk_f = cl["links"] if cl["n"] else None
             kf = float(TF.conductivity(mesh_f, vals, di, tol=spec["options"]["tol"], should_stop=should_stop,
-                                       system=TF.assemble(mesh_f, vals, r_int=r_int_l, r_c=r_c_l))["k_eff"])
+                                       system=TF.assemble(mesh_f, vals, r_int=r_int_l, r_c=r_c_l, links=lk_f))["k_eff"])
             del mesh_f, geo_f
             kb = float(results[key]["tensor"][di, di])
             change = kf / kb - 1.0 if kb else 0.0
@@ -3376,12 +3788,12 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     dirs = opts["directions"]
     n_vox = int(labels.size)
     mem_est = R.memory_estimate(labels.shape[0], set(need) | {"thermal"}, nz=labels.shape[2],
-                                elastic=opts.get("elastic_method", "fans"))
+                                elastic=opts.get("elastic_method", "tet"))
     # memory of one solve of each kind, GB: rve.memory_estimate per voxel,
     # Stokes from a measurement (PuMA's matrix-free solve held 0.64 GB on an
     # 80^3 RVE, ~1.25 kB per voxel; the planner's 2.3 kB is its upper bound)
     mem_of = {"fv": mem_est.get("conduction", n_vox * 230 / 1e9), "fe": mem_est.get("conduction", n_vox * 230 / 1e9),
-              "elastic": n_vox * R.elastic_bytes(opts.get("elastic_method", "fans")) / 1e9, "stokes": n_vox * 1300 / 1e9,
+              "elastic": n_vox * R.elastic_bytes(opts.get("elastic_method", "tet")) / 1e9, "stokes": n_vox * 1300 / 1e9,
               "tort": n_vox * 230 / 1e9, "emi": n_vox * 2 * 230 / 1e9, "radiation": n_vox * 16 / 1e9}
     for k in ("morph", "perc", "poros", "network", "grains"):
         mem_of[k] = n_vox * 100 / 1e9
@@ -3429,7 +3841,7 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
                  "film": film_run,
                  "aniso": None if an is None else {"label_axes": an["label_axes"], "K": an["K"],
                                                    "aid": "use" if an.get("aid") is not None else None}})
-    if "cte" in need and backend in ("puma", "puma_fv") and opts.get("elastic_method", "fans") == "puma":
+    if "cte" in need and backend in ("puma", "puma_fv") and opts.get("elastic_method", "tet") == "puma":
         keep = ("free" if opts.get("thermal_bc") == "free" else "th") if first else None
         tol = 1e-5 if spec["rve"]["quality"] == "fast" else 1e-6
         for load in ("x", "y", "z", "yz", "xz", "xy", "th"):
@@ -3688,7 +4100,7 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
     # converged value on 48^3 and 96^3; PuMA's own test stopped after one or
     # two iterations there (C11 10x too high) once preconditioned.
     tol = 1e-5 if spec["rve"]["quality"] == "fast" else 1e-6
-    method = spec["options"].get("elastic_method", "fans")
+    method = spec["options"].get("elastic_method", "tet")
     if method == "tet":
         # linear elements on the body-fitted tetrahedral mesh (solvers/tetelast.py); what it cannot mesh goes to FANS
         why = "the structure's particles are not at hand" if geo is None else TF.supported(spec, geo["ginfo"], geo["table"])
@@ -3716,8 +4128,17 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
         def cbt(it, res):
             event("solver", name="Elastic loads (7 together, tetrahedral FE)", it=it, res=res, target=tol,
                   progress=prog.sub(min(0.95, it / 80.0)))
+        # the contacts between particles (8.10, 12.x): Hertz-Mindlin springs at the spots of the network, and the
+        # drawn gap closed through the matrix around them
+        ef = elastic_links_for(spec, geo, mesh, labels, log)
+        geo["elinks"] = ef
+        lk = ef(E, nu) if ef is not None else None
+        if lk is not None:
+            log(f"    elasticity: {_count(elastic_contact_links(spec, ef.net, mesh, geo, E, nu)['n'], 'contact')} between "
+                f"particles as springs (Hertz 2 E* a normal, Mindlin 8 G* a tangential at the spot, bonded at small "
+                f"strain; the drawn gap closed through the matrix film around it)")
         rt = TE.homogenize(mesh, E, nu, al, tol=tol, progress=cbt, should_stop=should_stop,
-                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th", log=log)
+                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th", log=log, links=lk)
         stats = [dict(st, load=tnames[k]) for k, st in rt["stats"].items()]
         its = [st["iterations"] for st in rt["stats"].values()]
         log(f"    tetrahedral FE: {rt['n_tets']:,} tetrahedra, {rt['n_dof']:,} unknowns, 7 loads together, "
@@ -3730,7 +4151,9 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
             del ts
         r = {"C": rt["C"], "alpha": rt["alpha"], "sigma_th": rt["sigma_th"], "asymmetry": rt["asymmetry"],
              "stats": stats, "fields": fields, "void_phases": rt["void_phases"], "E_used": rt["E_used"],
-             "nu_used": rt["nu_used"], "void_ratio": 1e-4, "method": "tet-fe", "tet_mesh": _tet_info(mesh)}
+             "nu_used": rt["nu_used"], "void_ratio": 1e-4, "method": "tet-fe", "tet_mesh": _tet_info(mesh),
+             "contacts": contact_summary(geo.get("contact_net"),
+                                         elastic_contact_links(spec, ef.net, mesh, geo, E, nu) if lk is not None else None)}
         sig_t = rt.pop("stress_tets", None)
         vm_vox = None
         if spec["options"].get("crosscheck"):
@@ -3844,17 +4267,19 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
     return r
 
 
-def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, viewer):
-    """The stress fields of the mechanical test (mechtest.py): one FANS solve
-    at the test's macroscopic strain; their statistics per region, and the
-    fields for the viewer (von Mises, axial stress and strain, axial
-    displacement of the RVE)."""
+def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, viewer, mesh=None, elinks=None):
+    """The stress fields of the mechanical test (mechtest.py): one solve at
+    the test's macroscopic strain - on the tetrahedral mesh of the elasticity
+    when it was solved there (5.13.0), FANS otherwise; their statistics per
+    region, and the fields for the viewer (von Mises, axial stress and
+    strain, axial displacement of the RVE)."""
     mt = spec["options"]["mechtest"]
     E = S.label_values(table, "E")
     nu = S.label_values(table, "nu")
     tol = 1e-5 if spec["rve"]["quality"] == "fast" else 1e-6
     word = {"tension": "Tension", "compression": "Compression"}[mt["mode"]]
-    prog.stage("Mechanical test", f"{word} along {mt['axis']} · one FANS solve at the test strain", units=1.0)
+    prog.stage("Mechanical test", f"{word} along {mt['axis']} · one solve at the test strain "
+               + ("on the tetrahedral mesh" if mesh is not None else "(FANS)"), units=1.0)
     try:
         import numba
         workers = int(numba.get_num_threads())
@@ -3864,16 +4289,37 @@ def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, vie
     def cb(it, res):
         event("solver", name=f"Mechanical test ({mt['mode']} along {mt['axis']})", it=it, res=res, target=tol,
               progress=prog.sub(0.5))
-    sol = FA.FANS(labels, E, nu, None, 1e-4, workers)
     Ev = np.asarray(st["E_voigt"], float)
-    sbar, info, s = sol.solve(Ev, 0.0, tol, 5000, cb, should_stop, keep_stress=True, keep_disp=True)
-    u = sol.last_disp
-    E_used, nu_used = np.asarray(sol.E_used, float), np.asarray(sol.nu_used, float)
-    sol.last_disp = None
-    del sol
-    s *= 1e3                                                             # GPa -> MPa
     a = MT.AXES[mt["axis"]]
     b, c = [k for k in range(3) if k != a]
+    if mesh is not None:
+        rs = TE.strain_state(mesh, E, nu, Ev, tol=tol, progress=cb, should_stop=should_stop,
+                             links=elinks(E, nu) if elinks is not None else None)
+        sbar = rs["sbar"]
+        info = {"iterations": rs["iterations"], "residual": rs["residual"], "converged": rs["converged"], "method": "tet-fe",
+                "seconds": rs["seconds"]}
+        E_used, nu_used = np.asarray(rs["E_used"], float), np.asarray(rs["nu_used"], float)
+        # the stress of the tetrahedron at every voxel centre, and the displacement along the load (the mean
+        # strain plus the solved fluctuation at the tetrahedron's centroid)
+        s = TE.to_voxels(mesh, rs["stress"])
+        ua_t = Ev[a] * rs["centroid"][:, a] + rs["u_mean"][:, a]
+        ua = TE.to_voxels(mesh, ua_t)[0].astype(np.float32)
+        del rs, ua_t
+        if s.shape[1:] != labels.shape:
+            raise ValueError(f"the mesh's grid {s.shape[1:]} is not the structure's {labels.shape}")
+    else:
+        sol = FA.FANS(labels, E, nu, None, 1e-4, workers)
+        sbar, info, s = sol.solve(Ev, 0.0, tol, 5000, cb, should_stop, keep_stress=True, keep_disp=True)
+        u = sol.last_disp
+        E_used, nu_used = np.asarray(sol.E_used, float), np.asarray(sol.nu_used, float)
+        sol.last_disp = None
+        del sol
+        # the displacement along the load: the mean strain over the RVE plus the
+        # solved fluctuation (nodes at the lower voxel corners, voxel units)
+        idx = np.arange(labels.shape[a], dtype=np.float32).reshape([-1 if k == a else 1 for k in range(3)])
+        ua = ((Ev[a] * idx + u[a]) * h_um).astype(np.float32)
+        del u
+    s *= 1e3                                                             # GPa -> MPa
     vm = MT.von_mises(s).astype(np.float32)
     saa = s[a].astype(np.float32)
     # the local axial strain from each region's stress (isotropic regions)
@@ -3882,11 +4328,6 @@ def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, vie
         m = labels == li
         eaa[m] = (s[a][m] - nu_used[li] * (s[b][m] + s[c][m])) / (E_used[li] * 1e3)
     del s
-    # the displacement along the load: the mean strain over the RVE plus the
-    # solved fluctuation (nodes at the lower voxel corners, voxel units)
-    idx = np.arange(labels.shape[a], dtype=np.float32).reshape([-1 if k == a else 1 for k in range(3)])
-    ua = ((Ev[a] * idx + u[a]) * h_um).astype(np.float32)
-    del u
     mask_m = labels == 0
     q999 = float(np.percentile(vm[mask_m], 99.9)) if mask_m.any() else None
     stats = {"von_mises": _label_stats(vm, labels, table), "axial_stress": _label_stats(saa, labels, table),
@@ -4023,10 +4464,12 @@ def _joule_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact_mask
 NU_RUBBERY = 0.45   # Poisson's ratio of a cured resin above Tg (0.45-0.49); B-bar elements keep it lock-free
 
 
-def _above_tg(labels, table, prog, log, event, should_stop):
+def _above_tg(labels, table, prog, log, event, should_stop, mesh=None, elinks=None):
     """Elasticity and CTE with every region that has a glass transition in its
     rubbery state (E above Tg, alpha2, nu 0.45): the alpha2 and the hot
-    modulus of an EMC, which set warpage and stress at reflow."""
+    modulus of an EMC, which set warpage and stress at reflow. mesh: the
+    tetrahedral mesh of the elasticity below Tg (5.13.0) - the same method
+    above and below Tg; FANS with B-bar elements otherwise."""
     from .solvers import fans as FA
     E = list(S.label_values(table, "E"))
     nu = list(S.label_values(table, "nu"))
@@ -4039,15 +4482,26 @@ def _above_tg(labels, table, prog, log, event, should_stop):
             changed.append(t["name"])
     if not changed:
         return None
-    prog.stage("Elasticity above Tg", "rubbery " + ", ".join(changed) + " · 7 load cases (B-bar)", units=3.0)
-    try:
-        import numba
-        workers = int(numba.get_num_threads())
-    except Exception:                                                    # noqa: BLE001
-        workers = -1
-    rf = FA.homogenize(labels, E, nu, al, tol=1e-6, workers=workers, should_stop=should_stop, bbar=True,
-                       progress=lambda tag, it, res: event("solver", name=f"Above Tg {tag}", it=it, res=res,
-                                                           target=1e-6, progress=None))
+    prog.stage("Elasticity above Tg", "rubbery " + ", ".join(changed) + (
+        " · 7 load cases on the tetrahedral mesh" if mesh is not None else " · 7 load cases (B-bar)"), units=3.0)
+    if mesh is not None:
+        # the rubbery matrix (nu 0.45) on the mesh of the solve below Tg: linear tetrahedra on the lattice mesh
+        # converge from above at nu 0.49 as at 0.35 (tetelast.py)
+        # the contacts between particles with the rubbery matrix around them (the spots are the particles')
+        rf = TE.homogenize(mesh, E, nu, al, tol=1e-6, should_stop=should_stop,
+                           links=elinks(E, nu) if elinks is not None else None,
+                           progress=lambda it, res: event("solver", name="Above Tg (7 loads, tetrahedral FE)", it=it,
+                                                          res=res, target=1e-6, progress=None))
+        rf["stats"] = {k: dict(v, method="tet-fe") for k, v in rf["stats"].items()}
+    else:
+        try:
+            import numba
+            workers = int(numba.get_num_threads())
+        except Exception:                                                # noqa: BLE001
+            workers = -1
+        rf = FA.homogenize(labels, E, nu, al, tol=1e-6, workers=workers, should_stop=should_stop, bbar=True,
+                           progress=lambda tag, it, res: event("solver", name=f"Above Tg {tag}", it=it, res=res,
+                                                               target=1e-6, progress=None))
     c = EL.engineering_constants(rf["C"])
     prog.end()
     log(f"    above Tg: α = {np.round(rf['alpha'][:3], 2)} ppm/K, E = {np.round(c['E'], 4)} GPa")
@@ -4286,7 +4740,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         log("!! NASA PuMA could not be imported; the built-in verification solvers are used instead: "
             + str(PB.unavailable_reason()))
         backend = "builtin"
-    plan = R.plan(_plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), elastic_method=spec["options"]["elastic_method"], thermal_method=spec["options"].get("thermal_method", "tet"), cond_method=spec["options"].get("cond_method", "fv")), need, limits)
+    plan = R.plan(_plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), elastic_method=spec["options"]["elastic_method"], thermal_method=spec["options"].get("thermal_method", "tet"), cond_method=spec["options"].get("cond_method", "tet")), need, limits)
     log(f"== {spec['name']}")
     resolve_overlap_share(spec, plan, log)
     if prev is not None:
@@ -4650,6 +5104,21 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             sp, chk = _emi_se(sig, eps, mu, opts["emi"])
             cx = results_first.get("emi_complex")
             complex_info = None
+            emi_note = None
+            el_st = [s_ for s_ in (props["electrical"].get("stats") or []) if s_.get("direction") in ("x", "y")]
+            if cx and el_st and all(str(s_.get("method", "")).startswith("tet-fe-contact") for s_ in el_st):
+                # the complex admittivity is solved on the voxels, whose contacts are the voxel faces; the electrical
+                # conductivity on the FEM, whose contacts are those of a cured composite (5.13.0). Where the two do not
+                # agree whether the filler is connected in the plane, the voxels' spectrum would contradict the FEM's
+                # conductivity (example C: 7.6e4 S/m on the FEM, 1e-5 S/m on the voxels, SE 83 against 0.13 dB at
+                # 1 GHz): the shielding then takes the FEM's sigma with the permittivity and permeability solved
+                fem_net = any(s_.get("policy") == "network" for s_ in el_st)
+                vox_net = any(p_ == "network" for r_ in cx["records"] for p_ in r_["policy"])
+                if fem_net != vox_net:
+                    emi_note = ("the frequency-resolved admittivity on the voxels is not used: the filler is connected in "
+                                "the plane on the FEM (its contacts) " + ("but not" if fem_net else "and") + " on the voxels "
+                                "(their faces); the shielding uses the FEM's conductivity")
+                    cx = None
             if cx:
                 # kappa_eff(f) solved on the RVE, interpolated log-log onto the
                 # spectrum grid: sigma' = Re kappa, eps' = Im kappa / (w eps0)
@@ -4684,7 +5153,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             props["emi"] = {"title": "EMI shielding effectiveness", "sigma_inplane": sig, "eps_inplane": eps, "mu_inplane": mu,
                             "thickness_mm": opts["emi"]["thickness_mm"], "spectrum": sp,
                             "at": marks, "validity": valid, "skrf_check": chk,
-                            "method": "complex" if complex_info else "static", "complex": complex_info}
+                            "method": "complex" if complex_info else "static", "complex": complex_info,
+                            **({"method_note": emi_note} if emi_note else {})}
             fwr = results_first.get("emi_fullwave")
             if fwr:
                 if not fwr.get("error"):
@@ -5322,7 +5792,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                        units=0.0 if any(str(k[0]).startswith("res:") for k in pre_cond) else 1.0)
             rc = _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_ratio, res_r, backend,
                                    log, should_stop, int((limits or {}).get("N_max", R.DEFAULT_LIMITS["N_max"]) or 0),
-                                   pre=pre_cond, fine=rc_fine)
+                                   pre=pre_cond, fine=rc_fine, net=(tet_geo or {}).get("contact_net"))
             rc_fine = None
             prog.end()
             if isinstance(rc, str):
@@ -5352,8 +5822,10 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             samples.setdefault("cte_alpha", []).append(el["alpha"][:3])
             samples.setdefault("cte_E", []).append(consts["E"])
             log(f"    α = {np.round(el['alpha'][:3], 3)} ppm/K, E = {np.round(consts['E'], 3)} GPa")
+            el_mesh = (tet_geo or {}).get("mesh") if el.get("method") == "tet-fe" else None
             if opts.get("above_tg"):
-                el["above_tg"] = _above_tg(labels, table, prog, log, event, should_stop)
+                el["above_tg"] = _above_tg(labels, table, prog, log, event, should_stop, mesh=el_mesh,
+                                           elinks=(tet_geo or {}).get("elinks") if el_mesh is not None else None)
             event("partial", key="cte", value=_clean(el["alpha"][:3]))
             live("cte")
 
@@ -5362,7 +5834,10 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             st = MT.macro_state(res_r["cte"]["C"], opts["mechtest"])
             samples.setdefault("mt_modulus", []).append(st["modulus_GPa"])
             if first:
-                res_r["mechtest"] = _mech_test(labels, table, spec, st, h, prog, log, event, should_stop, viewer)
+                tet_el = res_r["cte"].get("method") == "tet-fe"
+                res_r["mechtest"] = _mech_test(labels, table, spec, st, h, prog, log, event, should_stop, viewer,
+                                               mesh=(tet_geo or {}).get("mesh") if tet_el else None,
+                                               elinks=(tet_geo or {}).get("elinks") if tet_el else None)
                 event("partial", key="mechtest", value=_clean(st["modulus_GPa"]))
                 live("mechtest")
 
@@ -5559,9 +6034,15 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
 
         # ---- moisture ------------------------------------------------------
         if "moisture" in need:
+            mesh_m = _moisture_mesh(spec, tet_geo, res_r, h, log)
+            ef_m = None
+            if mesh_m is not None:
+                ef_m = (tet_geo or {}).get("elinks") if "cte" in res_r else elastic_links_for(spec, tet_geo, mesh_m,
+                                                                                             labels, log)
             res_r["moisture"] = _moisture_solve(labels, table, spec, h, vf_labels, prog, log, event, should_stop,
                                                 viewer if first else None, first,
-                                                C_known=(res_r.get("cte") or {}).get("C"), pre=pre_cond)
+                                                C_known=(res_r.get("cte") or {}).get("C"), pre=pre_cond,
+                                                mesh=mesh_m, elinks=ef_m)
             event("partial", key="moisture", value=_clean([res_r["moisture"]["wt_pct"]]))
             live("moisture")
 

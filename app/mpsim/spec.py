@@ -609,6 +609,21 @@ def _particles_form(form):
             "keys": [ph["key"] for ph in meta["phases"]]}
 
 
+def _contact_rule(opts, form):
+    """options.particle_contacts (e_contacts accepted): "auto", "touching" or a number of contacts per particle 0-12.
+    Not given: "touching" for an arrangement taken as it is - a periodic array, a particle list or an image (the
+    contacts are those it has) - "auto" for a structure the generator packs."""
+    v = opts.get("particle_contacts", opts.get("e_contacts"))
+    if v is None or str(v).strip() == "":
+        given = (form.get("source") in ("image", "particle_list")
+                 or bool((form.get("rve") or {}).get("periodic_array")))
+        return "touching" if given else "auto"
+    t = str(v).strip().lower()
+    if t in ("auto", "touching"):
+        return t
+    return _num(v, "contacts between particles per particle", 0, 12)
+
+
 def normalize(form):
     form = copy.deepcopy(form or {})
     errors = []
@@ -936,7 +951,17 @@ def normalize(form):
         # it came 2-3x closer to converged references than PuMA's finite
         # elements, guide 7.2), "fe" with PuMA's periodic finite elements
         # "tet" (5.9.0): linear finite elements on a tetrahedral mesh that follows the particles' exact surfaces
-        "cond_method": opts.get("cond_method") if opts.get("cond_method") in ("fe", "tet") else "fv",
+        "cond_method": opts.get("cond_method") if opts.get("cond_method") in ("fe", "tet", "fv") else "tet",
+        # the contacts between particles on the tetrahedral FEM (5.13.0, solvers/contacts.py) - one network of the
+        # structure for every property solved there: "auto" the contacts of a cured composite, Z = Z_max phi / phi_m
+        # per particle (Bueche 1972, Janzen 1975; the network at Gurland's 1.5); "touching" the pairs the structure
+        # has touching only (the default of an arrangement given as it is: a periodic array, a particle list, an
+        # image); a number: that many contacts per particle. e_contacts: its name before the release
+        "particle_contacts": _contact_rule(opts, form),
+        # which particles form them: "conductive" the conductive fillers (metals, carbon), which flocculate in the
+        # uncured resin - the case the model was derived and measured for; the others as drawn (default); "all" every
+        # filler (a pressed or sintered powder)
+        "contact_set": "all" if opts.get("contact_set") == "all" else "conductive",
         # the thermal conductivity (5.12.0): "tet" the body-fitted tetrahedral FEM at every content (default) - the
         # particles' true surfaces, the resin films between touching particles, the interface and contact
         # resistances on the true surfaces; "fv" / "fe" the voxel solvers (cond_method sets the other conduction
@@ -949,7 +974,7 @@ def normalize(form):
         # doubles the shear modulus inside the solve, see solvers/fans.py),
         # "fft" the Moulinec-Suquet spectral scheme
         # "tet" (5.10.0): linear elements on the body-fitted tetrahedral mesh (solvers/tetelast.py)
-        "elastic_method": opts.get("elastic_method") if opts.get("elastic_method") in ("fans", "puma", "fft", "tet") else "fans",
+        "elastic_method": opts.get("elastic_method") if opts.get("elastic_method") in ("fans", "puma", "fft", "tet") else "tet",
         # the body-fitted mesh of the "tet" methods: "lattice" one node per voxel corner everywhere; "graded" an
         # octree whose cells follow the particles' sizes (solvers/tetmesh.py) - cells across the smallest dimension
         # of a particle (tet_res), halvings of the voxel for the finest cell ("auto": as many as the finest

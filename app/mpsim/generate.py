@@ -4405,7 +4405,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                     t_id = int(P[1]) if nom["code"] == 6 else -1
                     key = (i, t_id, prop)
                     if key not in tkey:
-                        q, r = SH.dem_template(nom["code"], Pn, planes, nfaces)
+                        q, r = SH.dem_template(nom["code"], Pn, planes, nfaces, contain=True)
                         tkey[key] = len(templates)
                         templates.append((q, r))
                     tids.append(tkey[key])
