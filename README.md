@@ -61,7 +61,7 @@ The main capabilities are listed below.
   size can be read as the volume-equivalent diameter that laser diffraction reports. Coated and hollow particles, several
   filler phases in one RVE, pores as a material phase and gas matrices. Spheres near random close packing are packed by
   the jamming protocol (overlap energy minimised from random positions at full size, the size bisected where it does not
-  vanish; C. S. O'Hern et al., Phys. Rev. E 68, 011306 (2003)) and reach it without overlap - equal spheres 63-64 vol%, a
+  vanish; C. S. O'Hern et al., Phys. Rev. E 68, 011306 (2003)) and reach it without overlap - equal spheres jam at 0.639-0.646 (asked at 64 vol%, 62.7), a
   log-normal size of CV 0.5 0.68 (5.14.0; the growth had stopped at 61.5 and 0.65); spheroids, platelets and rods with
   their exact contact function (J. W. Perram, M. S. Wertheim, J. Comput. Phys. 58, 409 (1985)), aligned ones as spheres in
   a stretched box, cylinders along one axis with their exact overlap, so that none is shrunk to clear an overlap (random
