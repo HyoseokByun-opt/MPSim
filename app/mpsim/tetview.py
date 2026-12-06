@@ -293,6 +293,52 @@ def _caps(mesh, eps=1e-6):
     return np.concatenate(outP), np.concatenate(outT), np.concatenate(outS)
 
 
+def _region_caps(mesh, R):
+    """The cuts of the tetrahedra by the faces of a corner region 0..R that lie inside the RVE (x = R[0], y = R[1],
+    z = R[2] where R is less than the RVE), kept within the region: triangles (m, 3, 3), their tetrahedra and
+    periods, as _caps gives for the RVE's own faces. 5.14.0: left out before, so the region was closed only on the
+    three faces at 0 - seen from the usual side, its particles stood cut open over no matrix, and with the particles
+    hidden only a wall and a floor were left."""
+    P, T = mesh["points"], mesh["tets"]
+    L = np.asarray(mesh["L"], float)
+    R = np.asarray(R, float)
+    w = 1.5 * float(mesh.get("coarsest_um") or mesh.get("h") or (L.max() / 50.0))
+    outP, outT, outS = [], [], []
+    for a in range(3):
+        if R[a] >= L[a] * (1.0 - 1e-9):
+            continue
+        c = R[a]
+        # a tetrahedron the plane passes through has a corner within one coarsest element of it, and one inside
+        # the region in the other two directions
+        near = (np.abs(P[:, a] - c) < w)[T].any(axis=1)
+        for b in range(3):
+            if b != a:
+                near &= (P[:, b] < R[b] + w)[T].any(axis=1)
+        sel = np.flatnonzero(near)
+        if not len(sel):
+            continue
+        X, k0 = _unwrap(mesh, sel, shifts=True)
+        rows = np.arange(len(sel)).astype(np.float64)
+        P4, nc, rr = _section(X, rows, a, c)
+        if not len(P4):
+            continue
+        rr = rr.astype(np.int64)
+        P4[:, :, a] = c
+        q4 = nc == 4
+        tri = np.concatenate([P4[:, [0, 1, 2]], P4[q4][:, [0, 2, 3]]])
+        tt = np.concatenate([sel[rr], sel[rr[q4]]])
+        ss = np.concatenate([k0[rr], k0[rr[q4]]])
+        tri, tt, ss = _clip_box(tri, tt, R, sh=ss)
+        if not len(tri):
+            continue
+        outP.append(_orient(tri, np.zeros((len(tri), 3)) + 0.5 * R))
+        outT.append(tt)
+        outS.append(ss)
+    if not outP:
+        return np.zeros((0, 3, 3)), np.zeros(0, np.int64), np.zeros((0, 3), np.int8)
+    return np.concatenate(outP), np.concatenate(outT), np.concatenate(outS)
+
+
 def fem_geometry(mesh, drawn, max_tri=FEM_TRI_MAX, log=None):
     """What the 3D viewer draws of the body-fitted mesh: for every drawn label (a filler, a pore phase) the faces
     of its tetrahedra that border another label - the particles' surfaces as the mesh fits them, every face an
@@ -342,7 +388,20 @@ def fem_geometry(mesh, drawn, max_tri=FEM_TRI_MAX, log=None):
         cut = lambda PT: _clip_box(PT[0], PT[1], R, sh=PT[2])       # noqa: E731
         surf = {k: cut(v) for k, v in surf.items()}
         faces = cut(faces)
-        # the region's own faces inside the RVE are not drawn: only what lies on the RVE's faces stays
+        # the region closed on its faces inside the RVE too: the matrix's cut joins the RVE faces, a particle's cut
+        # its surface (5.14.0)
+        rP, rT, rS = _region_caps(mesh, R)
+        if len(rT):
+            rmat = mat[rT]
+            for lab in drawn:
+                m2 = rmat == lab
+                if m2.any():
+                    old_ = surf.get(int(lab))
+                    surf[int(lab)] = (np.concatenate([old_[0], rP[m2]]), np.concatenate([old_[1], rT[m2]]),
+                                      np.concatenate([old_[2], rS[m2]])) if old_ else (rP[m2], rT[m2], rS[m2])
+            rest2 = ~np.isin(rmat, np.asarray(list(drawn), np.int64))
+            faces = (np.concatenate([faces[0], rP[rest2]]), np.concatenate([faces[1], rT[rest2]]),
+                     np.concatenate([faces[2], rS[rest2]]))
         if log:
             log(f"    finite-element view: {total:,} triangles, more than the 3D view draws: the corner region "
                 f"{' x '.join(f'{v:.3g}' for v in R)} µm")

@@ -2063,16 +2063,58 @@ def _wrap(pos, L):
     return pos
 
 
-def _sphere_pairs(pos, rad, box):
-    """(i, j, centre distance) of every pair closer than the sum of radii
-    plus the largest radius (periodic in all three directions of `box`)."""
-    tree = cKDTree(np.mod(pos, box), boxsize=box)
-    cand = tree.query_pairs(r=2.0 * float(rad.max()), output_type="ndarray")
-    if cand.size == 0:
+PAIR_CLASS_RATIO = 6.0      # spheres whose sizes differ more than this: pairs searched by size class (_sphere_pairs)
+RELAX_GRID_SPLIT = 6.0      # sub-spheres below the largest by more than this: a cell grid of their own (_relax_step)
+
+
+def _sphere_pairs(pos, rad, box, factor=1.0, extra=0.0):
+    """(i, j, centre distance) of every pair whose centres are closer than factor x (r_i + r_j) + extra - and
+    possibly some pairs a little further (periodic in all three directions of `box`).
+
+    The spheres are searched by size class (radii within a factor of two): each class against itself and against
+    every other class to the sum of the two classes' largest radii. Up to 5.13.0 every pair within twice the
+    largest radius was listed: 10,313 spheres of 2 µm among 27 of 20 µm (72 vol%) gave some 8 million pairs a
+    pass, and the separation of the packing's last overlaps ran for more than 20 minutes."""
+    box = np.asarray(box, float)
+    n = len(rad)
+    if n < 2:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-    dv = pos[cand[:, 1]] - pos[cand[:, 0]]
+    p = np.mod(np.asarray(pos, float), box)
+    p[p >= box] = 0.0
+    rad = np.asarray(rad, float)
+    rmax = float(rad.max())
+    if rmax <= PAIR_CLASS_RATIO * float(rad.min()):
+        # sizes within PAIR_CLASS_RATIO: one search to the largest pair, as up to 5.13.0 (the same pairs in the same
+        # order, so a packing that needs no more is the same structure)
+        c = cKDTree(p, boxsize=box).query_pairs(r=factor * 2.0 * rmax + extra, output_type="ndarray")
+        if c.size == 0:
+            return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
+        dv = pos[c[:, 1]] - pos[c[:, 0]]
+        dv -= box * np.round(dv / box)
+        return c[:, 0], c[:, 1], np.linalg.norm(dv, axis=1)
+    k = np.minimum(np.floor(np.log2(rmax / np.maximum(rad, 1e-6 * rmax))), 20).astype(np.int64)
+    cls = np.unique(k)
+    idx = [np.flatnonzero(k == c) for c in cls]
+    rm = [float(rad[ix].max()) for ix in idx]
+    trees = [cKDTree(p[ix], boxsize=box) for ix in idx]
+    ii, jj = [], []
+    for a in range(len(cls)):
+        c = trees[a].query_pairs(r=factor * 2.0 * rm[a] + extra, output_type="ndarray")
+        if c.size:
+            ii.append(idx[a][c[:, 0]])
+            jj.append(idx[a][c[:, 1]])
+        for b in range(a + 1, len(cls)):
+            sm = trees[a].sparse_distance_matrix(trees[b], factor * (rm[a] + rm[b]) + extra, output_type="ndarray")
+            if len(sm):
+                ii.append(idx[a][sm["i"]])
+                jj.append(idx[b][sm["j"]])
+    if not ii:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
+    i = np.concatenate(ii).astype(np.int64)
+    j = np.concatenate(jj).astype(np.int64)
+    dv = pos[j] - pos[i]
     dv -= box * np.round(dv / box)
-    return cand[:, 0], cand[:, 1], np.linalg.norm(dv, axis=1)
+    return i, j, np.linalg.norm(dv, axis=1)
 
 
 def fabric(pos, rad, L, reach=0.05):
@@ -2083,7 +2125,7 @@ def fabric(pos, rad, L, reach=0.05):
     which the flow compresses (x z off-diagonal below 0 for flow along x
     and its gradient along z)."""
     box = np.array([L, L, L], float)
-    i, j, d = _sphere_pairs(pos, rad, box)
+    i, j, d = _sphere_pairs(pos, rad, box, factor=1.0 + reach)
     m = d < (rad[i] + rad[j]) * (1.0 + reach)
     if not m.any():
         return np.full((3, 3), np.nan), 0.0
@@ -2139,12 +2181,328 @@ def separate_spheres(pos, rad, L, Lz=None, Wt=0.0, max_iter=200, tol=1e-6):
     return pos, left, worst
 
 
+# =========================================================================
+# jamming of spheres by energy minimisation (5.14.0)
+# =========================================================================
+# The growth with overlap relaxation stops a few per cent below random close packing: equal spheres at 0.620
+# (0.64 measured, Scott & Kilgour 1969), a log-normal size of CV 0.5 cut at +-2 sigma at 0.650 (0.68). Its
+# relaxation is a capped steepest descent that must clear every overlap within 300 steps at each size, and near
+# jamming it does not. The jamming protocol of O'Hern et al. (Phys. Rev. E 68 (2003) 011306) finds the size at
+# which a random arrangement of the spheres stops fitting: from random positions at full size the overlap energy is
+# minimised (FIRE, Bitzek et al., Phys. Rev. Lett. 97 (2006) 170201); where it does not vanish the spheres are drawn
+# smaller, by bisection, until it does. Measured: equal spheres 0.639 (256) and 0.646 (1,000); CV 0.5 0.680;
+# CV 1.0 0.708 - the random close packings of the literature (Desmond & Weeks, Phys. Rev. E 90 (2014) 022204).
+JAM_FIRE = True
+FILM_FIT = 1.10               # particles at most this much thicker than a film are made more and thinner (generate)
+JAM_FIRE_REL = 1e-4           # the bisection's last step, relative to the size
+JAM_FIRE_STEPS = 50_000       # FIRE steps of one minimisation (a minimisation that does not end counts as jammed)
+JAM_FIRE_SKIN = 0.3           # the neighbour list's skin, in mean radii
+JAM_FIRE_UTOL = 1e-20         # cleared below this overlap energy per particle (mean radius^2): overlaps of 1e-10 of a
+                              # radius, which the separation afterwards removes (1e-30 counted residues of 1e-12 that
+                              # no longer moved as jammed)
+JAM_FIRE_STEP = 0.005         # the size steps down from a jammed state before the bisection
+JAM_FIRST = 0.97              # spheres at this share of their random close packing (Farr-Groot) and above: packed by
+                              # the jamming protocol at once (the growth stops at about 0.97 of it)
+JAM_FIRST_FILM = 0.90         # the same between walls (a film, a section, a region): the growth crept there to its step
+                              # limit (60 vol% in a 5-diameter section: 150,000 steps, 7 min; the protocol 3 s)
+JAM_FIRST_N = 20_000          # and this many spheres at JAM_FIRST_N_SHARE of it: 150,000 at 60 vol% took the growth more
+JAM_FIRST_N_SHARE = 0.80      # than 20 minutes, the protocol 70 s
+
+
+@njit(cache=True)
+def _jam_cells(x, L, Lz, nc, ncz, head, nxt):
+    for c in range(head.shape[0]):
+        head[c] = -1
+    cs = L / nc
+    csz = Lz / ncz
+    for i in range(x.shape[0]):
+        cx = int((x[i, 0] % L) / cs) % nc
+        cy = int((x[i, 1] % L) / cs) % nc
+        cz = int((x[i, 2] % Lz) / csz) % ncz
+        c = (cx * nc + cy) * ncz + cz
+        nxt[i] = head[c]
+        head[c] = i
+
+
+@njit(parallel=True, cache=True)
+def _jam_neighbours(x, r, L, Lz, nc, ncz, rmax, skin, head, nxt, cnt, only_count, start, lst):
+    """Every j != i closer than r_i + r_j + skin (each row written by its own thread): counted into cnt, or
+    written from start[i]."""
+    n = x.shape[0]
+    cs = L / nc
+    csz = Lz / ncz
+    for i in prange(n):
+        k = 0
+        cx = int((x[i, 0] % L) / cs) % nc
+        cy = int((x[i, 1] % L) / cs) % nc
+        cz = int((x[i, 2] % Lz) / csz) % ncz
+        reach = r[i] + rmax + skin
+        kx = int(math.ceil(reach / cs - 1e-9))
+        kz = int(math.ceil(reach / csz - 1e-9))
+        if 2 * kx + 1 >= nc:
+            x0 = 0
+            nx_ = nc
+        else:
+            x0 = cx - kx
+            nx_ = 2 * kx + 1
+        if 2 * kz + 1 >= ncz:
+            z0 = 0
+            nz_ = ncz
+        else:
+            z0 = cz - kz
+            nz_ = 2 * kz + 1
+        y0 = cy - kx if 2 * kx + 1 < nc else 0
+        for jx in range(nx_):
+            for jy in range(nx_):
+                for jz in range(nz_):
+                    j = head[(((x0 + jx) % nc) * nc + (y0 + jy) % nc) * ncz + (z0 + jz) % ncz]
+                    while j != -1:
+                        if j != i:
+                            dx = x[i, 0] - x[j, 0]
+                            dy = x[i, 1] - x[j, 1]
+                            dz = x[i, 2] - x[j, 2]
+                            dx -= L * math.floor(dx / L + 0.5)
+                            dy -= L * math.floor(dy / L + 0.5)
+                            dz -= Lz * math.floor(dz / Lz + 0.5)
+                            s = r[i] + r[j] + skin
+                            if dx * dx + dy * dy + dz * dz < s * s:
+                                if not only_count:
+                                    lst[start[i] + k] = j
+                                k += 1
+                        j = nxt[j]
+        if only_count:
+            cnt[i] = k
+
+
+@njit(parallel=True, cache=True)
+def _jam_forces(x, r, L, Lz, Wt, start, lst, F, Ui):
+    """Forces of the overlap energy U = sum (r_i + r_j - d)^2 / 2 - the same stiffness for every pair, so large and
+    small spheres relax at one rate - and of the film's faces (Wt > 0: walls at z = 0 and z = Wt)."""
+    n = x.shape[0]
+    for i in prange(n):
+        fx = 0.0
+        fy = 0.0
+        fz = 0.0
+        u = 0.0
+        for q in range(start[i], start[i + 1]):
+            j = lst[q]
+            dx = x[i, 0] - x[j, 0]
+            dy = x[i, 1] - x[j, 1]
+            dz = x[i, 2] - x[j, 2]
+            dx -= L * math.floor(dx / L + 0.5)
+            dy -= L * math.floor(dy / L + 0.5)
+            dz -= Lz * math.floor(dz / Lz + 0.5)
+            s = r[i] + r[j]
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 < s * s:
+                d = math.sqrt(d2)
+                if d < 1e-9 * s:
+                    dx = 1e-6 * s if i < j else -1e-6 * s
+                    dy = 0.0
+                    dz = 0.0
+                    d = 1e-6 * s
+                ov = s - d
+                u += 0.25 * ov * ov
+                f = ov / d
+                fx += f * dx
+                fy += f * dy
+                fz += f * dz
+        if Wt > 0.0:
+            lo = r[i] - x[i, 2]
+            if lo > 0.0:
+                u += 0.5 * lo * lo
+                fz += lo
+            hi = x[i, 2] + r[i] - Wt
+            if hi > 0.0:
+                u += 0.5 * hi * hi
+                fz -= hi
+        F[i, 0] = fx
+        F[i, 1] = fy
+        F[i, 2] = fz
+        Ui[i] = u
+
+
+@njit(cache=True)
+def _jam_fire(x, v, F, r, L, Lz, Wt, start, lst, Ui, x_ref, half_skin, st, max_steps, utol, ftol):
+    """FIRE steps until the energy vanishes (0), the forces balance with overlap left (1: jammed), the step limit
+    (2) or a sphere moved half the skin since the neighbour list was built (3). st = [dt, alpha, steps since the
+    last uphill step] carries FIRE's state across list rebuilds. Returns (code, steps)."""
+    n = x.shape[0]
+    dt = st[0]
+    a = st[1]
+    since = st[2]
+    for it in range(max_steps):
+        P = 0.0
+        vn = 0.0
+        fn = 0.0
+        for i in range(n):
+            for k in range(3):
+                P += F[i, k] * v[i, k]
+                vn += v[i, k] * v[i, k]
+                fn += F[i, k] * F[i, k]
+        if P > 0.0:
+            sc = math.sqrt(vn) / max(math.sqrt(fn), 1e-300)
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = (1.0 - a) * v[i, k] + a * F[i, k] * sc
+            if since > 5:
+                dt = min(dt * 1.1, 0.25)
+                a *= 0.99
+            since += 1
+        else:
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = 0.0
+            dt *= 0.5
+            a = 0.1
+            since = 0
+        dmax2 = 0.0
+        for i in range(n):
+            for k in range(3):
+                v[i, k] += F[i, k] * dt
+                x[i, k] += v[i, k] * dt
+            ex = x[i, 0] - x_ref[i, 0]
+            ey = x[i, 1] - x_ref[i, 1]
+            ez = x[i, 2] - x_ref[i, 2]
+            e2 = ex * ex + ey * ey + ez * ez
+            if e2 > dmax2:
+                dmax2 = e2
+        _jam_forces(x, r, L, Lz, Wt, start, lst, F, Ui)
+        U = 0.0
+        f2 = 0.0
+        for i in range(n):
+            U += Ui[i]
+            fi = F[i, 0] ** 2 + F[i, 1] ** 2 + F[i, 2] ** 2
+            if fi > f2:
+                f2 = fi
+        st[0] = dt
+        st[1] = a
+        st[2] = since
+        if U / n < utol:
+            return 0, it + 1
+        # jammed: every sphere's forces balance with overlap left. The largest force, not the mean: among 150,000
+        # spheres a few still pushing apart left the mean below the bound, and a packing that cleared was called jammed
+        if math.sqrt(f2) < ftol:
+            return 1, it + 1
+        if math.sqrt(dmax2) > half_skin:
+            return 3, it + 1
+    return 2, max_steps
+
+
+def _jam_minimise(x, r, L, Lz, Wt, max_steps=JAM_FIRE_STEPS, should_stop=None, progress=None):
+    """Minimises the overlap energy of spheres of radii r in place. Returns (cleared, steps)."""
+    n = len(r)
+    rm = float(np.mean(r))
+    rmax = float(np.max(r))
+    skin = JAM_FIRE_SKIN * rm
+    rc = max(rm, 0.25 * rmax)
+    nc = max(int(L / (2.0 * rc)), 3)
+    ncz = max(int(Lz / (2.0 * rc)), 3)
+    while nc * nc * ncz > 60_000_000 and (nc > 3 or ncz > 3):
+        nc, ncz = max(3, (nc * 7) // 8), max(3, (ncz * 7) // 8)
+    head = np.empty(nc * nc * ncz, np.int64)
+    nxt = np.empty(n, np.int64)
+    cnt = np.zeros(n, np.int64)
+    start = np.zeros(n + 1, np.int64)
+    v = np.zeros_like(x)
+    F = np.zeros_like(x)
+    Ui = np.zeros(n)
+    st = np.array([0.05, 0.1, 0.0])
+    steps = 0
+    while True:
+        if should_stop is not None and should_stop():
+            raise InterruptedError
+        x[:, :2] %= L
+        if Wt <= 0.0:
+            x[:, 2] %= Lz
+        _jam_cells(x, float(L), float(Lz), nc, ncz, head, nxt)
+        _jam_neighbours(x, r, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, True, start, start)
+        start[1:] = np.cumsum(cnt)
+        lst = np.empty(int(start[-1]), np.int64)
+        _jam_neighbours(x, r, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, False, start, lst)
+        _jam_forces(x, r, float(L), float(Lz), float(Wt), start, lst, F, Ui)
+        if float(Ui.sum()) / n < JAM_FIRE_UTOL * rm * rm:
+            return True, steps
+        if progress is not None:
+            progress(steps, float(Ui.sum()) / n / (rm * rm))
+        code, it = _jam_fire(x, v, F, r, float(L), float(Lz), float(Wt), start, lst, Ui, x.copy(), 0.5 * skin, st,
+                             max_steps - steps, JAM_FIRE_UTOL * rm * rm, 1e-11 * rm)
+        steps += it
+        if code != 3 or steps >= max_steps:
+            return code == 0, steps
+
+
+def jam_spheres(d, L, Lz, Wt, rng, g_floor=0.0, log=None, should_stop=None):
+    """Spheres of diameters d (exclusion diameters, gaps included) at random positions in the box L x L x Lz
+    (Wt > 0: a film, walls at z = 0 and z = Wt), their overlap energy minimised; where it does not vanish at full
+    size, the size scale where it does, by bisection to JAM_FIRE_REL. Returns (centres, scale) - or (None, scale)
+    when no size above g_floor (what the growth reached) clears."""
+    t0 = time.time()
+    r = 0.5 * np.asarray(d, float)
+    n = len(r)
+    Lz = float(L if not Lz else Lz)
+    x = rng.random((n, 3)) * np.array([L, L, Lz])
+    if Wt > 0.0:
+        x[:, 2] = np.minimum(r, 0.5 * Wt) + rng.random(n) * np.maximum(Wt - 2.0 * r, 0.0)
+    x = np.ascontiguousarray(x)
+    t_log = [time.time()]
+    cur = {"g": 1.0}
+
+    def progress(st, e):
+        if log is not None and time.time() - t_log[0] > 10.0:
+            log(f"    jamming: size scale {cur['g']:.4f}, {st:,} steps, overlap energy {e:.3g}")
+            t_log[0] = time.time()
+    ok, steps = _jam_minimise(x, r, L, Lz, Wt, should_stop=should_stop, progress=progress)
+    rounds = 1
+    if ok:
+        out = (x, 1.0)
+    else:
+        hi, lo, x_hi, x_lo, g = 1.0, None, x, None, 1.0 - JAM_FIRE_STEP
+        floor_tried = False
+        while True:
+            if g <= g_floor * (1.0 + JAM_FIRE_REL):
+                # the steps passed what the growth reached: the size just above it once, then no gain
+                if lo is not None or floor_tried or g_floor <= 0.0:
+                    break
+                g, floor_tried = g_floor * (1.0 + 2.0 * JAM_FIRE_REL), True
+            # down from the jammed state until a size clears, then up from the clear state (a slight compression
+            # of a clear arrangement clears whenever the size is below its jamming)
+            xt = (x_lo if x_lo is not None else x_hi).copy()
+            cur["g"] = g
+            ok, it = _jam_minimise(xt, g * r, L, Lz, Wt, should_stop=should_stop, progress=progress)
+            steps += it
+            rounds += 1
+            if ok:
+                lo, x_lo = g, xt
+            else:
+                hi, x_hi = g, xt
+            if lo is None:
+                if floor_tried:
+                    break
+                g *= 1.0 - JAM_FIRE_STEP
+                continue
+            if hi / lo - 1.0 < JAM_FIRE_REL:
+                break
+            g = 0.5 * (lo + hi)
+        if lo is not None and hi >= 1.0 and lo >= 1.0 - 2.0 * JAM_FIRE_REL:
+            lo = 1.0                    # within the bisection's last step of the full size: the full size
+        out = (x_lo, lo if lo is not None else g_floor)
+    if log is not None:
+        log(f"  jamming by energy minimisation (O'Hern et al. 2003; FIRE): {n:,} spheres from random positions "
+            + ("clear at their full size" if out[1] >= 1.0 else
+               f"clear down to size scale {out[1]:.4f}" if out[0] is not None else
+               f"do not clear above size scale {g_floor:.4f}")
+            + f" ({rounds} minimisation(s), {steps:,} steps, {time.time() - t0:.1f} s)")
+    return out
+
+
 def contact_ratio(pos, rad, L, Lz=None, slack=0.0):
     """Smallest centre distance (plus `slack`, an overlap allowed) over the
     sum of radii (inf with no pair in reach): the factor all spheres can grow
     by before two of them meet - or overlap by more than `slack`."""
     Lz = float(L if Lz is None else Lz)
-    i, j, d = _sphere_pairs(pos, rad, np.array([L, L, Lz]))
+    # the radius correction grows the spheres by up to 1.35 (generate): every pair that would meet by then
+    i, j, d = _sphere_pairs(pos, rad, np.array([L, L, Lz]), factor=1.36, extra=slack)
     if d.size == 0:
         return math.inf
     return float(np.min((d + slack) / (rad[i] + rad[j])))
@@ -2344,19 +2702,16 @@ def mc_compress(pos, d_excl, L, scale, rng, max_iter=MAX_COMPRESS_ITER, log=None
         _mc_sweeps(pos, r, float(L), 20, 0.02 * float(r.min()), int(rng.integers(1 << 30)), Lz, float(Wt),
                    rho_arr, rho_max, 0.1 if rho is not None else 0.0)
         box = np.array([L, L, Lz])
-        tree = cKDTree(np.mod(pos, box), boxsize=box)
         # every pair that would touch before full size limits the inflation:
         # search to the full-size contact distance. Searching only to the
         # current one found no pair whenever the sweeps had left a little room
         # everywhere, and the size then jumped to full in one step with the
         # spheres overlapping (equal spheres "reached" 82 vol%; v4 and earlier)
-        cand = tree.query_pairs(r=float(d_excl.max()) * (1.0 + 1e-9), output_type="ndarray")
-        if cand.size == 0:
+        ci, cj, cd = _sphere_pairs(pos, 0.5 * np.asarray(d_excl, float), box, factor=1.0 + 1e-9)
+        if cd.size == 0:
             ratio = 1.0 / scale
         else:
-            dv = pos[cand[:, 1]] - pos[cand[:, 0]]
-            dv -= box * np.round(dv / box)
-            ratio = float(np.min(np.linalg.norm(dv, axis=1) / (r[cand[:, 0]] + r[cand[:, 1]])))
+            ratio = float(np.min(cd / (r[ci] + r[cj])))
         if Wt > 0.0:
             # a sphere may grow until it touches a face as well
             ratio = min(ratio, float(np.min(np.minimum(pos[:, 2], Wt - pos[:, 2]) / r)))
@@ -2376,7 +2731,7 @@ def mc_compress(pos, d_excl, L, scale, rng, max_iter=MAX_COMPRESS_ITER, log=None
 # =========================================================================
 @njit(cache=True, fastmath=True, parallel=True)
 def _relax_step(C, Rm, s, tpl, toff, tcnt, tq, tr, gap, ph, same_ok, rotmode, L, g,
-                wpos, wrad, wown, head, nxt, F, T, ncon, max_move, soff, wmax, rgv, rcap, Lz=0.0, Wt=0.0):
+                wpos, wrad, wown, head, nxt, F, T, ncon, max_move, soff, wmax, rgv, rcap, Lz=0.0, Wt=0.0, split=0.0):
     """One steepest-descent step on the clump overlap energy.
 
     The box is periodic, L x L x Lz (Lz = L when 0). Wt > 0 is a film: walls
@@ -2420,28 +2775,58 @@ def _relax_step(C, Rm, s, tpl, toff, tcnt, tq, tr, gap, ph, same_ok, rotmode, L,
         rsum += wrad[a]
         if wrad[a] > rmax:
             rmax = wrad[a]
-    # Cells of the mean sub-sphere diameter (at least a quarter of the largest
-    # radius); each sub-sphere searches as far as its own radius plus the
-    # largest one. With cells of the largest diameter, a 5:1 bimodal mix put
-    # some 60 fines in every cell and each fine tested 1,600 candidates a
-    # step; for equal spheres both are the same.
-    rc = max(rsum / m, 0.25 * rmax)
-    if rc <= 0.0:
-        rc = 0.25 * L                       # no sub-sphere with a radius (see g_lo in clump_pack): a coarse grid
-    nc = max(int(L / (2.0 * rc)), 3)
-    ncz = max(int(Lz / (2.0 * rc)), 3)
-    while nc * nc * ncz > head.shape[0] and (nc > 3 or ncz > 3):
-        nc = max(3, (nc * 7) // 8)
-        ncz = max(3, (ncz * 7) // 8)
+    # Two cell grids when the sub-spheres differ much in size (5.14.0; split > 0, the packing of spheres): those
+    # below the largest by more than split in cells of their own size, searched to their own largest radius, the large ones in cells of
+    # theirs. With one grid every sub-sphere searched as far as its radius plus the largest one: 10,313 spheres of
+    # 2 um among 27 of 20 um tested some 2,000 candidates each a step. One grid (equal sizes, or a narrow spread):
+    # cells of the mean sub-sphere diameter (at least a quarter of the largest radius) - with cells of the largest
+    # diameter, a 5:1 bimodal mix put some 60 fines in every cell.
+    r_s = 0.0
+    n_s = 0
+    s_sum = 0.0
+    for a in range(m):
+        if split > 0.0 and wrad[a] * split < rmax:
+            n_s += 1
+            s_sum += wrad[a]
+            if wrad[a] > r_s:
+                r_s = wrad[a]
+    ng = 2 if (n_s > 0 and n_s < m) else 1
+    if ng == 2:
+        rc0 = max(s_sum / n_s, 0.25 * r_s)
+        rc1 = max((rsum - s_sum) / (m - n_s), 0.25 * rmax)
+    else:
+        r_s = rmax
+        rc0 = max(rsum / m, 0.25 * rmax)
+        rc1 = rc0
+    if rc0 <= 0.0:
+        rc0 = 0.25 * L                      # no sub-sphere with a radius (see g_lo in clump_pack): a coarse grid
+        rc1 = rc0
+    nc = max(int(L / (2.0 * rc0)), 3)
+    ncz = max(int(Lz / (2.0 * rc0)), 3)
+    nc1 = max(int(L / (2.0 * rc1)), 3) if ng == 2 else 0
+    ncz1 = max(int(Lz / (2.0 * rc1)), 3) if ng == 2 else 0
+    while nc * nc * ncz + nc1 * nc1 * ncz1 > head.shape[0] and (nc > 3 or ncz > 3 or nc1 > 3 or ncz1 > 3):
+        if nc * nc * ncz >= nc1 * nc1 * ncz1 and (nc > 3 or ncz > 3):
+            nc = max(3, (nc * 7) // 8)
+            ncz = max(3, (ncz * 7) // 8)
+        else:
+            nc1 = max(3, (nc1 * 7) // 8)
+            ncz1 = max(3, (ncz1 * 7) // 8)
     cs = L / nc
     csz = Lz / ncz
-    for c in range(nc * nc * ncz):
+    off1 = nc * nc * ncz
+    cs1 = L / nc1 if ng == 2 else cs
+    csz1 = Lz / ncz1 if ng == 2 else csz
+    for c in range(off1 + nc1 * nc1 * ncz1):
         head[c] = -1
     for a in range(m):
         x = wpos[a, 0] % L
         y = wpos[a, 1] % L
         z = wpos[a, 2] % Lz
-        c = (int(x / cs) % nc * nc + int(y / cs) % nc) * ncz + int(z / csz) % ncz
+        if ng == 2 and wrad[a] * split >= rmax:
+            c = off1 + (int(x / cs1) % nc1 * nc1 + int(y / cs1) % nc1) * ncz1 + int(z / csz1) % ncz1
+        else:
+            c = (int(x / cs) % nc * nc + int(y / cs) % nc) * ncz + int(z / csz) % ncz
         nxt[a] = head[c]
         head[c] = a
     for i in prange(n):
@@ -2481,79 +2866,87 @@ def _relax_step(C, Rm, s, tpl, toff, tcnt, tq, tr, gap, ph, same_ok, rotmode, L,
                         t0 += (wpos[a, 1] - C[i, 1]) * dl
                         t1 -= (wpos[a, 0] - C[i, 0]) * dl
                         cnt += 1
-            # the cells within reach, each once even where the reach spans
-            # the whole box
-            reach = wrad[a] + rmax
-            kx = int(math.ceil(reach / cs - 1e-9))
-            kz = int(math.ceil(reach / csz - 1e-9))
-            if 2 * kx + 1 >= nc:
-                x0 = 0
-                nx_ = nc
-            else:
-                x0 = cx - kx
-                nx_ = 2 * kx + 1
-            if 2 * kz + 1 >= ncz:
-                z0 = 0
-                nz_ = ncz
-            else:
-                z0 = cz - kz
-                nz_ = 2 * kz + 1
-            y0 = cy - kx if 2 * kx + 1 < nc else 0
-            for jx in range(nx_):
-                for jy in range(nx_):
-                    for jz in range(nz_):
-                        b = head[(((x0 + jx) % nc) * nc + (y0 + jy) % nc) * ncz + (z0 + jz) % ncz]
-                        while b != -1:
-                            ib = wown[b]
-                            if ib != i and not (same_ok[pi] == 1 and pi == ph[ib]):
-                                dx = wpos[b, 0] - wpos[a, 0]
-                                dy = wpos[b, 1] - wpos[a, 1]
-                                dz = wpos[b, 2] - wpos[a, 2]
-                                dx -= L * math.floor(dx / L + 0.5)
-                                dy -= L * math.floor(dy / L + 0.5)
-                                dz -= Lz * math.floor(dz / Lz + 0.5)
-                                d2 = dx * dx + dy * dy + dz * dz
-                                need = wrad[a] + wrad[b]
-                                if d2 < need * need:
-                                    d = math.sqrt(d2)
-                                    if d < 1e-12:
-                                        # coincident centres: opposite pushes for the two
-                                        dx = 1e-6 if a < b else -1e-6
-                                        dy = 0.0
-                                        dz = 0.0
-                                        d = 1e-6
-                                    dl = need - d
-                                    rel = dl / min(wrad[a], wrad[b])
-                                    if rel > worst_i:
-                                        worst_i = rel
-                                    # a is pushed away from b - and a share CENTRE_PUSH of it away from b's
-                                    # particle centre: two particles lying in each other (a centre inside the
-                                    # other) get sphere pushes from every side that cancel, and they never come
-                                    # apart (6,049 irregular grains at 60 vol% placed at 0.55 of their size: no
-                                    # overlap-free state in 9,000 steps); the centre share always separates them
-                                    ex = C[ib, 0] - C[i, 0]
-                                    ey = C[ib, 1] - C[i, 1]
-                                    ez = C[ib, 2] - C[i, 2]
-                                    ex -= L * math.floor(ex / L + 0.5)
-                                    ey -= L * math.floor(ey / L + 0.5)
-                                    ez -= Lz * math.floor(ez / Lz + 0.5)
-                                    ed = math.sqrt(ex * ex + ey * ey + ez * ez)
-                                    if ed < 1e-12:
-                                        ex = 1.0 if i < ib else -1.0
-                                        ey = 0.0
-                                        ez = 0.0
-                                        ed = 1.0
-                                    fx = -0.5 * dl * ((1.0 - CENTRE_PUSH) * dx / d + CENTRE_PUSH * ex / ed)
-                                    fy = -0.5 * dl * ((1.0 - CENTRE_PUSH) * dy / d + CENTRE_PUSH * ey / ed)
-                                    fz = -0.5 * dl * ((1.0 - CENTRE_PUSH) * dz / d + CENTRE_PUSH * ez / ed)
-                                    f0 += fx
-                                    f1 += fy
-                                    f2 += fz
-                                    t0 += ra1 * fz - ra2 * fy
-                                    t1 += ra2 * fx - ra0 * fz
-                                    t2 += ra0 * fy - ra1 * fx
-                                    cnt += 1
-                            b = nxt[b]
+            for kg in range(ng):
+                if kg == 0:
+                    gnc, gncz, gcs, gcsz, goff, rfar = nc, ncz, cs, csz, 0, r_s
+                else:
+                    gnc, gncz, gcs, gcsz, goff, rfar = nc1, ncz1, cs1, csz1, off1, rmax
+                cx = int(x / gcs) % gnc
+                cy = int(y / gcs) % gnc
+                cz = int(z / gcsz) % gncz
+                # the cells within reach, each once even where the reach spans
+                # the whole box
+                reach = wrad[a] + rfar
+                kx = int(math.ceil(reach / gcs - 1e-9))
+                kz = int(math.ceil(reach / gcsz - 1e-9))
+                if 2 * kx + 1 >= gnc:
+                    x0 = 0
+                    nx_ = gnc
+                else:
+                    x0 = cx - kx
+                    nx_ = 2 * kx + 1
+                if 2 * kz + 1 >= gncz:
+                    z0 = 0
+                    nz_ = gncz
+                else:
+                    z0 = cz - kz
+                    nz_ = 2 * kz + 1
+                y0 = cy - kx if 2 * kx + 1 < gnc else 0
+                for jx in range(nx_):
+                    for jy in range(nx_):
+                        for jz in range(nz_):
+                            b = head[goff + (((x0 + jx) % gnc) * gnc + (y0 + jy) % gnc) * gncz + (z0 + jz) % gncz]
+                            while b != -1:
+                                ib = wown[b]
+                                if ib != i and not (same_ok[pi] == 1 and pi == ph[ib]):
+                                    dx = wpos[b, 0] - wpos[a, 0]
+                                    dy = wpos[b, 1] - wpos[a, 1]
+                                    dz = wpos[b, 2] - wpos[a, 2]
+                                    dx -= L * math.floor(dx / L + 0.5)
+                                    dy -= L * math.floor(dy / L + 0.5)
+                                    dz -= Lz * math.floor(dz / Lz + 0.5)
+                                    d2 = dx * dx + dy * dy + dz * dz
+                                    need = wrad[a] + wrad[b]
+                                    if d2 < need * need:
+                                        d = math.sqrt(d2)
+                                        if d < 1e-12:
+                                            # coincident centres: opposite pushes for the two
+                                            dx = 1e-6 if a < b else -1e-6
+                                            dy = 0.0
+                                            dz = 0.0
+                                            d = 1e-6
+                                        dl = need - d
+                                        rel = dl / min(wrad[a], wrad[b])
+                                        if rel > worst_i:
+                                            worst_i = rel
+                                        # a is pushed away from b - and a share CENTRE_PUSH of it away from b's
+                                        # particle centre: two particles lying in each other (a centre inside the
+                                        # other) get sphere pushes from every side that cancel, and they never come
+                                        # apart (6,049 irregular grains at 60 vol% placed at 0.55 of their size: no
+                                        # overlap-free state in 9,000 steps); the centre share always separates them
+                                        ex = C[ib, 0] - C[i, 0]
+                                        ey = C[ib, 1] - C[i, 1]
+                                        ez = C[ib, 2] - C[i, 2]
+                                        ex -= L * math.floor(ex / L + 0.5)
+                                        ey -= L * math.floor(ey / L + 0.5)
+                                        ez -= Lz * math.floor(ez / Lz + 0.5)
+                                        ed = math.sqrt(ex * ex + ey * ey + ez * ez)
+                                        if ed < 1e-12:
+                                            ex = 1.0 if i < ib else -1.0
+                                            ey = 0.0
+                                            ez = 0.0
+                                            ed = 1.0
+                                        fx = -0.5 * dl * ((1.0 - CENTRE_PUSH) * dx / d + CENTRE_PUSH * ex / ed)
+                                        fy = -0.5 * dl * ((1.0 - CENTRE_PUSH) * dy / d + CENTRE_PUSH * ey / ed)
+                                        fz = -0.5 * dl * ((1.0 - CENTRE_PUSH) * dz / d + CENTRE_PUSH * ez / ed)
+                                        f0 += fx
+                                        f1 += fy
+                                        f2 += fz
+                                        t0 += ra1 * fz - ra2 * fy
+                                        t1 += ra2 * fx - ra0 * fz
+                                        t2 += ra0 * fy - ra1 * fx
+                                        cnt += 1
+                                b = nxt[b]
         F[i, 0] = f0
         F[i, 1] = f1
         F[i, 2] = f2
@@ -2648,6 +3041,1722 @@ def _relax_step(C, Rm, s, tpl, toff, tcnt, tq, tr, gap, ph, same_ok, rotmode, L,
         Rm[i, 1, 1] = Rm[i, 2, 2] * Rm[i, 0, 0] - Rm[i, 2, 0] * Rm[i, 0, 2]
         Rm[i, 1, 2] = Rm[i, 2, 0] * Rm[i, 0, 1] - Rm[i, 2, 1] * Rm[i, 0, 0]
     return worst
+
+
+# =========================================================================
+# exact packing of ellipsoids (5.14.0)
+# =========================================================================
+# Spheroids went to the clump relaxation, whose clumps are spheres inside the shape: a platelet's thin rims are not
+# covered, the exact shapes overlapped there once drawn, and the overlap repair shrank them - 1,063 of 1,134 random
+# platelets (c/a 0.2) at 55 vol%, to 45.7 vol%. Ellipsoids (spheres, spheroids, triaxial) are packed instead with
+# their exact contact function (Perram & Wertheim, J. Comput. Phys. 58 (1985) 409): F(lambda) = lambda (1 - lambda)
+# r^T C^-1 r, C = (1 - lambda) M_a + lambda M_b with M the shape matrix (axes squared), mu = sqrt(max F) < 1 where two
+# overlap. The energy s0^2 (1 - mu)^2 / 2 of every overlapping pair (spheres: the harmonic overlap of jam_spheres) is
+# minimised over positions and orientations (FIRE), from random positions at full size, with the size bisected
+# where it does not vanish. A particle drawn at random orientation keeps its axis within ELL_CONE degrees of it: free
+# turns let random platelets lie down together while they were compressed (mean |cos| to z 0.88 from 0.50).
+ELL_CONE = 30.0              # degrees a randomly oriented particle may turn from its drawn axis (random platelets
+                             # c/a 0.2 jam at 0.555 / 0.590 within 20 / 40 degrees, mean |cos| to z 0.48 / 0.53 from 0.50;
+                             # turning freely they lay down together: 0.665, 0.88)
+
+
+@njit(cache=True)
+def _ell_inv3(C):
+    a, b, c = C[0, 0], C[0, 1], C[0, 2]
+    d, e, f = C[1, 0], C[1, 1], C[1, 2]
+    g, h, k = C[2, 0], C[2, 1], C[2, 2]
+    A = e * k - f * h
+    B = -(d * k - f * g)
+    Cc = d * h - e * g
+    det = a * A + b * B + c * Cc
+    inv = np.empty((3, 3))
+    inv[0, 0] = A / det
+    inv[1, 0] = B / det
+    inv[2, 0] = Cc / det
+    inv[0, 1] = -(b * k - c * h) / det
+    inv[1, 1] = (a * k - c * g) / det
+    inv[2, 1] = -(a * h - b * g) / det
+    inv[0, 2] = (b * f - c * e) / det
+    inv[1, 2] = -(a * f - c * d) / det
+    inv[2, 2] = (a * e - b * d) / det
+    return inv
+
+
+@njit(cache=True)
+def _ell_pw(r, Ma, Mb):
+    """(F*, lambda*, n = C^-1 r) of the Perram-Wertheim function: Newton on dF/dlambda (F is concave in lambda)."""
+    lam = 0.5
+    C = np.empty((3, 3))
+    n = np.empty(3)
+    Dn = np.empty(3)
+    CiDn = np.empty(3)
+    for it in range(40):
+        for p in range(3):
+            for q in range(3):
+                C[p, q] = (1.0 - lam) * Ma[p, q] + lam * Mb[p, q]
+        Ci = _ell_inv3(C)
+        for p in range(3):
+            n[p] = Ci[p, 0] * r[0] + Ci[p, 1] * r[1] + Ci[p, 2] * r[2]
+        for p in range(3):
+            Dn[p] = ((Mb[p, 0] - Ma[p, 0]) * n[0] + (Mb[p, 1] - Ma[p, 1]) * n[1] + (Mb[p, 2] - Ma[p, 2]) * n[2])
+        for p in range(3):
+            CiDn[p] = Ci[p, 0] * Dn[0] + Ci[p, 1] * Dn[1] + Ci[p, 2] * Dn[2]
+        rn = r[0] * n[0] + r[1] * n[1] + r[2] * n[2]
+        nDn = n[0] * Dn[0] + n[1] * Dn[1] + n[2] * Dn[2]
+        DnCiDn = Dn[0] * CiDn[0] + Dn[1] * CiDn[1] + Dn[2] * CiDn[2]
+        F1 = (1.0 - 2.0 * lam) * rn - lam * (1.0 - lam) * nDn
+        F2 = -2.0 * rn - 2.0 * (1.0 - 2.0 * lam) * nDn + 2.0 * lam * (1.0 - lam) * DnCiDn
+        if F2 >= 0.0:
+            F2 = -1e-300
+        new = lam - F1 / F2
+        if new <= 0.0:
+            new = 0.5 * lam
+        elif new >= 1.0:
+            new = 0.5 * (lam + 1.0)
+        if abs(new - lam) < 1e-12:
+            lam = new
+            break
+        lam = new
+    for p in range(3):
+        for q in range(3):
+            C[p, q] = (1.0 - lam) * Ma[p, q] + lam * Mb[p, q]
+    Ci = _ell_inv3(C)
+    out = np.empty(3)
+    for p in range(3):
+        out[p] = Ci[p, 0] * r[0] + Ci[p, 1] * r[1] + Ci[p, 2] * r[2]
+    F = lam * (1.0 - lam) * (r[0] * out[0] + r[1] * out[1] + r[2] * out[2])
+    return F, lam, out
+
+
+@njit(parallel=True, cache=True)
+def _ell_mats(Q, ax2, M):
+    for i in prange(Q.shape[0]):
+        for p in range(3):
+            for q in range(3):
+                s = 0.0
+                for k in range(3):
+                    s += ax2[i, k] * Q[i, k, p] * Q[i, k, q]
+                M[i, p, q] = s
+
+
+@njit(parallel=True, cache=True)
+def _ell_forces(x, M, Rb, L, Lz, Wt, start, lst, s0, F, T, Ui):
+    """Forces, torques and energies of the overlaps, each particle summing its own pairs (Rb: bounding radii; Wt > 0:
+    walls at z = 0 and z = Wt)."""
+    n = x.shape[0]
+    for i in prange(n):
+        r = np.empty(3)
+        fx = 0.0
+        fy = 0.0
+        fz = 0.0
+        tx = 0.0
+        ty = 0.0
+        tz = 0.0
+        u = 0.0
+        Ma = M[i]
+        for q in range(start[i], start[i + 1]):
+            j = lst[q]
+            dx = x[j, 0] - x[i, 0]
+            dy = x[j, 1] - x[i, 1]
+            dz = x[j, 2] - x[i, 2]
+            dx -= L * math.floor(dx / L + 0.5)
+            dy -= L * math.floor(dy / L + 0.5)
+            dz -= Lz * math.floor(dz / Lz + 0.5)
+            d2 = dx * dx + dy * dy + dz * dz
+            sb = Rb[i] + Rb[j]
+            if d2 >= sb * sb:
+                continue
+            if d2 < 1e-24 * sb * sb:
+                dx = 1e-6 * sb if i < j else -1e-6 * sb
+            r[0] = dx
+            r[1] = dy
+            r[2] = dz
+            Fs, lam, nv = _ell_pw(r, Ma, M[j])
+            if Fs >= 1.0:
+                continue
+            mu = math.sqrt(max(Fs, 1e-30))
+            ov = 1.0 - mu
+            u += 0.25 * s0 * s0 * ov * ov
+            c = s0 * s0 * ov * lam * (1.0 - lam) / mu
+            fx -= c * nv[0]
+            fy -= c * nv[1]
+            fz -= c * nv[2]
+            mx = Ma[0, 0] * nv[0] + Ma[0, 1] * nv[1] + Ma[0, 2] * nv[2]
+            my = Ma[1, 0] * nv[0] + Ma[1, 1] * nv[1] + Ma[1, 2] * nv[2]
+            mz = Ma[2, 0] * nv[0] + Ma[2, 1] * nv[1] + Ma[2, 2] * nv[2]
+            ct = s0 * s0 * ov / mu * lam * (1.0 - lam) * (1.0 - lam)
+            tx -= ct * (my * nv[2] - mz * nv[1])
+            ty -= ct * (mz * nv[0] - mx * nv[2])
+            tz -= ct * (mx * nv[1] - my * nv[0])
+        if Wt > 0.0:
+            hz = math.sqrt(Ma[2, 2])                # half the particle's extent along z
+            for side in range(2):
+                ov = hz - x[i, 2] if side == 0 else x[i, 2] + hz - Wt
+                if ov > 0.0:
+                    u += 0.5 * ov * ov
+                    fz += ov if side == 0 else -ov
+                    tx -= ov * Ma[1, 2] / hz
+                    ty += ov * Ma[0, 2] / hz
+        F[i, 0] = fx
+        F[i, 1] = fy
+        F[i, 2] = fz
+        T[i, 0] = tx
+        T[i, 1] = ty
+        T[i, 2] = tz
+        Ui[i] = u
+
+
+@njit(cache=True)
+def _ell_rotate(Q, i, ax, ay, az):
+    ang = math.sqrt(ax * ax + ay * ay + az * az)
+    if ang < 1e-15:
+        return
+    ux = ax / ang
+    uy = ay / ang
+    uz = az / ang
+    ca = math.cos(ang)
+    sa = math.sin(ang)
+    oc = 1.0 - ca
+    q00 = ca + ux * ux * oc
+    q01 = ux * uy * oc - uz * sa
+    q02 = ux * uz * oc + uy * sa
+    q10 = uy * ux * oc + uz * sa
+    q11 = ca + uy * uy * oc
+    q12 = uy * uz * oc - ux * sa
+    q20 = uz * ux * oc - uy * sa
+    q21 = uz * uy * oc + ux * sa
+    q22 = ca + uz * uz * oc
+    for r in range(3):
+        a0 = Q[i, r, 0]
+        a1 = Q[i, r, 1]
+        a2 = Q[i, r, 2]
+        Q[i, r, 0] = q00 * a0 + q01 * a1 + q02 * a2
+        Q[i, r, 1] = q10 * a0 + q11 * a1 + q12 * a2
+        Q[i, r, 2] = q20 * a0 + q21 * a1 + q22 * a2
+    nz0 = math.sqrt(Q[i, 2, 0] ** 2 + Q[i, 2, 1] ** 2 + Q[i, 2, 2] ** 2)
+    for c in range(3):
+        Q[i, 2, c] /= nz0
+    dp = Q[i, 0, 0] * Q[i, 2, 0] + Q[i, 0, 1] * Q[i, 2, 1] + Q[i, 0, 2] * Q[i, 2, 2]
+    for c in range(3):
+        Q[i, 0, c] -= dp * Q[i, 2, c]
+    nx0 = math.sqrt(Q[i, 0, 0] ** 2 + Q[i, 0, 1] ** 2 + Q[i, 0, 2] ** 2)
+    for c in range(3):
+        Q[i, 0, c] /= nx0
+    Q[i, 1, 0] = Q[i, 2, 1] * Q[i, 0, 2] - Q[i, 2, 2] * Q[i, 0, 1]
+    Q[i, 1, 1] = Q[i, 2, 2] * Q[i, 0, 0] - Q[i, 2, 0] * Q[i, 0, 2]
+    Q[i, 1, 2] = Q[i, 2, 0] * Q[i, 0, 1] - Q[i, 2, 1] * Q[i, 0, 0]
+
+
+@njit(cache=True)
+def _ell_cone(Q, z0, cosmax, i):
+    """The axis turned back onto the edge of the cone about its drawn direction z0 where it left it."""
+    zx = Q[i, 2, 0]
+    zy = Q[i, 2, 1]
+    zz = Q[i, 2, 2]
+    c = zx * z0[i, 0] + zy * z0[i, 1] + zz * z0[i, 2]
+    if c >= cosmax:
+        return False
+    ax = zy * z0[i, 2] - zz * z0[i, 1]
+    ay = zz * z0[i, 0] - zx * z0[i, 2]
+    az = zx * z0[i, 1] - zy * z0[i, 0]
+    sn = math.sqrt(ax * ax + ay * ay + az * az)
+    if sn < 1e-15:
+        return False
+    ang = math.atan2(sn, c) - math.acos(cosmax)
+    _ell_rotate(Q, i, ax / sn * ang, ay / sn * ang, az / sn * ang)
+    return True
+
+
+@njit(cache=True)
+def _ell_cone_push(T, w, Q, z0, cosmax, i):
+    """At the cone's edge: the torque and the turning rate that would take the axis further out are removed (a
+    constraint, so that the minimisation converges there instead of turning out and being set back every step)."""
+    zx = Q[i, 2, 0]
+    zy = Q[i, 2, 1]
+    zz = Q[i, 2, 2]
+    c = zx * z0[i, 0] + zy * z0[i, 1] + zz * z0[i, 2]
+    if c > cosmax + 1e-9:
+        return
+    kx = z0[i, 1] * zz - z0[i, 2] * zy
+    ky = z0[i, 2] * zx - z0[i, 0] * zz
+    kz = z0[i, 0] * zy - z0[i, 1] * zx
+    kn = math.sqrt(kx * kx + ky * ky + kz * kz)
+    if kn < 1e-15:
+        return
+    kx /= kn
+    ky /= kn
+    kz /= kn
+    tk = T[i, 0] * kx + T[i, 1] * ky + T[i, 2] * kz
+    if tk > 0.0:
+        T[i, 0] -= tk * kx
+        T[i, 1] -= tk * ky
+        T[i, 2] -= tk * kz
+    wk = w[i, 0] * kx + w[i, 1] * ky + w[i, 2] * kz
+    if wk > 0.0:
+        w[i, 0] -= wk * kx
+        w[i, 1] -= wk * ky
+        w[i, 2] -= wk * kz
+
+
+@njit(cache=True)
+def _ell_torque_rule(T, Q, rotmode, i):
+    """The part of the torque the orientation rule lets act (see _rotmode): -1 none, 0 all, 1 about the particle's
+    own z axis, 2 about its own z axis and the box z axis."""
+    m = rotmode[i]
+    if m < 0:
+        T[i, 0] = 0.0
+        T[i, 1] = 0.0
+        T[i, 2] = 0.0
+    elif m == 1 or m == 2:
+        zx = Q[i, 2, 0]
+        zy = Q[i, 2, 1]
+        zz = Q[i, 2, 2]
+        sp = T[i, 0] * zx + T[i, 1] * zy + T[i, 2] * zz
+        tz = T[i, 2]
+        T[i, 0] = sp * zx
+        T[i, 1] = sp * zy
+        T[i, 2] = sp * zz
+        if m == 2:
+            T[i, 2] += tz - sp * zz * zz
+
+
+@njit(cache=True)
+def _ell_fire(x, Q, ax2, Rb, rg, rotmode, L, Lz, Wt, start, lst, s0, M, F, T, Ui, v, w, x_ref, half_skin, st,
+              max_steps, utol, ftol, z0, cosmax):
+    """FIRE on positions and orientations (the turn scaled by the radius of gyration rg); returns (code, steps) as
+    _jam_fire."""
+    n = x.shape[0]
+    dt = st[0]
+    a = st[1]
+    since = st[2]
+    for it in range(max_steps):
+        P = 0.0
+        vn = 0.0
+        fn = 0.0
+        for i in range(n):
+            for k in range(3):
+                P += F[i, k] * v[i, k] + T[i, k] / rg[i] * w[i, k]
+                vn += v[i, k] * v[i, k] + w[i, k] * w[i, k]
+                fn += F[i, k] * F[i, k] + (T[i, k] / rg[i]) ** 2
+        if P > 0.0:
+            sc = math.sqrt(vn) / max(math.sqrt(fn), 1e-300)
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = (1.0 - a) * v[i, k] + a * F[i, k] * sc
+                    w[i, k] = (1.0 - a) * w[i, k] + a * T[i, k] / rg[i] * sc
+            if since > 5:
+                dt = min(dt * 1.1, 0.25)
+                a *= 0.99
+            since += 1
+        else:
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = 0.0
+                    w[i, k] = 0.0
+            dt *= 0.5
+            a = 0.1
+            since = 0
+        dmax2 = 0.0
+        for i in range(n):
+            for k in range(3):
+                v[i, k] += F[i, k] * dt
+                w[i, k] += T[i, k] / rg[i] * dt
+                x[i, k] += v[i, k] * dt
+            _ell_rotate(Q, i, w[i, 0] * dt / rg[i], w[i, 1] * dt / rg[i], w[i, 2] * dt / rg[i])
+            if rotmode[i] == 0 and cosmax > -1.0:
+                _ell_cone(Q, z0, cosmax, i)
+            ex = x[i, 0] - x_ref[i, 0]
+            ey = x[i, 1] - x_ref[i, 1]
+            ez = x[i, 2] - x_ref[i, 2]
+            e2 = ex * ex + ey * ey + ez * ez
+            if e2 > dmax2:
+                dmax2 = e2
+        _ell_mats(Q, ax2, M)
+        _ell_forces(x, M, Rb, L, Lz, Wt, start, lst, s0, F, T, Ui)
+        for i in range(n):
+            _ell_torque_rule(T, Q, rotmode, i)
+            if rotmode[i] == 0 and cosmax > -1.0:
+                _ell_cone_push(T, w, Q, z0, cosmax, i)
+        U = 0.0
+        f2 = 0.0
+        for i in range(n):
+            U += Ui[i]
+            fi = F[i, 0] ** 2 + F[i, 1] ** 2 + F[i, 2] ** 2 + (T[i, 0] ** 2 + T[i, 1] ** 2 + T[i, 2] ** 2) / rg[i] ** 2
+            if fi > f2:
+                f2 = fi
+        st[0] = dt
+        st[1] = a
+        st[2] = since
+        if U / n < utol:
+            return 0, it + 1
+        if math.sqrt(f2) < ftol:                    # the largest, as _jam_fire
+            return 1, it + 1
+        if math.sqrt(dmax2) > half_skin:
+            return 3, it + 1
+    return 2, max_steps
+
+
+def _ell_minimise(x, Q, semi, rotmode, L, Lz, Wt, z0, cosmax, max_steps=JAM_FIRE_STEPS, should_stop=None,
+                  progress=None):
+    """Minimises the overlap energy of ellipsoids (semi-axes along their own x, y, z) in place: (cleared, steps)."""
+    n = len(x)
+    ax2 = np.ascontiguousarray(semi ** 2)
+    Rb = np.ascontiguousarray(semi.max(axis=1))
+    rg = np.sqrt(np.mean(semi ** 2, axis=1))
+    s0 = float(np.mean(2.0 * np.cbrt(semi.prod(axis=1))))
+    rmax = float(Rb.max())
+    skin = JAM_FIRE_SKIN * float(np.mean(semi.min(axis=1)))
+    rc = max(float(np.mean(Rb)), 0.25 * rmax)
+    nc = max(int(L / (2.0 * rc)), 3)
+    ncz = max(int(Lz / (2.0 * rc)), 3)
+    while nc * nc * ncz > 60_000_000 and (nc > 3 or ncz > 3):
+        nc, ncz = max(3, (nc * 7) // 8), max(3, (ncz * 7) // 8)
+    head = np.empty(nc * nc * ncz, np.int64)
+    nxt = np.empty(n, np.int64)
+    cnt = np.zeros(n, np.int64)
+    start = np.zeros(n + 1, np.int64)
+    M = np.empty((n, 3, 3))
+    F = np.zeros((n, 3))
+    T = np.zeros((n, 3))
+    Ui = np.zeros(n)
+    v = np.zeros((n, 3))
+    w = np.zeros((n, 3))
+    st = np.array([0.05, 0.1, 0.0])
+    steps = 0
+    utol, ftol = JAM_FIRE_UTOL * s0 * s0, 1e-11 * s0
+    while True:
+        if should_stop is not None and should_stop():
+            raise InterruptedError
+        x[:, :2] %= L
+        if Wt <= 0.0:
+            x[:, 2] %= Lz
+        _jam_cells(x, float(L), float(Lz), nc, ncz, head, nxt)
+        _jam_neighbours(x, Rb, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, True, start, start)
+        start[1:] = np.cumsum(cnt)
+        lst = np.empty(int(start[-1]), np.int64)
+        _jam_neighbours(x, Rb, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, False, start, lst)
+        _ell_mats(Q, ax2, M)
+        _ell_forces(x, M, Rb, float(L), float(Lz), float(Wt), start, lst, s0, F, T, Ui)
+        for i in range(n):
+            _ell_torque_rule(T, Q, rotmode, i)
+            if rotmode[i] == 0 and cosmax > -1.0:
+                _ell_cone_push(T, w, Q, z0, cosmax, i)
+        if float(Ui.sum()) / n < utol:
+            return True, steps
+        if progress is not None:
+            progress(steps, float(Ui.sum()) / n / (s0 * s0))
+        code, it = _ell_fire(x, Q, ax2, Rb, rg, rotmode, float(L), float(Lz), float(Wt), start, lst, s0, M, F, T, Ui,
+                             v, w, x.copy(), 0.5 * skin, st, max_steps - steps, utol, ftol, z0, cosmax)
+        steps += it
+        if code != 3 or steps >= max_steps:
+            return code == 0, steps
+
+
+def ellipsoid_semi(codes, Ps):
+    """(n, 3) semi-axes along each particle's own x, y, z when every particle is a sphere or a spheroid (an
+    ellipsoid), else None."""
+    codes = np.asarray(codes)
+    if len(codes) == 0 or not np.all((codes == 0) | (codes == 1)):
+        return None
+    P = np.asarray(Ps, float)
+    a = P[:, 0]
+    b = np.where((codes == 1) & (P[:, 2] > 0.0), P[:, 2], a)
+    c = np.where(codes == 1, P[:, 1], a)
+    return np.ascontiguousarray(np.column_stack([a, b, c]))
+
+
+def jam_ellipsoids(C, Rs, semi, rotmode, L, Lz, Wt, g_floor=0.0, log=None, should_stop=None):
+    """Ellipsoids from the centres C and orientations Rs (rows: their axes) at full size, packed by minimising their
+    overlap energy (_ell_minimise), the size bisected where it does not vanish (as jam_spheres). Returns
+    (centres, orientations, size scale)."""
+    t0 = time.time()
+    x = np.ascontiguousarray(C, float).copy()
+    Q = np.ascontiguousarray(Rs, float).copy()
+    z0 = Q[:, 2, :].copy()
+    cosmax = math.cos(math.radians(ELL_CONE)) if ELL_CONE < 180.0 else -2.0
+    t_log = [time.time()]
+    cur = {"g": 1.0}
+
+    def progress(st, e):
+        if log is not None and time.time() - t_log[0] > 10.0:
+            log(f"    exact packing: size scale {cur['g']:.4f}, {st:,} steps, overlap energy {e:.3g}")
+            t_log[0] = time.time()
+    ok, steps = _ell_minimise(x, Q, semi, rotmode, L, Lz, Wt, z0, cosmax, should_stop=should_stop, progress=progress)
+    rounds = 1
+    if ok:
+        out = (x, Q, 1.0)
+    else:
+        hi, lo, st_hi, st_lo, g = 1.0, None, (x, Q), None, 1.0 - JAM_FIRE_STEP
+        floor_tried = False
+        while True:
+            if g <= g_floor * (1.0 + JAM_FIRE_REL):
+                if lo is not None or floor_tried or g_floor <= 0.0:
+                    break
+                g, floor_tried = g_floor * (1.0 + 2.0 * JAM_FIRE_REL), True
+            base = st_lo if st_lo is not None else st_hi
+            xt, Qt = base[0].copy(), base[1].copy()
+            cur["g"] = g
+            ok, it = _ell_minimise(xt, Qt, g * semi, rotmode, L, Lz, Wt, z0, cosmax, should_stop=should_stop,
+                                   progress=progress)
+            steps += it
+            rounds += 1
+            if ok:
+                lo, st_lo = g, (xt, Qt)
+            else:
+                hi, st_hi = g, (xt, Qt)
+            if lo is None:
+                if floor_tried:
+                    break
+                g *= 1.0 - JAM_FIRE_STEP
+                continue
+            if hi / lo - 1.0 < JAM_FIRE_REL:
+                break
+            g = 0.5 * (lo + hi)
+        if lo is not None and hi >= 1.0 and lo >= 1.0 - 2.0 * JAM_FIRE_REL:
+            lo = 1.0
+        out = (st_lo[0], st_lo[1], lo) if st_lo is not None else (None, None, g_floor)
+    if log is not None:
+        iso = bool(np.any(np.asarray(rotmode) == 0))
+        log(f"  exact packing of {len(semi):,} ellipsoids (Perram-Wertheim contact, FIRE on positions and orientations"
+            + (f"; random orientations kept within {ELL_CONE:g} degrees of their draw" if iso else "") + "): "
+            + ("clear at their full size" if out[2] >= 1.0 else f"clear down to size scale {out[2]:.4f}")
+            + f" ({rounds} minimisation(s), {steps:,} steps, {time.time() - t0:.1f} s)")
+    return out
+
+
+# ---- aligned cylinders (5.14.0) -------------------------------------------------------------------------------
+# Rods all along one box axis went to the clump relaxation, which crept: L/d 10 at 60 vol% stood at 0.94 of the size
+# after 23,000 steps (20 minutes). Two cylinders with parallel axes overlap where their cross-sections (discs) overlap
+# and their spans along the axis overlap too, and the least shift that parts them is the smaller of the two overlaps -
+# radial (r_i + r_j - distance of the axes) or axial (half lengths - axial distance). The energy minimised here (FIRE,
+# translations only, the size bisected as for spheres) is m^2 / 2 with m = radial x axial / (radial + axial): the
+# smaller overlap where the two differ much, smooth between, zero exactly where the cylinders part.
+@njit(parallel=True, cache=True)
+def _cyl_forces(x, rad, hl, L, Lz, Wt, wall_h, start, lst, F, Ui):
+    """Forces of the overlap energy of cylinders along z (radii rad, half lengths hl): per pair
+    min(radial, axial overlap)^2 / 2, pushed along the cheaper direction. Wt > 0: walls at z = 0 and Wt meet the
+    particle's half extent wall_h along z."""
+    n = x.shape[0]
+    for i in prange(n):
+        fx = 0.0
+        fy = 0.0
+        fz = 0.0
+        u = 0.0
+        for q in range(start[i], start[i + 1]):
+            j = lst[q]
+            dx = x[i, 0] - x[j, 0]
+            dy = x[i, 1] - x[j, 1]
+            dz = x[i, 2] - x[j, 2]
+            dx -= L * math.floor(dx / L + 0.5)
+            dy -= L * math.floor(dy / L + 0.5)
+            dz -= Lz * math.floor(dz / Lz + 0.5)
+            rp = math.sqrt(dx * dx + dy * dy)
+            orr = rad[i] + rad[j] - rp
+            oz = hl[i] + hl[j] - abs(dz)
+            if orr <= 0.0 or oz <= 0.0:
+                continue
+            # m = orr oz / (orr + oz): the smaller overlap where the two differ much (the shift that parts them),
+            # smooth where they are alike; energy m^2 / 2, pushed radially by m (oz / (orr + oz))^2, axially by
+            # m (orr / (orr + oz))^2 (a plain min of the two left frustrated minima: discs jammed at 16 vol%)
+            ssum = orr + oz
+            m = orr * oz / ssum
+            u += 0.25 * m * m
+            fr = m * (oz / ssum) ** 2
+            fa = m * (orr / ssum) ** 2
+            if rp < 1e-12 * (rad[i] + rad[j]):
+                dx = 1e-6 if i < j else -1e-6
+                dy = 0.0
+                rp = 1e-6
+            fx += fr * dx / rp
+            fy += fr * dy / rp
+            if dz > 0.0:
+                fz += fa
+            elif dz < 0.0:
+                fz -= fa
+            else:
+                fz += fa if i < j else -fa
+        if Wt > 0.0:
+            lo = wall_h[i] - x[i, 2]
+            if lo > 0.0:
+                u += 0.5 * lo * lo
+                fz += lo
+            hi = x[i, 2] + wall_h[i] - Wt
+            if hi > 0.0:
+                u += 0.5 * hi * hi
+                fz -= hi
+        F[i, 0] = fx
+        F[i, 1] = fy
+        F[i, 2] = fz
+        Ui[i] = u
+
+
+@njit(cache=True)
+def _cyl_fire(x, v, F, rad, hl, L, Lz, Wt, wall_h, start, lst, Ui, x_ref, half_skin, st, max_steps, utol, ftol):
+    n = x.shape[0]
+    dt = st[0]
+    a = st[1]
+    since = st[2]
+    for it in range(max_steps):
+        P = 0.0
+        vn = 0.0
+        fn = 0.0
+        for i in range(n):
+            for k in range(3):
+                P += F[i, k] * v[i, k]
+                vn += v[i, k] * v[i, k]
+                fn += F[i, k] * F[i, k]
+        if P > 0.0:
+            sc = math.sqrt(vn) / max(math.sqrt(fn), 1e-300)
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = (1.0 - a) * v[i, k] + a * F[i, k] * sc
+            if since > 5:
+                dt = min(dt * 1.1, 0.25)
+                a *= 0.99
+            since += 1
+        else:
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = 0.0
+            dt *= 0.5
+            a = 0.1
+            since = 0
+        dmax2 = 0.0
+        for i in range(n):
+            for k in range(3):
+                v[i, k] += F[i, k] * dt
+                x[i, k] += v[i, k] * dt
+            ex = x[i, 0] - x_ref[i, 0]
+            ey = x[i, 1] - x_ref[i, 1]
+            ez = x[i, 2] - x_ref[i, 2]
+            e2 = ex * ex + ey * ey + ez * ez
+            if e2 > dmax2:
+                dmax2 = e2
+        _cyl_forces(x, rad, hl, L, Lz, Wt, wall_h, start, lst, F, Ui)
+        U = 0.0
+        f2 = 0.0
+        for i in range(n):
+            U += Ui[i]
+            fi = F[i, 0] ** 2 + F[i, 1] ** 2 + F[i, 2] ** 2
+            if fi > f2:
+                f2 = fi
+        st[0] = dt
+        st[1] = a
+        st[2] = since
+        if U / n < utol:
+            return 0, it + 1
+        if math.sqrt(f2) < ftol:
+            return 1, it + 1
+        if math.sqrt(dmax2) > half_skin:
+            return 3, it + 1
+    return 2, max_steps
+
+
+def _cyl_minimise(x, rad, hl, L, Lz, Wt, wall_h, max_steps=JAM_FIRE_STEPS, should_stop=None, progress=None):
+    n = len(x)
+    rb = np.ascontiguousarray(np.sqrt(rad * rad + hl * hl))      # bounding spheres for the neighbour list
+    rm = float(np.mean(rad))
+    rmax = float(rb.max())
+    skin = JAM_FIRE_SKIN * rm
+    rc = max(float(np.mean(rb)), 0.25 * rmax)
+    nc = max(int(L / (2.0 * rc)), 3)
+    ncz = max(int(Lz / (2.0 * rc)), 3)
+    while nc * nc * ncz > 60_000_000 and (nc > 3 or ncz > 3):
+        nc, ncz = max(3, (nc * 7) // 8), max(3, (ncz * 7) // 8)
+    head = np.empty(nc * nc * ncz, np.int64)
+    nxt = np.empty(n, np.int64)
+    cnt = np.zeros(n, np.int64)
+    start = np.zeros(n + 1, np.int64)
+    v = np.zeros_like(x)
+    F = np.zeros_like(x)
+    Ui = np.zeros(n)
+    st = np.array([0.05, 0.1, 0.0])
+    steps = 0
+    while True:
+        if should_stop is not None and should_stop():
+            raise InterruptedError
+        x[:, :2] %= L
+        if Wt <= 0.0:
+            x[:, 2] %= Lz
+        _jam_cells(x, float(L), float(Lz), nc, ncz, head, nxt)
+        _jam_neighbours(x, rb, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, True, start, start)
+        start[1:] = np.cumsum(cnt)
+        lst = np.empty(int(start[-1]), np.int64)
+        _jam_neighbours(x, rb, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, False, start, lst)
+        _cyl_forces(x, rad, hl, float(L), float(Lz), float(Wt), wall_h, start, lst, F, Ui)
+        if float(Ui.sum()) / n < JAM_FIRE_UTOL * rm * rm:
+            return True, steps
+        if progress is not None:
+            progress(steps, float(Ui.sum()) / n / (rm * rm))
+        code, it = _cyl_fire(x, v, F, rad, hl, float(L), float(Lz), float(Wt), wall_h, start, lst, Ui, x.copy(),
+                             0.5 * skin, st, max_steps - steps, JAM_FIRE_UTOL * rm * rm, 1e-11 * rm)
+        steps += it
+        if code != 3 or steps >= max_steps:
+            return code == 0, steps
+
+
+def aligned_cylinder_axis(codes, Rs, gap):
+    """The box axis every cylinder lies along (orientation x, y or z with no spread), or None."""
+    if len(codes) == 0 or np.any(np.asarray(codes) != 2) or np.any(np.abs(np.asarray(gap)) > 0.0):
+        return None
+    zax = Rs[:, 2, :]
+    ax = int(np.argmax(np.abs(zax[0])))
+    if np.any(np.abs(np.abs(zax[:, ax]) - 1.0) > 1e-9):
+        return None
+    return ax
+
+
+def pack_aligned_cylinders(Ps, ax, L, T, film, rng, log=None, should_stop=None):
+    """Cylinders (radius P[0], half length P[1]) all along box axis ax packed with their exact overlap (see above):
+    from random positions at full size, the size bisected where the overlap energy does not vanish. The box axis ax is
+    the packing's z (a film: rods along z only - those in its plane go to the clump relaxation). Returns (centres,
+    size scale)."""
+    t0 = time.time()
+    rad0 = np.ascontiguousarray(np.asarray(Ps[:, 0], float))
+    hl0 = np.ascontiguousarray(np.asarray(Ps[:, 1], float))
+    n = len(rad0)
+    perm = [k for k in range(3) if k != ax] + [ax]           # packing coordinates: the rod axis last (a film: z)
+    box = np.array([L, L, T])[perm]
+    Lp, Lz = float(box[0]), float(box[2])
+    Wt = Lz if film else 0.0
+    rad, hl, wall_h = rad0, hl0, hl0
+    Lz_pack = Lz + 2.0 * float(hl.max()) + 1e-9 if film else Lz
+    x = rng.random((n, 3)) * np.array([Lp, Lp, Lz_pack])
+    if film:
+        x[:, 2] = np.minimum(wall_h, 0.5 * Wt) + rng.random(n) * np.maximum(Wt - 2.0 * wall_h, 0.0)
+    x = np.ascontiguousarray(x)
+    t_log = [time.time()]
+    cur = {"g": 1.0}
+
+    def progress(st, e):
+        if log is not None and time.time() - t_log[0] > 10.0:
+            log(f"    aligned cylinders: size scale {cur['g']:.4f}, {st:,} steps, overlap energy {e:.3g}")
+            t_log[0] = time.time()
+    ok, steps = _cyl_minimise(x, rad, hl, Lp, Lz_pack, Wt, wall_h, should_stop=should_stop, progress=progress)
+    rounds, lo, x_lo = 1, (1.0 if ok else None), (x if ok else None)
+    if not ok:
+        hi, x_hi, g = 1.0, x, 1.0 - JAM_FIRE_STEP
+        while True:
+            xt = (x_lo if x_lo is not None else x_hi).copy()
+            cur["g"] = g
+            ok, it = _cyl_minimise(xt, g * rad0, g * hl0, Lp, Lz_pack, Wt, g * hl0, should_stop=should_stop,
+                                   progress=progress)
+            steps += it
+            rounds += 1
+            if ok:
+                lo, x_lo = g, xt
+            else:
+                hi, x_hi = g, xt
+            if lo is None:
+                g *= 1.0 - JAM_FIRE_STEP
+                continue
+            if hi / lo - 1.0 < JAM_FIRE_REL:
+                break
+            g = 0.5 * (lo + hi)
+        if hi >= 1.0 and lo >= 1.0 - 2.0 * JAM_FIRE_REL:
+            lo = 1.0
+    C = np.empty_like(x_lo)
+    for k_box, k_pack in zip(perm, range(3)):
+        C[:, k_box] = x_lo[:, k_pack]
+    C[:, [k for k in range(3) if not (film and k == 2)]] %= L
+    if log is not None:
+        log(f"  {n:,} cylinders along {'xyz'[ax]} packed with their exact overlap (cross-section and span): "
+            + ("clear at their full size" if lo >= 1.0 else f"clear down to size scale {lo:.4f}")
+            + f" ({rounds} minimisation(s), {steps:,} steps, {time.time() - t0:.1f} s)")
+    return C, float(lo)
+
+
+# =========================================================================
+# exact packing of convex polyhedra (5.14.0)
+# =========================================================================
+# Real fillers are closer to polyhedra than to spheres: crushed silica and alumina, cubic and octahedral crystals. Up to
+# 5.13.0 they were packed as rigid clumps of spheres inside the shape, which miss its corners and edges: the exact shapes
+# overlapped there once drawn and the overlap repair shrank them - tetrahedra at 55 vol%: 50.9, 1,307 of 1,852 shrunk;
+# log-normal irregular grains at 62 vol%: 59.9, 721 shrunk. They are now packed with their exact overlap: two convex
+# polyhedra are apart exactly when one axis among their face normals and the cross products of their edges separates
+# their projections (the separating axis theorem); where none does, the smallest projected overlap is the depth they
+# overlap by (the exact penetration depth: checked against the Minkowski difference), along that axis. The overlap
+# energy is half the sum of the squared depths of the corners that lie beyond the other particle's extent along it -
+# a face pressed on a face pushes at every corner - and its pushes move and turn the particles (FIRE) as they are grown
+# from half their size, with Monte-Carlo moves between the steps (jam_polyhedra). Two edges crossing push at the ends
+# of the edge pressed in: the closest points of the two edges, the exact gradient of that energy, packed random cubes
+# to 0.57 and octahedra to 0.54 instead of 0.65 and 0.64 (the depth is not smooth where the contact changes kind, and
+# the exact gradient catches there); the push at the ends lets them pass.
+POLY_FLAT = 2.0              # a box flatter or longer than this keeps its random axis within ELL_CONE (as spheroids)
+
+
+def _hull_edges(v, fn):
+    """The edges of the convex hull of v: unit directions and the two faces (rows of fn, the outward face normals)
+    that meet at each - what the separating axis test needs to take an edge pair only where it can separate."""
+    from scipy.spatial import ConvexHull
+    h = ConvexHull(v)
+    tn = h.equations[:, :3]
+    by_edge = {}
+    for ti, sx in enumerate(h.simplices):
+        for a, b in ((sx[0], sx[1]), (sx[1], sx[2]), (sx[2], sx[0])):
+            by_edge.setdefault((min(a, b), max(a, b)), []).append(ti)
+    dirs, faces = [], []
+    for (a, b), tis in by_edge.items():
+        if len(tis) != 2:
+            continue
+        n0, n1 = tn[tis[0]], tn[tis[1]]
+        if float(n0 @ n1) > 1.0 - 1e-9:
+            continue                                  # a diagonal inside a face split into triangles
+        d = v[b] - v[a]
+        d = d / np.linalg.norm(d)
+        dirs.append(d)
+        faces.append((int(np.argmax(fn @ n0)), int(np.argmax(fn @ n1))))
+    return np.array(dirs), np.array(faces, np.int64)
+
+
+def polyhedron_geometry(codes, Ps, planes, nfaces, poly_meta):
+    """Every particle as a convex polyhedron at full size, in its own frame - vertices, face normals and the faces'
+    distances from the centre, edge directions, bounding radius - when every particle is a polyhedron (code 6) or a
+    box (code 4); else None."""
+    codes = np.asarray(codes)
+    if len(codes) == 0 or not np.all((codes == 4) | (codes == 6)):
+        return None
+    P = np.asarray(Ps, float)
+    tmpl = {}
+
+    def tdata(t):
+        if t not in tmpl:
+            v = np.asarray(poly_meta[t]["vertices"], float)
+            nf = int(nfaces[t])
+            fn = np.array(planes[t, :nf, :3])
+            e, ef = _hull_edges(v, fn)
+            tmpl[t] = (v, fn, np.array(planes[t, :nf, 3]), e, ef)
+        return tmpl[t]
+    box_v = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], float)
+    box_n = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
+    box_e, box_ef = _hull_edges(box_v, box_n)
+    rows = []
+    for c, p in zip(codes, P):
+        if c == 6:
+            v, fn, fd, e, ef = tdata(int(p[1]))
+            rows.append((v * p[0], fn, fd * p[0], e, ef))
+        else:
+            h = np.array([p[0], p[1], p[2]])
+            rows.append((box_v * h, box_n, np.array([h[0], h[0], h[1], h[1], h[2], h[2]]), box_e, box_ef))
+    n = len(rows)
+    VM = max(len(r[0]) for r in rows)
+    FM = max(len(r[1]) for r in rows)
+    EM = max(len(r[3]) for r in rows)
+    lv = np.zeros((n, VM, 3))
+    ln = np.zeros((n, FM, 3))
+    lo = np.zeros((n, FM))
+    le = np.zeros((n, EM, 3))
+    lef = np.zeros((n, EM, 2), np.int64)
+    nv = np.zeros(n, np.int64)
+    nf = np.zeros(n, np.int64)
+    ne = np.zeros(n, np.int64)
+    for i, (v, fn, fd, e, ef) in enumerate(rows):
+        lv[i, :len(v)] = v
+        ln[i, :len(fn)] = fn
+        lo[i, :len(fd)] = fd
+        le[i, :len(e)] = e
+        lef[i, :len(ef)] = ef
+        nv[i], nf[i], ne[i] = len(v), len(fn), len(e)
+    Rb = np.sqrt((lv ** 2).sum(axis=2)).max(axis=1)
+    ext = np.abs(lv).max(axis=1)                                  # half extents along the particle's own axes
+    flat = ext.max(axis=1) / np.maximum(ext.min(axis=1), 1e-300)
+    return {"lv": lv, "ln": ln, "lo": lo, "le": le, "lef": lef, "nv": nv, "nf": nf, "ne": ne, "Rb": Rb, "flat": flat,
+            "rg": np.sqrt(np.mean((lv ** 2).sum(axis=2), axis=1) * 0.6 + 1e-300)}
+
+
+@njit(parallel=True, cache=True)
+def _poly_world(Q, lv, nv, ln, nf, le, ne, g, wv, wn, we):
+    """The vertices (scaled by g), face normals and edges of every particle in the box frame."""
+    for i in prange(Q.shape[0]):
+        for k in range(nv[i]):
+            for c in range(3):
+                wv[i, k, c] = g * (lv[i, k, 0] * Q[i, 0, c] + lv[i, k, 1] * Q[i, 1, c] + lv[i, k, 2] * Q[i, 2, c])
+        for k in range(nf[i]):
+            for c in range(3):
+                wn[i, k, c] = ln[i, k, 0] * Q[i, 0, c] + ln[i, k, 1] * Q[i, 1, c] + ln[i, k, 2] * Q[i, 2, c]
+        for k in range(ne[i]):
+            for c in range(3):
+                we[i, k, c] = le[i, k, 0] * Q[i, 0, c] + le[i, k, 1] * Q[i, 1, c] + le[i, k, 2] * Q[i, 2, c]
+
+
+@njit(cache=True)
+def _poly_proj(wv, i, n, ax, ay, az):
+    lo = 1e300
+    hi = -1e300
+    klo = 0
+    khi = 0
+    for k in range(n):
+        p = wv[i, k, 0] * ax + wv[i, k, 1] * ay + wv[i, k, 2] * az
+        if p < lo:
+            lo = p
+            klo = k
+        if p > hi:
+            hi = p
+            khi = k
+    return lo, hi, klo, khi
+
+
+@njit(cache=True)
+def _poly_sat(i, j, rx, ry, rz, wv, nv, wn, nf, we, ne, ef):
+    """Separating axis test of particles i and j (j's centre at r from i's): (depth, axis, kind, vertex of i,
+    vertex of j) - depth <= 0 where an axis separates them; else the least overlap of their projections, the axis
+    the way j moves out of i, kind 0 / 1 / 2 for a face of i / a face of j / two edges, and the vertices that
+    bound the overlap."""
+    best = 1e300
+    bx = 0.0
+    by = 0.0
+    bz = 0.0
+    bkind = 0
+    bvi = 0
+    bvj = 0
+    i = np.int64(i)
+    j = np.int64(j)
+    for side in range(2):
+        a = i
+        if side == 1:
+            a = j
+        for f in range(nf[a]):
+            ax = wn[a, f, 0]
+            ay = wn[a, f, 1]
+            az = wn[a, f, 2]
+            ilo, ihi, kilo, kihi = _poly_proj(wv, i, nv[i], ax, ay, az)
+            jlo, jhi, kjlo, kjhi = _poly_proj(wv, j, nv[j], ax, ay, az)
+            rn = rx * ax + ry * ay + rz * az
+            o1 = ihi - (rn + jlo)                   # j out along +axis
+            o2 = (rn + jhi) - ilo                   # j out along -axis
+            if o1 <= 0.0 or o2 <= 0.0:
+                return 0.0, 0.0, 0.0, 0.0, 0, 0, 0
+            if o1 < best:
+                best, bx, by, bz, bkind, bvi, bvj = o1, ax, ay, az, side, kihi, kjlo
+            if o2 < best:
+                best, bx, by, bz, bkind, bvi, bvj = o2, -ax, -ay, -az, side, kilo, kjhi
+    for p in range(ne[i]):
+        # the edge of i between faces with normals a, b; of j between c, d (negated: the Minkowski difference). An
+        # edge pair can give the separating axis only where the arcs a-b and c-d cross on the sphere of directions
+        # (D. Gregorius, "The separating axis test between convex polyhedra", GDC 2013)
+        a0 = wn[i, ef[i, p, 0], 0]
+        a1 = wn[i, ef[i, p, 0], 1]
+        a2 = wn[i, ef[i, p, 0], 2]
+        b0 = wn[i, ef[i, p, 1], 0]
+        b1 = wn[i, ef[i, p, 1], 1]
+        b2 = wn[i, ef[i, p, 1], 2]
+        bxa0 = b1 * a2 - b2 * a1
+        bxa1 = b2 * a0 - b0 * a2
+        bxa2 = b0 * a1 - b1 * a0
+        for q in range(ne[j]):
+            c0 = -wn[j, ef[j, q, 0], 0]
+            c1 = -wn[j, ef[j, q, 0], 1]
+            c2 = -wn[j, ef[j, q, 0], 2]
+            d0 = -wn[j, ef[j, q, 1], 0]
+            d1 = -wn[j, ef[j, q, 1], 1]
+            d2 = -wn[j, ef[j, q, 1], 2]
+            cba = c0 * bxa0 + c1 * bxa1 + c2 * bxa2
+            dba = d0 * bxa0 + d1 * bxa1 + d2 * bxa2
+            if cba * dba >= 0.0:
+                continue
+            dxc0 = d1 * c2 - d2 * c1
+            dxc1 = d2 * c0 - d0 * c2
+            dxc2 = d0 * c1 - d1 * c0
+            adc = a0 * dxc0 + a1 * dxc1 + a2 * dxc2
+            bdc = b0 * dxc0 + b1 * dxc1 + b2 * dxc2
+            if adc * bdc >= 0.0 or cba * bdc <= 0.0:
+                continue
+            ax = we[i, p, 1] * we[j, q, 2] - we[i, p, 2] * we[j, q, 1]
+            ay = we[i, p, 2] * we[j, q, 0] - we[i, p, 0] * we[j, q, 2]
+            az = we[i, p, 0] * we[j, q, 1] - we[i, p, 1] * we[j, q, 0]
+            nn = math.sqrt(ax * ax + ay * ay + az * az)
+            if nn < 1e-6:
+                continue
+            ax /= nn
+            ay /= nn
+            az /= nn
+            ilo, ihi, kilo, kihi = _poly_proj(wv, i, nv[i], ax, ay, az)
+            jlo, jhi, kjlo, kjhi = _poly_proj(wv, j, nv[j], ax, ay, az)
+            rn = rx * ax + ry * ay + rz * az
+            o1 = ihi - (rn + jlo)
+            o2 = (rn + jhi) - ilo
+            if o1 <= 0.0 or o2 <= 0.0:
+                return 0.0, 0.0, 0.0, 0.0, 0, 0, 0
+            if o1 < best:
+                best, bx, by, bz, bkind, bvi, bvj = o1, ax, ay, az, 2, kihi, kjlo
+            if o2 < best:
+                best, bx, by, bz, bkind, bvi, bvj = o2, -ax, -ay, -az, 2, kilo, kjhi
+    return best, bx, by, bz, bkind, bvi, bvj
+
+
+@njit(parallel=True, cache=True)
+def _poly_forces(x, wv, nv, wn, nf, we, ne, ef, Rb, g, L, Lz, Wt, start, lst, F, T, Ui):
+    """Forces, torques and energies of the overlaps of convex polyhedra (each particle its own pairs, half the energy
+    each): along the separating test's axis of least overlap, half the sum of the squared depths of the corners that
+    lie beyond the other particle's extent, each pushing where it lies."""
+    n = x.shape[0]
+    for i in prange(n):
+        fx = 0.0
+        fy = 0.0
+        fz = 0.0
+        tx = 0.0
+        ty = 0.0
+        tz = 0.0
+        u = 0.0
+        for q in range(start[i], start[i + 1]):
+            j = lst[q]
+            rx = x[j, 0] - x[i, 0]
+            ry = x[j, 1] - x[i, 1]
+            rz = x[j, 2] - x[i, 2]
+            rx -= L * math.floor(rx / L + 0.5)
+            ry -= L * math.floor(ry / L + 0.5)
+            rz -= Lz * math.floor(rz / Lz + 0.5)
+            sb = g * (Rb[i] + Rb[j])
+            if rx * rx + ry * ry + rz * rz >= sb * sb:
+                continue
+            d, ax, ay, az, kind, vi, vj = _poly_sat(np.int64(i), np.int64(j), rx, ry, rz, wv, nv, wn, nf, we, ne, ef)
+            if d <= 0.0:
+                continue
+            # (ax, ay, az): the way j moves out of i. Energy: half the sum of the squared depths of the vertices that
+            # lie beyond the other particle's extent along it - of j beyond i (a face of i, two edges) or of i beyond j
+            # (a face of j). Its gradient is the force and the torque at each such vertex; a face pressed on a face
+            # pushes at all its corners, which balance where the faces lie flat (a single deepest vertex turned the
+            # particle to and fro, and the packing jammed early)
+            if kind == 1:
+                jmin = 1e300
+                for k in range(nv[j]):
+                    pk = (rx + wv[j, k, 0]) * ax + (ry + wv[j, k, 1]) * ay + (rz + wv[j, k, 2]) * az
+                    if pk < jmin:
+                        jmin = pk
+                for k in range(nv[i]):
+                    sk = wv[i, k, 0] * ax + wv[i, k, 1] * ay + wv[i, k, 2] * az - jmin
+                    if sk > 0.0:
+                        u += 0.25 * sk * sk
+                        gx = -sk * ax
+                        gy = -sk * ay
+                        gz = -sk * az
+                        px = wv[i, k, 0]
+                        py = wv[i, k, 1]
+                        pz = wv[i, k, 2]
+                        fx += gx
+                        fy += gy
+                        fz += gz
+                        tx += py * gz - pz * gy
+                        ty += pz * gx - px * gz
+                        tz += px * gy - py * gx
+            else:
+                imax = -1e300
+                for k in range(nv[i]):
+                    pk = wv[i, k, 0] * ax + wv[i, k, 1] * ay + wv[i, k, 2] * az
+                    if pk > imax:
+                        imax = pk
+                for k in range(nv[j]):
+                    px = rx + wv[j, k, 0]
+                    py = ry + wv[j, k, 1]
+                    pz = rz + wv[j, k, 2]
+                    sk = imax - (px * ax + py * ay + pz * az)
+                    if sk > 0.0:
+                        u += 0.25 * sk * sk
+                        gx = -sk * ax
+                        gy = -sk * ay
+                        gz = -sk * az
+                        fx += gx
+                        fy += gy
+                        fz += gz
+                        tx += py * gz - pz * gy
+                        ty += pz * gx - px * gz
+                        tz += px * gy - py * gx
+        if Wt > 0.0:
+            lo, hi, klo, khi = _poly_proj(wv, i, nv[i], 0.0, 0.0, 1.0)
+            ov = -(x[i, 2] + lo)
+            if ov > 0.0:
+                u += 0.5 * ov * ov
+                fz += ov
+                tx += wv[i, klo, 1] * ov
+                ty -= wv[i, klo, 0] * ov
+            ov = x[i, 2] + hi - Wt
+            if ov > 0.0:
+                u += 0.5 * ov * ov
+                fz -= ov
+                tx -= wv[i, khi, 1] * ov
+                ty += wv[i, khi, 0] * ov
+        F[i, 0] = fx
+        F[i, 1] = fy
+        F[i, 2] = fz
+        T[i, 0] = tx
+        T[i, 1] = ty
+        T[i, 2] = tz
+        Ui[i] = u
+
+
+@njit(cache=True)
+def _poly_fire(x, Q, lv, nv, ln, nf, le, ne, ef, Rb, rg, rotmode, cone_on, g, L, Lz, Wt, start, lst, wv, wn, we,
+               F, T, Ui, v, w, x_ref, half_skin, st, max_steps, utol, ftol, z0, cosmax):
+    """FIRE on positions and orientations of polyhedra (as _ell_fire). Returns (code, steps)."""
+    n = x.shape[0]
+    dt = st[0]
+    a = st[1]
+    since = st[2]
+    for it in range(max_steps):
+        P = 0.0
+        vn = 0.0
+        fn = 0.0
+        for i in range(n):
+            for k in range(3):
+                P += F[i, k] * v[i, k] + T[i, k] / rg[i] * w[i, k]
+                vn += v[i, k] * v[i, k] + w[i, k] * w[i, k]
+                fn += F[i, k] * F[i, k] + (T[i, k] / rg[i]) ** 2
+        if P > 0.0:
+            sc = math.sqrt(vn) / max(math.sqrt(fn), 1e-300)
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = (1.0 - a) * v[i, k] + a * F[i, k] * sc
+                    w[i, k] = (1.0 - a) * w[i, k] + a * T[i, k] / rg[i] * sc
+            if since > 5:
+                dt = min(dt * 1.1, 0.25)
+                a *= 0.99
+            since += 1
+        else:
+            for i in range(n):
+                for k in range(3):
+                    v[i, k] = 0.0
+                    w[i, k] = 0.0
+            dt *= 0.5
+            a = 0.1
+            since = 0
+        dmax2 = 0.0
+        for i in range(n):
+            for k in range(3):
+                v[i, k] += F[i, k] * dt
+                w[i, k] += T[i, k] / rg[i] * dt
+                x[i, k] += v[i, k] * dt
+            _ell_rotate(Q, i, w[i, 0] * dt / rg[i], w[i, 1] * dt / rg[i], w[i, 2] * dt / rg[i])
+            if cone_on[i] and cosmax > -1.0:
+                _ell_cone(Q, z0, cosmax, i)
+            ex = x[i, 0] - x_ref[i, 0]
+            ey = x[i, 1] - x_ref[i, 1]
+            ez = x[i, 2] - x_ref[i, 2]
+            e2 = ex * ex + ey * ey + ez * ez
+            if e2 > dmax2:
+                dmax2 = e2
+        _poly_world(Q, lv, nv, ln, nf, le, ne, g, wv, wn, we)
+        _poly_forces(x, wv, nv, wn, nf, we, ne, ef, Rb, g, L, Lz, Wt, start, lst, F, T, Ui)
+        for i in range(n):
+            _ell_torque_rule(T, Q, rotmode, i)
+            if cone_on[i] and cosmax > -1.0:
+                _ell_cone_push(T, w, Q, z0, cosmax, i)
+        U = 0.0
+        f2 = 0.0
+        for i in range(n):
+            U += Ui[i]
+            fi = F[i, 0] ** 2 + F[i, 1] ** 2 + F[i, 2] ** 2 + (T[i, 0] ** 2 + T[i, 1] ** 2 + T[i, 2] ** 2) / rg[i] ** 2
+            if fi > f2:
+                f2 = fi
+        st[0] = dt
+        st[1] = a
+        st[2] = since
+        if U / n < utol:
+            return 0, it + 1
+        if math.sqrt(f2) < ftol:
+            return 1, it + 1
+        if math.sqrt(dmax2) > half_skin:
+            return 3, it + 1
+    return 2, max_steps
+
+
+@njit(cache=True)
+def _poly_mc(x, Q, lv, nv, ln, nf, le, ne, ef, Rb, g, L, Lz, Wt, rotmode, cone_on, z0, cosmax, start, lst, wv, wn,
+             we, x_ref, half_skin, step_t, step_r, trials, seed, pick):
+    """Monte-Carlo moves of polyhedra: a particle (of pick) shifted - and turned, where its orientation rule lets
+    it - stays between the film's walls and within the skin of the neighbour lists, and is moved where the sum of
+    its squared overlap depths (separating axes) does not grow: in a clear packing a move into no overlap; particles
+    that still overlap wander along the directions in which their overlap does not change - the sideways directions
+    of faces pressed flat on faces, which a gradient never takes. Row n of Q, wv, wn, we, nv, nf, ne and ef holds the
+    trial. Returns the moves taken."""
+    np.random.seed(seed)
+    n = x.shape[0]
+    m = n
+    acc = 0
+    for _t in range(trials):
+        i = pick[np.random.randint(len(pick))]
+        # the overlap energy before the move (a packing taken as clear keeps depths of about 1e-10 at its contacts:
+        # a hard test would hold every particle that touches another; a move may keep or lessen them)
+        e_old = 0.0
+        for q in range(start[i], start[i + 1]):
+            j = lst[q]
+            rx = x[j, 0] - x[i, 0]
+            ry = x[j, 1] - x[i, 1]
+            rz = x[j, 2] - x[i, 2]
+            rx -= L * math.floor(rx / L + 0.5)
+            ry -= L * math.floor(ry / L + 0.5)
+            rz -= Lz * math.floor(rz / Lz + 0.5)
+            sb = g * (Rb[i] + Rb[j])
+            if rx * rx + ry * ry + rz * rz >= sb * sb:
+                continue
+            d = _poly_sat(np.int64(i), np.int64(j), rx, ry, rz, wv, nv, wn, nf, we, ne, ef)[0]
+            if d > 0.0:
+                e_old += d * d
+        # half the moves along one box axis: a particle held between flat faces along one axis (a column) can still
+        # slide along the others, which a move in all three at once nearly never allows
+        px = x[i, 0]
+        py = x[i, 1]
+        pz = x[i, 2]
+        if np.random.random() < 0.5:
+            k = np.random.randint(3)
+            dd = (2.0 * np.random.random() - 1.0) * step_t
+            if k == 0:
+                px += dd
+            elif k == 1:
+                py += dd
+            else:
+                pz += dd
+        else:
+            px += (2.0 * np.random.random() - 1.0) * step_t
+            py += (2.0 * np.random.random() - 1.0) * step_t
+            pz += (2.0 * np.random.random() - 1.0) * step_t
+        ex = px - x_ref[i, 0]
+        ey = py - x_ref[i, 1]
+        ez = pz - x_ref[i, 2]
+        if ex * ex + ey * ey + ez * ez > half_skin * half_skin:
+            continue
+        for r in range(3):
+            for c in range(3):
+                Q[m, r, c] = Q[i, r, c]
+        md = rotmode[i]
+        if md >= 0 and step_r > 0.0:
+            ang = (2.0 * np.random.random() - 1.0) * step_r
+            if md == 0:
+                ux = np.random.normal()
+                uy = np.random.normal()
+                uz = np.random.normal()
+                un = math.sqrt(ux * ux + uy * uy + uz * uz) + 1e-300
+                _ell_rotate(Q, m, ux / un * ang, uy / un * ang, uz / un * ang)
+            elif md == 2 and np.random.random() < 0.5:
+                _ell_rotate(Q, m, 0.0, 0.0, ang)
+            else:
+                _ell_rotate(Q, m, Q[i, 2, 0] * ang, Q[i, 2, 1] * ang, Q[i, 2, 2] * ang)
+            if cone_on[i] and cosmax > -1.0:
+                if Q[m, 2, 0] * z0[i, 0] + Q[m, 2, 1] * z0[i, 1] + Q[m, 2, 2] * z0[i, 2] < cosmax:
+                    continue
+        nv[m] = nv[i]
+        nf[m] = nf[i]
+        ne[m] = ne[i]
+        for k in range(nv[i]):
+            for c in range(3):
+                wv[m, k, c] = g * (lv[i, k, 0] * Q[m, 0, c] + lv[i, k, 1] * Q[m, 1, c] + lv[i, k, 2] * Q[m, 2, c])
+        for k in range(nf[i]):
+            for c in range(3):
+                wn[m, k, c] = ln[i, k, 0] * Q[m, 0, c] + ln[i, k, 1] * Q[m, 1, c] + ln[i, k, 2] * Q[m, 2, c]
+        for k in range(ne[i]):
+            ef[m, k, 0] = ef[i, k, 0]
+            ef[m, k, 1] = ef[i, k, 1]
+            for c in range(3):
+                we[m, k, c] = le[i, k, 0] * Q[m, 0, c] + le[i, k, 1] * Q[m, 1, c] + le[i, k, 2] * Q[m, 2, c]
+        if Wt > 0.0:
+            lo, hi, klo, khi = _poly_proj(wv, m, nv[m], 0.0, 0.0, 1.0)
+            if pz + lo < 0.0 or pz + hi > Wt:
+                continue
+        clear = True
+        e_new = 0.0
+        for q in range(start[i], start[i + 1]):
+            j = lst[q]
+            rx = x[j, 0] - px
+            ry = x[j, 1] - py
+            rz = x[j, 2] - pz
+            rx -= L * math.floor(rx / L + 0.5)
+            ry -= L * math.floor(ry / L + 0.5)
+            rz -= Lz * math.floor(rz / Lz + 0.5)
+            sb = g * (Rb[i] + Rb[j])
+            if rx * rx + ry * ry + rz * rz >= sb * sb:
+                continue
+            d = _poly_sat(np.int64(m), np.int64(j), rx, ry, rz, wv, nv, wn, nf, we, ne, ef)[0]
+            if d > 0.0:
+                e_new += d * d
+                if e_new > e_old * (1.0 + 1e-12):
+                    clear = False
+                    break
+        if not clear:
+            continue
+        x[i, 0] = px
+        x[i, 1] = py
+        x[i, 2] = pz
+        for r in range(3):
+            for c in range(3):
+                Q[i, r, c] = Q[m, r, c]
+        for k in range(nv[i]):
+            for c in range(3):
+                wv[i, k, c] = wv[m, k, c]
+        for k in range(nf[i]):
+            for c in range(3):
+                wn[i, k, c] = wn[m, k, c]
+        for k in range(ne[i]):
+            for c in range(3):
+                we[i, k, c] = we[m, k, c]
+        acc += 1
+    return acc
+
+
+@njit(cache=True)
+def _poly_relocate(x, Q, lv, nv, ln, nf, le, ne, ef, Rb, g, L, Lz, Wt, rotmode, nc, ncz, head, nxt, wv, wn, we, pick,
+                   tries, seed):
+    """Each particle of pick moved to a random free place in the box - the first of tries places where it overlaps
+    nothing (turned at random about its own axis where its orientation rule lets it spin). head / nxt: the cell
+    lists of the positions before; the particles moved are checked besides. Row n of Q, wv, wn, we, nv, nf, ne and
+    ef holds the trial. Returns the particles moved."""
+    np.random.seed(seed)
+    n = x.shape[0]
+    m = n
+    moved = np.empty(len(pick), np.int64)
+    nm = 0
+    cs = L / nc
+    csz = Lz / ncz
+    rmax = 0.0
+    for k in range(n):
+        if Rb[k] > rmax:
+            rmax = Rb[k]
+    for pi in range(len(pick)):
+        i = pick[pi]
+        nv[m] = nv[i]
+        nf[m] = nf[i]
+        ne[m] = ne[i]
+        for k in range(ne[i]):
+            ef[m, k, 0] = ef[i, k, 0]
+            ef[m, k, 1] = ef[i, k, 1]
+        for _t in range(tries):
+            for r in range(3):
+                for c in range(3):
+                    Q[m, r, c] = Q[i, r, c]
+            if rotmode[i] >= 1:
+                ang = np.random.random() * 2.0 * math.pi
+                _ell_rotate(Q, m, Q[i, 2, 0] * ang, Q[i, 2, 1] * ang, Q[i, 2, 2] * ang)
+            for k in range(nv[i]):
+                for c in range(3):
+                    wv[m, k, c] = g * (lv[i, k, 0] * Q[m, 0, c] + lv[i, k, 1] * Q[m, 1, c] + lv[i, k, 2] * Q[m, 2, c])
+            px = np.random.random() * L
+            py = np.random.random() * L
+            if Wt > 0.0:
+                lo, hi, klo, khi = _poly_proj(wv, m, nv[m], 0.0, 0.0, 1.0)
+                if hi - lo > Wt:
+                    continue
+                pz = -lo + np.random.random() * (Wt - (hi - lo))
+            else:
+                pz = np.random.random() * Lz
+            for k in range(nf[i]):
+                for c in range(3):
+                    wn[m, k, c] = ln[i, k, 0] * Q[m, 0, c] + ln[i, k, 1] * Q[m, 1, c] + ln[i, k, 2] * Q[m, 2, c]
+            for k in range(ne[i]):
+                for c in range(3):
+                    we[m, k, c] = le[i, k, 0] * Q[m, 0, c] + le[i, k, 1] * Q[m, 1, c] + le[i, k, 2] * Q[m, 2, c]
+            reach = g * (Rb[i] + rmax)
+            kx = int(math.ceil(reach / cs - 1e-9))
+            kz = int(math.ceil(reach / csz - 1e-9))
+            cx = int(px / cs) % nc
+            cy = int(py / cs) % nc
+            cz = int((pz % Lz) / csz) % ncz
+            nx_ = nc if 2 * kx + 1 >= nc else 2 * kx + 1
+            x0 = 0 if 2 * kx + 1 >= nc else cx - kx
+            y0 = 0 if 2 * kx + 1 >= nc else cy - kx
+            nz_ = ncz if 2 * kz + 1 >= ncz else 2 * kz + 1
+            zz0 = 0 if 2 * kz + 1 >= ncz else cz - kz
+            free = True
+            for jx in range(nx_):
+                for jy in range(nx_):
+                    for jz in range(nz_):
+                        j = head[(((x0 + jx) % nc) * nc + (y0 + jy) % nc) * ncz + (zz0 + jz) % ncz]
+                        while j != -1 and free:
+                            if j != i:
+                                rx = x[j, 0] - px
+                                ry = x[j, 1] - py
+                                rz = x[j, 2] - pz
+                                rx -= L * math.floor(rx / L + 0.5)
+                                ry -= L * math.floor(ry / L + 0.5)
+                                rz -= Lz * math.floor(rz / Lz + 0.5)
+                                sb = g * (Rb[i] + Rb[j])
+                                if rx * rx + ry * ry + rz * rz < sb * sb:
+                                    if _poly_sat(np.int64(m), np.int64(j), rx, ry, rz, wv, nv, wn, nf, we, ne,
+                                                 ef)[0] > 0.0:
+                                        free = False
+                            j = nxt[j]
+                        if not free:
+                            break
+                    if not free:
+                        break
+                if not free:
+                    break
+            if free:
+                for q in range(nm):
+                    j = moved[q]
+                    rx = x[j, 0] - px
+                    ry = x[j, 1] - py
+                    rz = x[j, 2] - pz
+                    rx -= L * math.floor(rx / L + 0.5)
+                    ry -= L * math.floor(ry / L + 0.5)
+                    rz -= Lz * math.floor(rz / Lz + 0.5)
+                    sb = g * (Rb[i] + Rb[j])
+                    if rx * rx + ry * ry + rz * rz < sb * sb:
+                        if _poly_sat(np.int64(m), np.int64(j), rx, ry, rz, wv, nv, wn, nf, we, ne, ef)[0] > 0.0:
+                            free = False
+                            break
+            if not free:
+                continue
+            x[i, 0] = px
+            x[i, 1] = py
+            x[i, 2] = pz
+            for r in range(3):
+                for c in range(3):
+                    Q[i, r, c] = Q[m, r, c]
+            for k in range(nv[i]):
+                for c in range(3):
+                    wv[i, k, c] = wv[m, k, c]
+            for k in range(nf[i]):
+                for c in range(3):
+                    wn[i, k, c] = wn[m, k, c]
+            for k in range(ne[i]):
+                for c in range(3):
+                    we[i, k, c] = we[m, k, c]
+            moved[nm] = i
+            nm += 1
+            break
+    return nm
+
+
+POLY_RELOC_TRIES = 3000     # random places tried for each particle moved out of a structure that holds the growth
+
+
+def _poly_relocate_run(x, Q, geo, g, rotmode, L, Lz, Wt, pick, rng):
+    """Moves the particles of pick (in place) to free places at size scale g (_poly_relocate): the particles a
+    growth step left overlapping, in columns or layers that span the periodic box and fill it - a structure no local
+    move takes apart (z-aligned cubes turned at random about z stack in 8 layers where only 7 fit at full size).
+    Returns the particles moved."""
+    n = len(x)
+    if len(pick) == 0:
+        return 0
+    Rb = geo["Rb"]
+    rmax = float(Rb.max()) * g
+    rc = max(float(np.mean(Rb)) * g, 0.25 * rmax)
+    nc = max(int(L / (2.0 * rc)), 3)
+    ncz = max(int(Lz / (2.0 * rc)), 3)
+    while nc * nc * ncz > 60_000_000 and (nc > 3 or ncz > 3):
+        nc, ncz = max(3, (nc * 7) // 8), max(3, (ncz * 7) // 8)
+    head = np.empty(nc * nc * ncz, np.int64)
+    nxt = np.empty(n, np.int64)
+    x[:, :2] %= L
+    if Wt <= 0.0:
+        x[:, 2] %= Lz
+    _jam_cells(x, float(L), float(Lz), nc, ncz, head, nxt)
+
+    def ext(a):
+        return np.concatenate([a, a[:1]], axis=0)
+    Qe = np.ascontiguousarray(ext(Q))
+    lv, ln, le = geo["lv"], geo["ln"], geo["le"]
+    nv, nf, ne, ef = ext(geo["nv"]), ext(geo["nf"]), ext(geo["ne"]), np.ascontiguousarray(ext(geo["lef"]))
+    wv = np.zeros((n + 1,) + lv.shape[1:])
+    wn = np.zeros((n + 1,) + ln.shape[1:])
+    we = np.zeros((n + 1,) + le.shape[1:])
+    _poly_world(Qe[:n], lv, nv, ln, nf, le, ne, g, wv, wn, we)
+    nm = _poly_relocate(x, Qe, lv, nv, ln, nf, le, ne, ef, Rb, g, float(L), float(Lz), float(Wt), rotmode, nc, ncz,
+                        head, nxt, wv, wn, we, np.ascontiguousarray(pick, np.int64), POLY_RELOC_TRIES,
+                        int(rng.integers(2 ** 31)))
+    Q[:] = Qe[:n]
+    return nm
+
+
+POLY_MC_SWEEPS = 100        # Monte-Carlo sweeps after a growth step that does not clear
+POLY_MC_STEP = 10           # and after each that does
+POLY_SOFT_TRIES = 4         # rounds of soft moves of the particles a growth step leaves overlapping
+POLY_SOFT_SWEEPS = 200      # moves of each per round
+
+
+def _poly_mc_run(x, Q, geo, g, rotmode, cone_on, L, Lz, Wt, z0, cosmax, sweeps, rng, should_stop=None, pick=None):
+    """Monte-Carlo sweeps of polyhedra (in place, _poly_mc), the step tuned to take 20-50 % of the moves: of every
+    particle of a clear packing, as thermal motion moves them - random cubes then jam at 0.653 instead of 0.645 - or,
+    with pick, of the particles a growth step left overlapping, at that size. Gradient minimisation alone leaves
+    particles with parallel faces (aligned boxes, every particle sharing an axis) in columns that span the periodic
+    box: the pushes of flat faces have no sideways part, so a column holds - balanced - once its particles fill the
+    box length (aligned cubes at 0.808 of their size, 34 vol%); random moves shift them sideways off one another.
+    Returns the moves taken."""
+    n = len(x)
+    Rb = geo["Rb"]
+    rmax = float(Rb.max()) * g
+    s0 = float(np.mean(Rb)) * g
+    skin = JAM_FIRE_SKIN * s0
+    rc = max(s0, 0.25 * rmax)
+    nc = max(int(L / (2.0 * rc)), 3)
+    ncz = max(int(Lz / (2.0 * rc)), 3)
+    while nc * nc * ncz > 60_000_000 and (nc > 3 or ncz > 3):
+        nc, ncz = max(3, (nc * 7) // 8), max(3, (ncz * 7) // 8)
+    head = np.empty(nc * nc * ncz, np.int64)
+    nxt = np.empty(n, np.int64)
+    cnt = np.zeros(n, np.int64)
+    start = np.zeros(n + 1, np.int64)
+    rb_g = np.ascontiguousarray(Rb * g)
+
+    def ext(a):
+        return np.concatenate([a, a[:1]], axis=0)
+    Qe = np.ascontiguousarray(ext(Q))
+    lv, ln, le = geo["lv"], geo["ln"], geo["le"]
+    nv, nf, ne, ef = ext(geo["nv"]), ext(geo["nf"]), ext(geo["ne"]), np.ascontiguousarray(ext(geo["lef"]))
+    wv = np.zeros((n + 1,) + lv.shape[1:])
+    wn = np.zeros((n + 1,) + ln.shape[1:])
+    we = np.zeros((n + 1,) + le.shape[1:])
+    _poly_world(Qe[:n], lv, nv, ln, nf, le, ne, g, wv, wn, we)
+    step_t = 0.1 * s0
+    step_r = 0.1
+    taken = 0
+    pick = np.arange(n, dtype=np.int64) if pick is None else np.ascontiguousarray(pick, np.int64)
+    if len(pick) == 0:
+        return 0
+    for _s in range(sweeps):
+        if should_stop is not None and should_stop():
+            raise InterruptedError
+        x[:, :2] %= L
+        if Wt <= 0.0:
+            x[:, 2] %= Lz
+        _jam_cells(x, float(L), float(Lz), nc, ncz, head, nxt)
+        _jam_neighbours(x, rb_g, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, True, start, start)
+        start[1:] = np.cumsum(cnt)
+        lst = np.empty(int(start[-1]), np.int64)
+        _jam_neighbours(x, rb_g, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, False, start, lst)
+        acc = _poly_mc(x, Qe, lv, nv, ln, nf, le, ne, ef, Rb, g, float(L), float(Lz), float(Wt), rotmode, cone_on,
+                       z0, cosmax, start, lst, wv, wn, we, x.copy(), 0.5 * skin, step_t, step_r, len(pick),
+                       int(rng.integers(2 ** 31)), pick)
+        taken += acc
+        rate = acc / max(len(pick), 1)
+        if rate > 0.5:
+            step_t, step_r = min(step_t * 1.3, 0.5 * skin), min(step_r * 1.3, 0.5)
+        elif rate < 0.2:
+            step_t, step_r = step_t * 0.7, step_r * 0.7
+    Q[:] = Qe[:n]
+    return taken
+
+
+def _poly_minimise(x, Q, geo, g, rotmode, cone_on, L, Lz, Wt, z0, cosmax, max_steps=JAM_FIRE_STEPS,
+                   should_stop=None, progress=None, ui_out=None):
+    """Minimises the overlap energy of the polyhedra at size scale g in place: (cleared, steps); each particle's
+    energy left into ui_out."""
+    n = len(x)
+    Rb = geo["Rb"]
+    rg = geo["rg"]
+    rmax = float(Rb.max()) * g
+    s0 = float(np.mean(Rb)) * g
+    skin = JAM_FIRE_SKIN * s0
+    rc = max(float(np.mean(Rb)) * g, 0.25 * rmax)
+    nc = max(int(L / (2.0 * rc)), 3)
+    ncz = max(int(Lz / (2.0 * rc)), 3)
+    while nc * nc * ncz > 60_000_000 and (nc > 3 or ncz > 3):
+        nc, ncz = max(3, (nc * 7) // 8), max(3, (ncz * 7) // 8)
+    head = np.empty(nc * nc * ncz, np.int64)
+    nxt = np.empty(n, np.int64)
+    cnt = np.zeros(n, np.int64)
+    start = np.zeros(n + 1, np.int64)
+    wv = np.zeros_like(geo["lv"])
+    wn = np.zeros_like(geo["ln"])
+    we = np.zeros_like(geo["le"])
+    F = np.zeros((n, 3))
+    T = np.zeros((n, 3))
+    Ui = np.zeros(n)
+    v = np.zeros((n, 3))
+    w = np.zeros((n, 3))
+    st = np.array([0.05, 0.1, 0.0])
+    steps = 0
+    utol, ftol = JAM_FIRE_UTOL * s0 * s0, 1e-11 * s0
+    rb_g = np.ascontiguousarray(Rb * g)
+    rg_g = np.ascontiguousarray(rg * g)
+    while True:
+        if should_stop is not None and should_stop():
+            raise InterruptedError
+        x[:, :2] %= L
+        if Wt <= 0.0:
+            x[:, 2] %= Lz
+        _jam_cells(x, float(L), float(Lz), nc, ncz, head, nxt)
+        _jam_neighbours(x, rb_g, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, True, start, start)
+        start[1:] = np.cumsum(cnt)
+        lst = np.empty(int(start[-1]), np.int64)
+        _jam_neighbours(x, rb_g, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, False, start, lst)
+        _poly_world(Q, geo["lv"], geo["nv"], geo["ln"], geo["nf"], geo["le"], geo["ne"], g, wv, wn, we)
+        _poly_forces(x, wv, geo["nv"], wn, geo["nf"], we, geo["ne"], geo["lef"], Rb, g, float(L), float(Lz),
+                     float(Wt), start, lst, F, T, Ui)
+        for i in range(n):
+            _ell_torque_rule(T, Q, rotmode, i)
+            if cone_on[i] and cosmax > -1.0:
+                _ell_cone_push(T, w, Q, z0, cosmax, i)
+        if ui_out is not None:
+            ui_out[:] = Ui
+        if float(Ui.sum()) / n < utol:
+            return True, steps
+        if progress is not None:
+            progress(steps, float(Ui.sum()) / n / (s0 * s0))
+        code, it = _poly_fire(x, Q, geo["lv"], geo["nv"], geo["ln"], geo["nf"], geo["le"], geo["ne"], geo["lef"], Rb, rg_g,
+                              rotmode, cone_on, g, float(L), float(Lz), float(Wt), start, lst, wv, wn, we, F, T, Ui,
+                              v, w, x.copy(), 0.5 * skin, st, max_steps - steps, utol, ftol, z0, cosmax)
+        steps += it
+        if ui_out is not None:
+            ui_out[:] = Ui
+        if code != 3 or steps >= max_steps:
+            return code == 0, steps
+
+
+POLY_G0 = 0.5               # the size the growth of polyhedra starts from
+POLY_DG = 0.02              # its step (relative), halved after a step that does not clear
+POLY_DG_MIN = 2e-4          # the growth ends once the step is this small
+POLY_ROUND_STEPS = 4000     # FIRE steps a growth step may take to clear
+POLY_ROUNDS_MAX = 600       # growth steps at most (the step grows back by half after each that clears)
+
+
+def jam_polyhedra(C, Rs, geo, rotmode, L, Lz, Wt, g_floor=0.0, log=None, should_stop=None, rng=None):
+    """Convex polyhedra (polyhedron_geometry) packed with their exact overlap (separating axes; see above) by growth:
+    from random positions and the orientations drawn at POLY_G0 of their size, grown step by step - each step's overlaps
+    removed by minimising the overlap energy over positions and orientations, POLY_MC_STEP Monte-Carlo sweeps after
+    it - and the step halved where it does not clear (POLY_MC_SWEEPS sweeps of the last clear packing then), to full
+    size or to the size where the packing jams. Dropped at full size, as spheres are, random polyhedra locked into one
+    another and jammed early (cubes at 0.53 against 0.67 measured for random cubes, Baker & Kudrolli 2010); grown, they
+    turn their faces together as they meet. Particles that keep an axis also get, where a step does not clear, rounds
+    of sideways moves of those left overlapping, half of them moved to free places, and a step grown back after one
+    that clears (see _poly_mc_run, _poly_relocate_run). Returns (centres, orientations, size scale)."""
+    t0 = time.time()
+    x = np.ascontiguousarray(C, float).copy()
+    Q = np.ascontiguousarray(Rs, float).copy()
+    z0 = Q[:, 2, :].copy()
+    rotmode = np.asarray(rotmode, np.int64)
+    cone_on = np.ascontiguousarray((rotmode == 0) & (geo["flat"] >= POLY_FLAT))
+    cosmax = math.cos(math.radians(ELL_CONE)) if ELL_CONE < 180.0 else -2.0
+    t_log = [time.time()]
+    cur = {"g": POLY_G0}
+
+    def progress(st, e):
+        if log is not None and time.time() - t_log[0] > 10.0:
+            log(f"    exact packing: size scale {cur['g']:.4f}, overlap energy {e:.3g}")
+            t_log[0] = time.time()
+    g = POLY_G0
+    steps = 0
+    rounds = 0
+    while True:                                 # a clear start (random positions at half size nearly always are)
+        ok, it = _poly_minimise(x, Q, geo, g, rotmode, cone_on, L, Lz, Wt, z0, cosmax, should_stop=should_stop,
+                                progress=progress)
+        steps += it
+        rounds += 1
+        if ok or g < 0.05:
+            break
+        g *= 0.8
+    best = (x.copy(), Q.copy(), g)
+    dg = POLY_DG
+    mc_moves = 0
+    mc_sweeps = 0
+    soft_moves = 0
+    soft_rounds = 0
+    relocated = 0
+    ui = np.zeros(len(x))
+    utol_p = JAM_FIRE_UTOL * (float(np.mean(geo["Rb"])) * 0.5) ** 2
+    if rng is None:
+        rng = np.random.default_rng(1)
+    # particles that keep an axis share the directions of their faces: they stack in columns that span the box,
+    # which the sideways moves, the moves to free places and a step grown back after a clear one take apart.
+    # Particles at random orientations do not: the growth as it was, with the Monte-Carlo moves
+    aligned = bool(np.any(rotmode != 0))
+    while best[2] < 1.0 and dg >= POLY_DG_MIN and rounds < POLY_ROUNDS_MAX:
+        gn = min(1.0, best[2] * (1.0 + dg))
+        xt, Qt = best[0].copy(), best[1].copy()
+        cur["g"] = gn
+        ok, it = _poly_minimise(xt, Qt, geo, gn, rotmode, cone_on, L, Lz, Wt, z0, cosmax,
+                                max_steps=POLY_ROUND_STEPS, should_stop=should_stop, progress=progress, ui_out=ui)
+        steps += it
+        rounds += 1
+        for _p in range(POLY_SOFT_TRIES if (aligned and not ok) else 0):
+            # the overlaps left are held by flat faces in balance: let those particles wander sideways (soft
+            # moves) and minimise again
+            pick = np.nonzero(ui > utol_p)[0]
+            soft_moves += _poly_mc_run(xt, Qt, geo, gn, rotmode, cone_on, L, Lz, Wt, z0, cosmax, POLY_SOFT_SWEEPS,
+                                       rng, should_stop=should_stop, pick=pick)
+            soft_rounds += 1
+            ok, it = _poly_minimise(xt, Qt, geo, gn, rotmode, cone_on, L, Lz, Wt, z0, cosmax,
+                                    max_steps=POLY_ROUND_STEPS, should_stop=should_stop, progress=progress, ui_out=ui)
+            steps += it
+            if ok:
+                break
+        if ok:
+            if POLY_MC_STEP > 0 and gn < 1.0:
+                mc_moves += _poly_mc_run(xt, Qt, geo, gn, rotmode, cone_on, L, Lz, Wt, z0, cosmax, POLY_MC_STEP,
+                                         rng, should_stop=should_stop)
+                mc_sweeps += POLY_MC_STEP
+            best = (xt, Qt, gn)
+            if aligned:
+                dg = min(POLY_DG, dg * 1.5)
+        else:
+            # the step did not clear: halve it, move half the particles it left overlapping to free places of
+            # the last clear packing, and let that packing move (hard-particle Monte-Carlo) so that columns and
+            # cages of flat faces come apart before the next try
+            dg *= 0.5
+            xm, Qm = best[0].copy(), best[1].copy()
+            stuck = np.nonzero(ui > utol_p)[0] if aligned else np.zeros(0, np.int64)
+            if len(stuck):
+                sel = rng.permutation(stuck)[:max(1, len(stuck) // 2)]
+                relocated += _poly_relocate_run(xm, Qm, geo, best[2], rotmode, L, Lz, Wt, sel, rng)
+            mc_moves += _poly_mc_run(xm, Qm, geo, best[2], rotmode, cone_on, L, Lz, Wt, z0, cosmax, POLY_MC_SWEEPS,
+                                     rng, should_stop=should_stop)
+            mc_sweeps += POLY_MC_SWEEPS
+            best = (xm, Qm, best[2])
+        if log is not None and time.time() - t_log[0] > 10.0:
+            log(f"    exact packing: size scale {best[2]:.4f} (step {100 * dg:.3g} %), {rounds} growth steps")
+            t_log[0] = time.time()
+    out = best
+    if log is not None:
+        log(f"  exact packing of {len(x):,} polyhedra (separating axes of faces and edges; grown from {POLY_G0:g} of the "
+            f"size, FIRE on positions and orientations): "
+            + ("full size reached" if out[2] >= 1.0 else f"jammed at size scale {out[2]:.4f}")
+            + f" ({rounds} steps of growth, {steps:,} FIRE steps"
+            + (f", {mc_sweeps} Monte-Carlo sweeps ({mc_moves:,} moves)" if mc_sweeps else "")
+            + (f", {soft_rounds} rounds of sideways moves ({soft_moves:,} taken)" if soft_rounds else "")
+            + (f", {relocated:,} particles moved to free places" if relocated else "")
+            + f", {time.time() - t0:.1f} s)")
+    return out
+
+
+def affine_axis(codes, Ps, Rs, gap, film):
+    """(axis, c/a) when every particle is a spheroid of revolution with one aspect ratio, its axis along one box axis
+    (orientation x, y or z with no spread) and no gap kept between particles: such spheroids are spheres stretched
+    along that axis, so they pack exactly as spheres do in the box stretched by a / c (pack_affine). None otherwise
+    - and for an axis in the plane of a film, whose stretched box would not be square."""
+    if len(codes) == 0 or np.any(np.asarray(codes) != 1) or np.any(np.abs(np.asarray(gap)) > 0.0):
+        return None
+    a, c, b = Ps[:, 0], Ps[:, 1], Ps[:, 2]
+    if np.any(np.abs(b - a) > 1e-9 * a):
+        return None
+    ratio = c / a
+    if float(ratio.max() - ratio.min()) > 1e-9 * float(ratio.max()):
+        return None
+    zax = Rs[:, 2, :]
+    ax = int(np.argmax(np.abs(zax[0])))
+    if np.any(np.abs(np.abs(zax[:, ax]) - 1.0) > 1e-9) or (film and ax != 2):
+        return None
+    return ax, float(ratio[0])
+
+
+def pack_affine(Ps, ax, cr, L, T, film, rng, log=None, should_stop=None):
+    """Spheroids of revolution of one aspect ratio cr = c/a, all with their axis along box axis ax (affine_axis): the
+    box stretched by 1 / cr along ax turns them into spheres of diameter 2a, which are packed as spheres are - the
+    jamming protocol (jam_spheres) and the hard-sphere Monte-Carlo equilibration - and the centres are mapped back.
+    Exact: two spheroids overlap where their spheres do, so the packing reaches what the spheres reach (random close
+    packing, 0.64 for equal sizes) with no clump approximation and no overlap repair. Up to 5.13.0 these went to the
+    clump relaxation: 1,279 aligned platelets (c/a 0.2) at 55 and 62 vol% took 120 spheres a clump and did not finish
+    in 20 minutes. Returns (centres, size scale)."""
+    t0 = time.time()
+    d = 2.0 * np.asarray(Ps[:, 0], float)
+    n = len(d)
+    Ls = (T if ax == 2 else L) / cr                        # the stretched edge
+    Wt = Ls if film else 0.0
+    Lz_pack = Ls + 1.5 * float(d.max()) if film else Ls
+    x, scale = jam_spheres(d, float(L), float(Lz_pack), float(Wt), rng, log=log, should_stop=should_stop)
+    r = 0.5 * d * scale * (1.0 - 1e-9)
+    sweeps = int(min(MC_SWEEPS_MAX, max(200, MC_SWEEP_MOVES / n)))
+    rho_arr, rho_max = _rho_args(None)
+    x = np.ascontiguousarray(x)
+    rate = _mc_sweeps(x, r, float(L), sweeps, 0.05 * float(r.min()), int(rng.integers(1 << 30)), float(Lz_pack),
+                      float(Wt), rho_arr, rho_max, 0.0)
+    C = np.empty_like(x)
+    other = [k for k in range(3) if k != ax]
+    C[:, other[0]] = np.mod(x[:, 0], L)
+    C[:, other[1]] = np.mod(x[:, 1], L)
+    C[:, ax] = (x[:, 2] if film else np.mod(x[:, 2], Ls)) * cr
+    if log is not None:
+        log(f"  {n:,} spheroids aligned along {'xyz'[ax]} (c/a {cr:.4g}) packed as spheres in the box stretched by "
+            f"{1.0 / cr:.4g} along {'xyz'[ax]}: size scale {scale:.4f}, Monte-Carlo equilibration {sweeps} sweeps "
+            f"(acceptance {100 * rate:.0f} %), {time.time() - t0:.1f} s")
+    return C, float(scale)
 
 
 def size_classes(d, ratio=None):
@@ -3102,6 +5211,9 @@ def clump_pack(L, C, Rm, s, tpl, templates, gap, ph, same_ok, rotmode, circ,
         off += len(r)
     tq = np.concatenate(tq_l)
     tr = np.concatenate(tr_l)
+    # two cell grids for spheres of very different sizes (one sub-sphere a clump: the packing of spheres); the clumps
+    # of other shapes keep one grid, as up to 5.13.0, so that their packings stay the same structures
+    split = RELAX_GRID_SPLIT if int(tcnt.max()) == 1 else 0.0
     # the thickest sub-sphere of each particle at nominal size: its thickness scale
     thick = np.array([float(templates[t][1].max()) for t in range(len(templates))])[tpl]
     # thin particles start smaller: platelets or rods dropped at random at
@@ -3119,7 +5231,7 @@ def clump_pack(L, C, Rm, s, tpl, templates, gap, ph, same_ok, rotmode, circ,
     rmin = float(np.min([tr[toff[t]:toff[t] + tcnt[t]].max() for t in range(len(templates))]) * s.min())
     Lz = float(L if Lz is None else Lz)
     ncell = max(int(L / (2.0 * rmin * 0.3)), 3) ** 2 * max(int(Lz / (2.0 * rmin * 0.3)), 3)
-    head = np.empty(min(ncell, 60_000_000), np.int64)
+    head = np.empty(min(ncell, 60_000_000) + 64, np.int64)      # + 64: two grids of 3 x 3 x 3 cells at least
     nxt = np.empty(msub, np.int64)
     n = len(s)
     soff = np.empty(n + 1, np.int64)
@@ -3178,7 +5290,8 @@ def clump_pack(L, C, Rm, s, tpl, templates, gap, ph, same_ok, rotmode, circ,
         clean = False
         for _ in range(300):
             w = _relax_step(C, Rm, s, tpl, toff, tcnt, tq, tr, gap, ph, same_ok, rotmode, float(L), g,
-                            wpos, wrad, wown, head, nxt, F, T, ncon, max_move, soff, wmax, rgv, rcap, Lz, float(Wt))
+                            wpos, wrad, wown, head, nxt, F, T, ncon, max_move, soff, wmax, rgv, rcap, Lz, float(Wt),
+                            split)
             it_total += 1
             if w < tol:
                 clean = True
@@ -3510,21 +5623,33 @@ def _generate_kept(N, h, phases, **kw):
     vf0 = [float(ph["vf"]) for ph in phases]
     packed = [ph["shape"] != G.NETWORK and not ph.get("overlap") for ph in phases]
     f, first, r = 1.0, None, 0
+    t0 = time.time()
+    jam = False
     for r in range(REPACK_ROUNDS + 1):
         last = r == REPACK_ROUNDS
-        ph_r = [dict(ph, vf=v * f) if pk else ph for ph, v, pk in zip(phases, vf0, packed)]
+        # a packing the jamming protocol had to finish: the later ones start with it (jam_spheres)
+        ph_r = [dict(ph, vf=v * f, **({"_jam_first": True} if jam else {})) if pk else ph
+                for ph, v, pk in zip(phases, vf0, packed)]
         lab, info = generate(N, h, ph_r, keep_sizes=False if last else "core", **kw)
         if lab is not None:
             break
+        jam = jam or bool(info.get("jam_used"))
         o = kw.get("overlap_steps")
         if o and o.get("max_pct") is not None:
             kw = dict(kw, overlap_steps=None)
         sc = float(info["short_scale"])
         first = sc if first is None else first
-        f *= sc ** 3 * REPACK_MARGIN
+        # the margin below what the packing reached grows as the particles get few: the jamming of a random
+        # arrangement scatters by about 1 % with 100 particles (90 flakes in a film reached 0.999 / 0.996 / 0.997 of
+        # the size in three packings at 0.995 of the first one's)
+        npk = int(info.get("n_packed") or 0)
+        margin = min(REPACK_MARGIN, 1.0 - 0.2 / math.sqrt(npk)) if npk > 0 else REPACK_MARGIN
+        f *= sc ** 3 * margin
         log(f"  the loading does not pack without overlap (size scale {sc:.4f}): packed again with the sizes entered "
             f"and {100 * f:.2f} % of every particle phase's content" + (" (the last try; a packing still short of it "
                                                                          "is drawn smaller)" if r + 1 == REPACK_ROUNDS else ""))
+    if r > 0:
+        info["seconds"] = time.time() - t0            # every packing, not the last one only
     if f < 1.0:
         info["left_out"] = {"scale_reached": first, "content_factor": f, "repacks": r}
         for pi, v, pk in zip(info["phases"], vf0, packed):
@@ -3811,6 +5936,26 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             # grow slightly so that the phase keeps its volume fraction.
             room = T - (d_base - diam)
             over = diam > room
+            if over.all() and float(np.min(diam / room)) <= FILM_FIT:
+                # every particle a little thicker than the film - equal spheres as thick as it (a monolayer), made
+                # 0.2 % larger by the count that sets the volume: up to 5.13.0 "particles of 10.02 um do not fit in
+                # a film of 10 um" - more particles of the phase instead, each as thick as the film allows
+                d_new, ph_new, db_new = [], [], []
+                for i in np.unique(ph_arr):
+                    m = ph_arr == i
+                    r_i = float(room[m].min())
+                    v_i = float(np.sum(diam[m] ** 3))
+                    k_i = max(int(math.ceil(v_i / r_i ** 3 * (1.0 - 1e-12))), int(m.sum()))
+                    d_i = (v_i / k_i) ** (1.0 / 3.0)
+                    d_new.append(np.full(k_i, d_i))
+                    ph_new.append(np.full(k_i, i))
+                    db_new.append(np.full(k_i, d_i + float(np.max(d_base[m] - diam[m]))))
+                log(f"  the particles are {100 * (float(np.max(diam / room)) - 1):.2f} % thicker than the {T:.4g} µm "
+                    f"film holds: {sum(len(x) for x in d_new) - n} more of them, each as thick as the film")
+                diam, ph_arr, d_base = np.concatenate(d_new), np.concatenate(ph_new).astype(np.int64), np.concatenate(db_new)
+                n = len(diam)
+                room = T - (d_base - diam)
+                over = diam > room * (1.0 + 1e-12)
             if over.all():
                 raise ValueError(f"particles of {float(diam.min()):.4g} µm do not fit in a film of {T:.4g} µm")
             if over.any():
@@ -3870,6 +6015,21 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             if film:
                 C0[:, 2] = 0.5 * d_excl + rng.random(n) * (T - d_excl)
         staged = None
+        # near random close packing (JAM_FIRST of the Farr-Groot value of the spheres drawn) or packed again after
+        # the jamming protocol finished the first packing: straight to it - the growth stops below it and its
+        # creeping steps would be spent in vain
+        jam_now = False
+        if JAM_FIRE and rho is None:
+            jam_now = any(phases[i].get("_jam_first") for i in part_idx)
+            if not jam_now:
+                from .solvers.viscosity import rcp_farr_groot
+                phi_x = float(np.sum(math.pi / 6.0 * d_excl ** 3)) / V
+                rcp_x = float(rcp_farr_groot(d_excl))
+                jam_now = (phi_x >= (JAM_FIRST_FILM if film else JAM_FIRST) * rcp_x
+                           or (n >= JAM_FIRST_N and phi_x >= JAM_FIRST_N_SHARE * rcp_x))
+                if jam_now:
+                    log(f"  {n:,} spheres at {100 * phi_x:.1f} vol%, {100 * phi_x / rcp_x:.0f} % of their random close "
+                        f"packing ({100 * rcp_x:.1f} vol%, Farr-Groot): packed by the jamming protocol")
         if rho is not None:
             # An uneven dispersion. The growth's overlap relaxation has no
             # reason to keep particles where they were put and evens them out
@@ -3901,6 +6061,10 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                                            log=log, should_stop=should_stop, tol=1e-3, Lz=Lz_pack, Wt=Wt,
                                            g0=0.999 * s0)
                 log(f"  growth with overlap relaxation from size scale {s0:.4f}: {scale:.4f}")
+        elif jam_now:
+            pos, scale = jam_spheres(d_excl, float(L), float(Lz_pack), float(Wt), rng, log=log, should_stop=should_stop)
+            info["jam_used"] = True
+            info["route"] = "jamming by energy minimisation (O'Hern protocol, FIRE) + Monte-Carlo (spheres)"
         else:
             if STAGED_RATIO:
                 staged = pack_by_size(float(L), C0, d_excl, ph_arr, overlap_of.astype(np.int64), T if film else None,
@@ -3936,7 +6100,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                                            Lz=Lz_pack, Wt=Wt, g0=0.999 * float(np.min(d_prev / d_excl)))
                 pos = np.ascontiguousarray(pos)
         vox_steps = bool(overlap_steps) and int(overlap_steps.get("max_vox", 3) or 0) > 0
-        if scale < 1.0 and rho is None and not (vox_steps and scale >= CREEP["g_min"]):
+        if scale < 1.0 and rho is None and not jam_now and not (vox_steps and scale >= CREEP["g_min"]):
             s0 = scale
             # the relaxation leaves a tolerance's worth of overlap; start the
             # compression from a strictly overlap-free size (with progressive
@@ -3948,6 +6112,15 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             pos, scale = mc_compress(pos, d_excl, L, scale, rng, log=log, should_stop=should_stop,
                                      Lz=Lz_pack, Wt=Wt, rho=rho)
             log(f"  growth stopped at size scale {s0:.4f}; Monte-Carlo compression reached {scale:.4f}")
+        if scale < 1.0 and rho is None and JAM_FIRE and not jam_now:
+            # the growth stopped short of the size: the jamming protocol from random positions packs to random
+            # close packing (jam_spheres) - kept where it reaches a larger size
+            pos_j, s_j = jam_spheres(d_excl, float(L), float(Lz_pack), float(Wt), rng, g_floor=scale, log=log,
+                                     should_stop=should_stop)
+            info["jam_used"] = True
+            if pos_j is not None and s_j > scale:
+                pos, scale = np.ascontiguousarray(pos_j), float(s_j)
+                info["route"] = "jamming by energy minimisation (O'Hern protocol, FIRE) + Monte-Carlo (spheres)"
         grown_ip = None
         if scale < 1.0 and overlap_steps and overlap_steps.get("grow_pct"):
             scale, grown_ip = grow_in_place(scale, overlap_steps, log)
@@ -3990,6 +6163,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
         if scale < 1.0 and keep_sizes == "core":
             # packed again with less content and the sizes entered (_generate_kept)
             info["short_scale"] = scale
+            info["n_packed"] = int(n)
             return None, info
         if scale < 1.0:
             log(f"  !! the target packing fraction was not reached; packing stopped at a size scale of {scale:.3f}")
@@ -4000,7 +6174,9 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             if worst > 1e-3:
                 log(f"  !! {left} sphere pairs still overlap after the separation (up to {100 * worst:.2f} % of the "
                     f"contact distance); the spheres are drawn smaller by that much so that none overlaps")
-            sweeps = int(min(MC_SWEEPS_MAX, max(200, MC_SWEEP_MOVES * (STAGED_SWEEPS if staged is not None else 1.0) / n)))
+            wide = jam_now and float(diam.max()) >= STAGED_RATIO * float(diam.min())
+            sweeps = int(min(MC_SWEEPS_MAX, max(200, MC_SWEEP_MOVES * (STAGED_SWEEPS if (staged is not None or wide)
+                                                                       else 1.0) / n)))
             if rho is not None:
                 # an uneven dispersion settles into its profile by the biased moves
                 # (with jumps across the box): more sweeps where they are cheap
@@ -4140,6 +6316,11 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                 ph = phases[i]
                 code_i = nominal[i]["code"]
                 deficit = max(target[i] - count[i], 0) * h ** 3
+                if ph.get("overlap"):
+                    # particles that may overlap their own phase fall partly on it: a new one adds on average (1 - its
+                    # fraction) of its volume, so that much more is drawn (overlapping spheres asked at 95 vol% crept
+                    # by 0.1 % a round and stopped at 93.8)
+                    deficit /= max(1.0 - float(count[i]) / nvox, 0.05)
                 cP, cR = carry.pop(i, (None, None))
                 have = 0.0
                 if cP is not None and len(cP):
@@ -4347,7 +6528,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
         else:
             # ---- 2. rigid clump relaxation ------------------------------------
             log("  RSA jammed below the target for " + ", ".join(phases[i].get("name", str(i + 1)) for i in short)
-                + " -> dense packing by rigid clump relaxation")
+                + " -> dense packing")
             info["route"] = "rigid clump relaxation (multi-sphere, translation + rotation)"
             # flat or long particles: their random placement is kept aside, to be drawn instead
             # should the relaxation end with less of them (see RSA_KEEP_SHORT)
@@ -4449,8 +6630,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                 else:
                     C[:, 2] = (np.minimum(half_ext, 0.5 * T)
                                + rng.random(len(codes)) * np.maximum(T - 2.0 * half_ext, 0.0))
-            log(f"  clump packing of {len(codes):,} particles ({len(templates)} clump templates, "
-                f"{sum(len(templates[t][1]) for t in tpl):,} spheres)")
+
             gap_user = gap.copy()
             if contacts == "apart":
                 vols = np.array([SH.volume(int(c), P, poly_meta) for c, P in zip(codes, Ps)])
@@ -4459,14 +6639,54 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                 if g_med < sep - 1e-6:
                     log(f"  a {sep:g}-voxel gap between all particles does not fit at this loading; "
                         f"particles kept {g_med:.2f} voxels apart where the packing allows")
+            # spheroids aligned along one axis: packed exactly as spheres in the stretched box (pack_affine)
+            aff = (affine_axis(codes, Ps, Rs, gap, film) if JAM_FIRE and rho is None
+                   and not any(phases[i].get("overlap") for i in part_idx) else None)
             # particles of very different sizes, of any shape: largest first when CLUMP_STAGED is set
             staged = None
-            if STAGED_RATIO and CLUMP_STAGED and rho is None:
+            ell = (ellipsoid_semi(codes, Ps) if JAM_FIRE and aff is None and rho is None and not np.any(gap != 0.0)
+                   and not any(phases[i].get("overlap") for i in part_idx) else None)
+            cyl_ax = (aligned_cylinder_axis(codes, Rs, gap) if JAM_FIRE and aff is None and ell is None and rho is None
+                      and not any(phases[i].get("overlap") for i in part_idx) else None)
+            if cyl_ax is not None and film and cyl_ax != 2:
+                cyl_ax = None                    # rods in the plane of a film: the clump relaxation
+            poly = (polyhedron_geometry(codes, Ps, planes, nfaces, poly_meta)
+                    if JAM_FIRE and aff is None and ell is None and cyl_ax is None and rho is None
+                    and not np.any(gap != 0.0) and not any(phases[i].get("overlap") for i in part_idx) else None)
+            if aff is not None:
+                C, scale = pack_affine(Ps, aff[0], aff[1], float(L), float(T), film, rng, log=log,
+                                       should_stop=should_stop)
+                info["route"] = ("aligned spheroids packed as spheres in the stretched box (jamming by energy "
+                                 "minimisation, FIRE) + Monte-Carlo")
+            elif poly is not None:
+                C_j, Rs_j, scale = jam_polyhedra(C, Rs, poly, rotm, float(L), float(Lz_pack), float(Wt), log=log,
+                                                 should_stop=should_stop, rng=rng)
+                C, Rs = np.ascontiguousarray(C_j), np.ascontiguousarray(Rs_j)
+                info["route"] = ("polyhedra packed exactly (separating axes of faces and edges, energy minimisation "
+                                 "on positions and orientations, Monte-Carlo)")
+            elif cyl_ax is not None:
+                C, scale = pack_aligned_cylinders(Ps, cyl_ax, float(L), float(T), film, rng, log=log,
+                                                  should_stop=should_stop)
+                info["route"] = "aligned cylinders packed with their exact overlap (energy minimisation, FIRE)"
+            elif ell is not None:
+                C_j, Rs_j, scale = jam_ellipsoids(C, Rs, ell, rotm, float(L), float(Lz_pack), float(Wt), log=log,
+                                                  should_stop=should_stop)
+                C, Rs = np.ascontiguousarray(C_j), np.ascontiguousarray(Rs_j)
+                info["route"] = ("ellipsoids packed exactly (Perram-Wertheim contact function, energy minimisation on "
+                                 "positions and orientations)")
+            else:
+                log(f"  clump packing of {len(codes):,} particles ({len(templates)} clump templates, "
+                    f"{sum(len(templates[t][1]) for t in tpl):,} spheres)")
+            if aff is not None or ell is not None or cyl_ax is not None or poly is not None:
+                pass
+            elif STAGED_RATIO and CLUMP_STAGED and rho is None:
                 staged = pack_clumps_by_size(float(L), C, Rs, s, tpl, templates, gap, ph_arr,
                                              overlap_of.astype(np.int64), rotm, circ, T if film else None, Lz_pack,
                                              Wt, rng, log=log, should_stop=should_stop,
                                              creep=creep_for(CREEP_CLUMP, overlap_steps))
-            if staged is not None and staged[2] >= 1.0:
+            if aff is not None or ell is not None or cyl_ax is not None or poly is not None:
+                pass
+            elif staged is not None and staged[2] >= 1.0:
                 C, Rs, scale = staged
             else:
                 C, Rs, scale = clump_pack(float(L), C if staged is None else staged[0],
@@ -4552,6 +6772,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             if scale < 1.0 and keep_sizes == "core":
                 # packed again with less content and the sizes entered (_generate_kept)
                 info["short_scale"] = scale
+                info["n_packed"] = int(len(codes))
                 return None, info
             if scale < 1.0:
                 log(f"  !! the target could not be packed without overlap; particles are {scale:.3f} x the "
@@ -4565,14 +6786,21 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                 grown = np.full(int(need * 1.5), -1, np.int32)
                 grown[:len(phase_of)] = phase_of
                 phase_of = grown
-            if ov_k:
-                # overlap allowed: drawn where the packing put them, no repair (a structure grown in place is repaired:
-                # the clump spheres cover 35-82 % of a shape, so its corners can reach far deeper into a neighbour
-                # than the 2 % of the size the growth allows - those are pushed and turned apart as without overlap)
+            exact_pack = aff is not None or ell is not None or cyl_ax is not None or poly is not None
+            if ov_k or (grown_ip is not None and exact_pack):
+                # overlap allowed: drawn where the packing put them, no repair. A clump packing grown in place is
+                # repaired: the clump spheres cover 35-82 % of a shape, so its corners can reach far deeper into a
+                # neighbour than the 2 % of the size the growth allows - those are pushed and turned apart as without
+                # overlap. An exact packing grown in place is not: its shapes overlap by the growth at most, as
+                # spheres grown in place (the repair shrank 84 of 333 cubes at 65 vol% that overlapped by 0.62 %)
                 _, conflicts = raster_all(owner, phase_of, overlap_of, net_of, float(h), codes, C, Rs, Ps, planes,
                                           nfaces, np.zeros(len(codes)), ph_arr, pid, buf, film)
                 shr = {"n": 0, "min": 1.0, "mean": 1.0, "below_90": 0}
-                log(f"  drawn with the overlap allowed: {conflicts:,} voxels shared by two particles")
+                if ov_k:
+                    log(f"  drawn with the overlap allowed: {conflicts:,} voxels shared by two particles")
+                else:
+                    log(f"  drawn at full size where the exact packing put them: {conflicts:,} voxels shared by two "
+                        f"particles (touching neighbours overlap by up to {grown_ip['depth_pct']:.2f} % of their size)")
             else:
                 names_ = [ph.get("name") or f"phase {i}" for i, ph in enumerate(phases)]
                 C_pre, Rs_pre, Ps_pre = C.copy(), Rs.copy(), Ps.copy()

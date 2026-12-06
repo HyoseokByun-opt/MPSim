@@ -175,8 +175,12 @@
     cam.setFocalPoint(L / 2, L / 2, (Z[0] + Z[1]) / 2);
     cam.setPosition(L / 2 + 0.9 * L, L / 2 + 0.7 * L, L / 2 + 2.3 * L);
     cam.setViewUp(0, 1, 0);
+    // fitted to the box with a sphere's room around it, whatever the shape of the pane (5.14.0: a fixed distance cut
+    // the spheres off at the bottom of the 3D View)
+    const rmax = Rd.reduce((m, x) => (x > m ? x : m), 0);
+    ren.resetCamera([-rmax, L + rmax, -rmax, L + rmax, Z[0] - rmax, Z[1] + rmax]);
     ren.resetCameraClippingRange();
-    new ResizeObserver(() => { try { grw.resize(); rw.render(); } catch (e) { } }).observe(view);
+    new ResizeObserver(() => { try { const c = grw.getContainer(), b = c && c.getBoundingClientRect(); if (b && (b.width < 2 || b.height < 2)) return; grw.resize(); rw.render(); } catch (e) { } }).observe(view);
     setMode("speed");
     state.id = requestAnimationFrame(tick);
     return {
@@ -253,8 +257,10 @@
     cam.setFocalPoint(L / 2, L / 2, L / 2);
     cam.setPosition(L / 2 + 0.9 * L, L / 2 + 0.7 * L, L / 2 + 2.3 * L);
     cam.setViewUp(0, 1, 0);
+    const rmax = Array.from(init.radii || []).reduce((m, x) => (x > m ? x : m), 0);
+    ren.resetCamera([-rmax, L + rmax, -rmax, L + rmax, -rmax, L + rmax]);
     ren.resetCameraClippingRange();
-    const ro = new ResizeObserver(() => { try { grw.resize(); rw.render(); } catch (e) { } });
+    const ro = new ResizeObserver(() => { try { const c = grw.getContainer(), b = c && c.getBoundingClientRect(); if (b && (b.width < 2 || b.height < 2)) return; grw.resize(); rw.render(); } catch (e) { } });
     ro.observe(view);
     return {
       slot: init.slot, n,

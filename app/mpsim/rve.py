@@ -275,13 +275,20 @@ def plan(phases, rve=None, props=None, limits=None):
     # ---- checks ---------------------------------------------------------
     checks = []
     if film:
+        # the default skin of one voxel, none where the largest spheres need the room (pipeline.film_skin)
+        skin_def = h
+        if rve.get("skin_um") is None:
+            sph_max = max((f["eqd_max"] for f in feats if not f["network"]
+                           and active[feats.index(f)].get("shape") == "sphere"), default=0.0)
+            if sph_max > T - 2.0 * h + 1e-9 * h:
+                skin_def = 0.0
         for f in feats:
             if f["network"]:
                 continue
             # The thickness is the film's, not a choice of RVE size: two or
             # three particles across it are allowed (the size criterion is
             # applied laterally only). It fails only when no particle fits.
-            skin = h if rve.get("skin_um") is None else float(rve["skin_um"])
+            skin = skin_def if rve.get("skin_um") is None else float(rve["skin_um"])
             T_in = max(T - 2.0 * skin, 1e-12)                  # room left inside the matrix skins
             tr = T_in / f["eqd_max"]
             d_mean = (6.0 * f["mean_volume"] / math.pi) ** (1.0 / 3.0) if f.get("mean_volume") else f["eqd_max"]
@@ -428,11 +435,25 @@ def plan(phases, rve=None, props=None, limits=None):
     for f in feats:
         ph = active[feats.index(f)]
         if f["elongated"] and not ph.get("overlap") and f["vf"] > 0.25:
+            # 5.14.0: the dense routes beyond the random placement (generate) - spheroids and polyhedra are packed
+            # exactly, any other shape as rigid clumps of spheres, whose corners can need the exact-shape overlap repair
+            ell = ph["shape"] in ("sphere", "spheroid")
+            poly = ph["shape"] in ("polyhedron", "cube", "cuboid")
             checks.append({"id": f"rsa_{f['index']}", "group": "Packing",
                            "label": f"{f['name']}: non-overlapping packing of non-spherical particles", "value": f["vf"],
-                           "target": 0.25, "unit": "", "status": "warn",
-                           "note": "Random sequential addition may not reach this fraction. "
-                                   "Aligned orientation or permitted overlap should be considered."})
+                           "target": 0.25, "unit": "", "status": "info" if (ell or poly) else "warn",
+                           "note": "The random placement of elongated or flat particles jams at about 25-40 vol%; beyond "
+                                   "it they are packed densely - "
+                                   + ("spheroids with their exact contact (aligned ones as spheres in a stretched box)."
+                                      if ell else
+                                      "cuboids and polyhedra with their exact overlap (separating axes) where every "
+                                      "filler is one, without a gap or an overlapping phase; in a blend with other "
+                                      "shapes as rigid clumps of spheres, whose corners the exact-shape repair pushes "
+                                      "and turns apart (particles caught there are drawn smaller and reported)."
+                                      if poly else
+                                      "as rigid clumps of spheres, whose corners and rims the exact-shape repair "
+                                      "pushes and turns apart; particles caught there are drawn smaller and reported "
+                                      "(Generated structure).")})
 
     mem = memory_estimate(N, props, nz=Nz, elastic=rve.get("elastic_method", "tet"),
                           thermal=rve.get("thermal_method", "tet"), cond=rve.get("cond_method", "tet"))

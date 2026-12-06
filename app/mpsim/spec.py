@@ -388,9 +388,28 @@ def _dispersion(dp, phases, rve, errors):
             out.update({"n_clusters": n, "cluster_vol": fv, "share": sh})
             peak = vf * max(sh / fv, (1.0 - sh) / (1.0 - fv))
         out["peak_vf"] = peak
-        if peak > 0.64:
+        # the densest random packing of these particles: spheres by their size distribution (Farr-Groot - a broad
+        # distribution packs well above 64 vol%), any other shape about 64 vol%
+        lim, what = 0.64, "no random packing exceeds about 64 vol%"
+        try:
+            sph = [ph for ph in phases if ph.get("shape") != G.NETWORK and float(ph.get("vf") or 0.0) > 0.0]
+            if sph and all(ph.get("shape") == "sphere" for ph in sph):
+                import numpy as np
+                from .solvers.viscosity import rcp_farr_groot
+                ds, ws = [], []
+                for ph in sph:
+                    d = float(ph["size_um"]["d"]) * G.sample_scales(4000, ph.get("dist"), np.random.default_rng(7))
+                    ds.append(d)
+                    ws.append(np.full(len(d), float(ph["vf"]) / (len(d) * float(np.mean(d ** 3)))))
+                lim = float(rcp_farr_groot(np.concatenate(ds), np.concatenate(ws)))
+                what = (f"no random packing of these spheres exceeds about {100 * lim:.0f} vol% (their random close "
+                        f"packing, Farr-Groot)")
+        except Exception:                                            # noqa: BLE001
+            pass
+        out["peak_limit"] = lim
+        if peak > lim * (1.0 + 1e-3):
             errors.append(f"With this dispersion the particles would fill {100 * peak:.0f} vol% where they are "
-                          f"densest; no random packing exceeds about 64 vol%. Lower the contrast or widen the region")
+                          f"densest; {what}. Lower the contrast or widen the region")
     except ValueError as e:
         errors.append(str(e))
     if rve.get("arrangement") in ("sheared", "pressed"):

@@ -784,11 +784,26 @@ def shear_packing(spec, log, event, prog, should_stop):
 
 def film_skin(spec, plan):
     """Voxels of matrix kept at each face of a film: rve.skin_um, or one voxel
-    when it is not given (0 lets particles touch the faces)."""
+    when it is not given (0 lets particles touch the faces).
+
+    The default voxel is left out where the film is too thin for the largest spheres with it (5.14.0): a monolayer
+    of 10 um spheres in a 10.5 um film on a 0.5 um grid kept 9.5 um between the skins, and the run stopped with
+    "particles of 10.01 um do not fit in a film of 9.5 um" - a skin entered stays as entered."""
     if not plan.get("film"):
         return 0
     s = spec["rve"].get("skin_um")
-    return 1 if s is None else int(round(float(s) / plan["h_um"]))
+    if s is not None:
+        return int(round(float(s) / plan["h_um"]))
+    h = float(plan["h_um"])
+    T = float(plan.get("T_um") or (plan.get("Nz") or 0) * h)
+    try:
+        dmax = max((float(_outer_size(p["shape"], p["size_um"], ((p.get("shell") or {}).get("thickness_um")) or 0.0)["d"])
+                    * G.scale_bounds(p.get("dist"))[1]
+                    for p in spec["phases"] if p["shape"] == "sphere" and float(p.get("vf") or 0.0) > 0.0),
+                   default=0.0)
+    except Exception:                                                # noqa: BLE001
+        dmax = 0.0
+    return 0 if dmax > T - 2.0 * h + 1e-9 * h else 1
 
 
 def wants_contact_faces(spec):
@@ -4793,6 +4808,9 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
     film = bool(plan.get("film"))
     Nz = int(plan["Nz"]) if film else None
     skin = film_skin(spec, plan)
+    if plan.get("film") and spec["rve"].get("skin_um") is None and skin == 0:
+        log(f"   the film ({plan.get('T_um', 0):.4g} µm) holds its largest spheres only without the default matrix skin of "
+            f"one voxel: none is kept, and spheres may touch the faces (Domain - Matrix skin at each face sets one)")
     plan["skin"] = skin if film else None
     h_m = h * 1e-6
     gen_phases = _generator_phases(spec)

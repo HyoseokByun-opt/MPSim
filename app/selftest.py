@@ -2096,6 +2096,293 @@ def t_blend_overlap():
     return "; ".join(out)
 
 
+@check("Sphere pairs by size class: every pair a brute-force search finds (bimodal 10:1, periodic, non-cubic box)")
+def t_pairs_by_class():
+    from mpsim import generate as GEN
+    rng = np.random.default_rng(3)
+    rad = np.concatenate([rng.uniform(4, 5, 30), rng.uniform(0.3, 1.2, 1500)])
+    box = np.array([60.0, 60.0, 45.0])
+    pos = rng.random((len(rad), 3)) * box + rng.integers(-1, 2, (len(rad), 3)) * box
+    worst = 0
+    for factor, extra in ((1.0, 0.0), (1.36, 0.3)):
+        i, j, d = GEN._sphere_pairs(pos, rad, box, factor, extra)
+        got = {(min(a, b), max(a, b)) for a, b, dd in zip(i, j, d) if dd < factor * (rad[a] + rad[b]) + extra}
+        dv = pos[:, None, :] - pos[None, :, :]
+        dv -= box * np.round(dv / box)
+        D = np.sqrt((dv ** 2).sum(-1))
+        a, b = np.nonzero(np.triu(D < factor * (rad[:, None] + rad[None, :]) + extra, 1))
+        want = set(zip(a.tolist(), b.tolist()))
+        expect(got == want, f"factor {factor}: {len(want - got)} pairs missing, {len(got - want)} extra")
+        expect(len(i) == len({(min(x, y), max(x, y)) for x, y in zip(i, j)}), "a pair listed twice")
+        worst = max(worst, len(want))
+    return f"{worst} pairs, none missing or extra"
+
+
+@check("Jamming by energy minimisation: equal spheres reach random close packing (0.64), a log-normal size more",
+       quick=False)
+def t_jam_spheres():
+    from mpsim import generate as GEN
+    out = []
+    for cv, lo, hi in ((0.0, 0.630, 0.652), (0.5, 0.665, 0.70)):
+        rng = np.random.default_rng(1)
+        if cv:
+            s2 = math.log(1 + cv * cv)
+            z = rng.normal(size=4000)
+            d = np.exp(-0.5 * s2 + math.sqrt(s2) * z[np.abs(z) <= 2.0][:500])
+        else:
+            d = np.ones(500)
+        L = (np.sum(math.pi / 6 * d ** 3) / 0.72) ** (1 / 3)
+        x, g = GEN.jam_spheres(d, L, L, 0.0, rng)
+        phi = 0.72 * g ** 3
+        i, j, dd = GEN._sphere_pairs(x, 0.5 * g * d, np.array([L, L, L]))
+        worst = float(np.max(1.0 - dd / (0.5 * g * (d[i] + d[j])))) if len(dd) else 0.0
+        expect(lo <= phi <= hi, f"CV {cv}: jammed at {phi:.4f}, outside {lo}-{hi}")
+        expect(worst < 1e-6, f"CV {cv}: overlap {worst:.2e} of the contact distance left")
+        out.append(f"CV {cv}: {phi:.4f} (largest overlap {worst:.1e})")
+    return "; ".join(out)
+
+
+@check("Exact ellipsoid packing: forces and torques are the gradient of the Perram-Wertheim overlap energy; random "
+       "platelets packed without overlap, their axes within the cone")
+def t_ellipsoid_pack():
+    from mpsim import generate as GEN
+    from scipy.spatial.transform import Rotation
+
+    def energy(x, Q, semi, L, Wt):
+        n = len(x)
+        M = np.empty((n, 3, 3))
+        GEN._ell_mats(Q, np.ascontiguousarray(semi ** 2), M)
+        start = np.arange(0, n * (n - 1) + 1, n - 1)
+        lst = np.array([j for i in range(n) for j in range(n) if j != i], np.int64)
+        F, T, U = np.zeros((n, 3)), np.zeros((n, 3)), np.zeros(n)
+        GEN._ell_forces(x, M, semi.max(axis=1), L, L, Wt, start, lst, 0.7, F, T, U)
+        return U.sum(), F, T
+    x = np.array([[1.0, 1.0, 1.0], [1.6, 1.2, 1.1], [1.2, 1.7, 0.8], [0.7, 1.4, 1.5]])
+    semi = 1.6 * np.array([[0.5, 0.2, 0.1], [0.45, 0.45, 0.12], [0.3, 0.3, 0.3], [0.6, 0.15, 0.15]])
+    Q = Rotation.random(4, random_state=5).as_matrix().transpose(0, 2, 1).copy()
+    err = 0.0
+    for Wt in (0.0, 1.9):
+        U0, F, T = energy(x, Q, semi, 3.0, Wt)
+        expect(U0 > 0, "the test ellipsoids should overlap")
+        for i in range(4):
+            for k in range(3):
+                e = 1e-6
+                xp, xm = x.copy(), x.copy()
+                xp[i, k] += e
+                xm[i, k] -= e
+                g = (energy(xp, Q, semi, 3.0, Wt)[0] - energy(xm, Q, semi, 3.0, Wt)[0]) / (2 * e)
+                err = max(err, abs(-g - F[i, k]))
+                dv = np.zeros(3)
+                dv[k] = e
+                Qp, Qm = Q.copy(), Q.copy()
+                Qp[i] = Q[i] @ Rotation.from_rotvec(dv).as_matrix().T
+                Qm[i] = Q[i] @ Rotation.from_rotvec(-dv).as_matrix().T
+                g = (energy(x, Qp, semi, 3.0, Wt)[0] - energy(x, Qm, semi, 3.0, Wt)[0]) / (2 * e)
+                err = max(err, abs(-g - T[i, k]))
+    expect(err < 1e-7, f"gradient error {err:.2e}")
+    n = 150
+    rng = np.random.default_rng(1)
+    semi = np.tile([1.0, 1.0, 0.3], (n, 1))
+    L = (n * 4 / 3 * math.pi * 0.3 / 0.45) ** (1 / 3)
+    Q0 = Rotation.random(n, random_state=2).as_matrix().transpose(0, 2, 1).copy()
+    C, R, g = GEN.jam_ellipsoids(rng.random((n, 3)) * L, Q0, semi, np.zeros(n, np.int64), L, L, 0.0)
+    expect(g == 1.0, f"45 vol% of platelets c/a 0.3 should clear at full size (scale {g:.4f})")
+    M = np.empty((n, 3, 3))
+    GEN._ell_mats(R, np.ascontiguousarray(semi ** 2), M)
+    fmin = 9.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            r = C[j] - C[i]
+            r -= L * np.round(r / L)
+            if np.linalg.norm(r) < 2.0:
+                fmin = min(fmin, GEN._ell_pw(np.ascontiguousarray(r), M[i], M[j])[0])
+    turn = np.degrees(np.arccos(np.clip(np.abs(np.sum(R[:, 2] * Q0[:, 2], axis=1)), 0, 1)))
+    expect(fmin >= 1.0 - 1e-6, f"two platelets overlap (Perram-Wertheim F {fmin:.6f})")
+    expect(turn.max() <= GEN.ELL_CONE + 0.01, f"an axis turned {turn.max():.2f} degrees")
+    return (f"gradient error {err:.1e}; 150 platelets c/a 0.3 at 45 vol%: smallest contact function {fmin:.6f}, "
+            f"axes turned {turn.mean():.1f} degrees on average (cone {GEN.ELL_CONE:g})")
+
+
+@check("Exact polyhedron packing: the separating axis test agrees with linear programming on 600 pairs of boxes and "
+       "polyhedra, face contacts push along the gradient of their energy; cubes, tetrahedra and aligned cubes packed "
+       "without overlap", quick=False)
+def t_polyhedron_pack():
+    from mpsim import generate as GEN
+    from mpsim import shapes as SH
+    from scipy.optimize import linprog
+    from scipy.spatial.transform import Rotation
+    rng = np.random.default_rng(4)
+    tab = SH.PolyTable()
+    ids = (tab.add("tetrahedron") + tab.add("irregular", n_vertices=14, rng=rng, n_variants=3)
+           + tab.add("octahedron") + tab.add("dodecahedron") + tab.add("icosahedron"))
+    planes, nfaces = tab.arrays()
+    meta = tab.meta
+    box_n = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
+
+    def halfspaces(code, P, R, c):
+        if code == 6:
+            t = int(P[1])
+            nl, d = planes[t, :nfaces[t], :3], planes[t, :nfaces[t], 3] * P[0]
+        else:
+            nl, d = box_n, np.array([P[0], P[0], P[1], P[1], P[2], P[2]])
+        nw = nl @ R
+        return nw, d + nw @ c
+    wrong = 0
+    over = 0
+    for trial in range(600):
+        codes, Ps = [], []
+        for _ in range(2):
+            P = np.zeros(6)
+            if rng.random() < 0.3:
+                P[:3] = rng.uniform(0.3, 1.0, 3)
+                codes.append(4)
+            else:
+                P[0] = 1.0
+                P[1] = rng.choice(ids)
+                codes.append(6)
+            Ps.append(P)
+        Ps, codes = np.array(Ps), np.array(codes)
+        geo = GEN.polyhedron_geometry(codes, Ps, planes, nfaces, meta)
+        Q = Rotation.random(2, random_state=trial + 7).as_matrix().transpose(0, 2, 1).copy()
+        x = np.zeros((2, 3))
+        x[1] = rng.normal(size=3) * 0.9
+        wv, wn, we = np.zeros_like(geo["lv"]), np.zeros_like(geo["ln"]), np.zeros_like(geo["le"])
+        GEN._poly_world(Q, geo["lv"], geo["nv"], geo["ln"], geo["nf"], geo["le"], geo["ne"], 1.0, wv, wn, we)
+        r = x[1] - x[0]
+        d = GEN._poly_sat(0, 1, r[0], r[1], r[2], wv, geo["nv"], wn, geo["nf"], we, geo["ne"], geo["lef"])[0]
+        A1, b1 = halfspaces(codes[0], Ps[0], Q[0], x[0])
+        A2, b2 = halfspaces(codes[1], Ps[1], Q[1], x[1])
+        A, b = np.vstack([A1, A2]), np.concatenate([b1, b2])
+        res = linprog(c=[0, 0, 0, -1], A_ub=np.column_stack([A, np.ones(len(A))]), b_ub=b,
+                      bounds=[(None, None)] * 3 + [(None, 1.0)])
+        ov = res.status == 0 and -res.fun > 1e-7
+        over += ov
+        if (d > 1e-7) != ov and abs(-res.fun if res.status == 0 else 0.0) > 1e-6:
+            wrong += 1
+    expect(wrong == 0, f"{wrong} of 600 pairs: the separating axis test and the LP disagree")
+    expect(100 < over < 500, f"{over} of 600 pairs overlap: the test should see both")
+    out = [f"600 pairs ({over} overlapping) agree with the LP"]
+
+    # forces and torques: the gradient of the overlap energy where a face is pressed (two edges crossing push at the
+    # ends of the edge pressed in, which is not the gradient: see generate)
+    tid = int(ids[0])
+    codes2, P2 = np.full(2, 6), np.zeros((2, 6))
+    P2[:, 0] = 1.0
+    P2[:, 1] = tid
+    geo2 = GEN.polyhedron_geometry(codes2, P2, planes, nfaces, meta)
+    st2, ls2 = np.array([0, 1, 2], np.int64), np.array([1, 0], np.int64)
+
+    def ev(x, Q):
+        wv, wn, we = np.zeros_like(geo2["lv"]), np.zeros_like(geo2["ln"]), np.zeros_like(geo2["le"])
+        GEN._poly_world(Q, geo2["lv"], geo2["nv"], geo2["ln"], geo2["nf"], geo2["le"], geo2["ne"], 1.0, wv, wn, we)
+        F, T, U = np.zeros((2, 3)), np.zeros((2, 3)), np.zeros(2)
+        GEN._poly_forces(x, wv, geo2["nv"], wn, geo2["nf"], we, geo2["ne"], geo2["lef"], geo2["Rb"], 1.0, 50.0, 50.0,
+                         0.0, st2, ls2, F, T, U)
+        r = x[1] - x[0]
+        k = GEN._poly_sat(0, 1, r[0], r[1], r[2], wv, geo2["nv"], wn, geo2["nf"], we, geo2["ne"], geo2["lef"])[4]
+        return U.sum(), F, T, k
+    err = {0: 0.0, 1: 0.0, 2: 0.0}
+    seen = {0: 0, 1: 0, 2: 0}
+    for t in range(120):
+        Q = Rotation.random(2, random_state=t).as_matrix().transpose(0, 2, 1).copy()
+        x = np.full((2, 3), 25.0)
+        x[1] += rng.normal(size=3) * 0.5
+        U0, F, T, k = ev(x, Q)
+        if U0 <= 1e-6:
+            continue
+        seen[k] += 1
+        sc = max(np.abs(F).max(), np.abs(T).max())
+        e = 1e-6
+        for i in range(2):
+            for c in range(3):
+                xp, xm = x.copy(), x.copy()
+                xp[i, c] += e
+                xm[i, c] -= e
+                err[k] = max(err[k], abs((ev(xm, Q)[0] - ev(xp, Q)[0]) / (2 * e) - F[i, c]) / sc)
+                dv = np.zeros(3)
+                dv[c] = e
+                Qp, Qm = Q.copy(), Q.copy()
+                Qp[i] = Q[i] @ Rotation.from_rotvec(dv).as_matrix().T
+                Qm[i] = Q[i] @ Rotation.from_rotvec(-dv).as_matrix().T
+                err[k] = max(err[k], abs((ev(x, Qm)[0] - ev(x, Qp)[0]) / (2 * e) - T[i, c]) / sc)
+    expect(seen[0] > 0 and seen[1] > 0 and seen[2] > 0, f"tetrahedron contacts seen by kind: {seen}")
+    expect(max(err[0], err[1]) < 1e-6, f"face-contact forces/torques off the energy gradient: {err}")
+    out.append(f"face contacts on the energy gradient to {max(err[0], err[1]):.0e} ({seen[0] + seen[1]} pairs; "
+               f"{seen[2]} edge pairs)")
+
+    def packed(kind, n, phi, rot):
+        rng = np.random.default_rng(1)
+        if kind == "cube":
+            codes, Ps = np.full(n, 4), np.zeros((n, 6))
+            Ps[:, :3] = 1.0
+            vol, meta_ = 8.0, []
+            pl, nf = SH.PolyTable().arrays()
+        else:
+            t = SH.PolyTable()
+            tid = t.add(kind)
+            pl, nf = t.arrays()
+            meta_ = t.meta
+            codes, Ps = np.full(n, 6), np.zeros((n, 6))
+            Ps[:, 0] = 1.0
+            Ps[:, 1] = tid[0]
+            vol = meta_[tid[0]]["volume"]
+        geo = GEN.polyhedron_geometry(codes, Ps, pl, nf, meta_)
+        L = (n * vol / phi) ** (1 / 3)
+        if rot == "aligned":
+            Q0, rm = np.tile(np.eye(3), (n, 1, 1)), np.full(n, -1, np.int64)
+        else:
+            Q0 = Rotation.random(n, random_state=2).as_matrix().transpose(0, 2, 1).copy()
+            rm = np.zeros(n, np.int64)
+        C, R, g = GEN.jam_polyhedra(rng.random((n, 3)) * L, Q0, geo, rm, L, L, 0.0, rng=rng)
+        wv, wn, we = np.zeros_like(geo["lv"]), np.zeros_like(geo["ln"]), np.zeros_like(geo["le"])
+        GEN._poly_world(R, geo["lv"], geo["nv"], geo["ln"], geo["nf"], geo["le"], geo["ne"], g, wv, wn, we)
+        worst = 0.0
+        for i in range(n):
+            for j in range(i + 1, n):
+                r = C[j] - C[i]
+                r -= L * np.round(r / L)
+                if r @ r < (g * (geo["Rb"][i] + geo["Rb"][j])) ** 2:
+                    d = GEN._poly_sat(i, j, r[0], r[1], r[2], wv, geo["nv"], wn, geo["nf"], we, geo["ne"],
+                                      geo["lef"])[0]
+                    worst = max(worst, d / (g * geo["Rb"][i]))
+        return g, worst
+    for kind, n, phi, rot in (("cube", 120, 0.50, "iso"), ("tetrahedron", 120, 0.45, "iso"),
+                              ("cube", 120, 0.50, "aligned")):
+        g, worst = packed(kind, n, phi, rot)
+        expect(g == 1.0, f"{kind} ({rot}) at {phi:.0%} should clear at full size (scale {g:.4f})")
+        expect(worst < 1e-6, f"{kind} ({rot}): overlap {worst:.1e} of the size left")
+        out.append(f"{kind} {rot} {phi:.0%}: full size, largest overlap {worst:.1e}")
+    return "; ".join(out)
+
+
+@check("Aligned spheroids packed as stretched spheres; equal spheres to 64 vol% and a monolayer film as thick as the "
+       "spheres (dense routes of 5.14.0)", quick=False)
+def t_dense_routes():
+    from mpsim import generate as GEN
+    out = []
+    ph = dict(name="flake", shape="spheroid", size_um={"d": 12.0, "aspect": 0.2, "aspect_y": 1.0},
+              dist={"type": "mono"}, vf=0.60, orientation={"mode": "z", "spread_deg": 0}, overlap=False, gap_frac=0.0)
+    lab, info = GEN.generate(80, 0.6, [ph], seed=1, log=lambda *a: None, contacts="keep", gap_vox=0)
+    got = info["phases"][0]["vf_voxel"]
+    expect("stretched" in info["route"], f"route {info['route']}")
+    expect(got > 0.99 * 0.60 and not (info.get("shrunk") or {}).get("n"), f"aligned platelets {100 * got:.2f} %")
+    out.append(f"aligned platelets c/a 0.2: {100 * got:.2f} of 60 vol%")
+    ph = dict(name="sphere", shape="sphere", size_um={"d": 10.0}, dist={"type": "mono"}, vf=0.64,
+              orientation={"mode": "iso", "spread_deg": 0}, overlap=False, gap_frac=0.0)
+    lab, info = GEN.generate(60, 1.0, [ph], seed=1, log=lambda *a: None, contacts="keep", gap_vox=0)
+    got = info["phases"][0]["vf_voxel"]
+    expect(got > 0.625, f"equal spheres asked at 64 vol%: {100 * got:.2f} %")
+    expect(info.get("overlap_check", {}).get("shared", 0) == 0 or info.get("voxel_conflicts", 0) == 0,
+           "voxels in two spheres")
+    out.append(f"equal spheres at 64 vol%: {100 * got:.2f} %")
+    ph = dict(ph, vf=0.45)
+    lab, info = GEN.generate(80, 0.5, [ph], seed=1, log=lambda *a: None, contacts="keep", gap_vox=0, nz=20)
+    got = info["phases"][0]["vf_voxel"]
+    expect(got > 0.97 * 0.45, f"monolayer film {100 * got:.2f} %")
+    out.append(f"10 um spheres in a 10 um film: {100 * got:.2f} of 45 vol%")
+    return "; ".join(out)
+
+
 @check("Dense packing: spheres to 60 vol% and cubes to 40 vol% without overlap (growth relaxation / clump relaxation)", quick=False)
 def t_dense():
     from mpsim import generate as GEN
@@ -3058,27 +3345,35 @@ def t_fixed_dim_kept():
 
 @check("A share of overlap below what the packing needs: platelets at 50 vol% packed with 1 voxel of overlap are not "
        "built again without it (which shrank 89 % of them, 42.95 vol% with every size 5 % small up to 5.8.0) - the "
-       "build that reaches the loading is kept and the check reports its share", quick=False)
+       "build that reaches the loading is kept and the check reports its share; cuboid platelets need no overlap any "
+       "more (5.14.0: packed with their exact shapes)", quick=False)
 def t_share_keeps_loading():
     from mpsim import generate as GEN
     from mpsim import pipeline as PL
     from mpsim import spec as S
-    form = {"name": "plates", "matrix": {"material_id": "epoxy"},
-            "phases": [{"material_id": "sio2", "name": "platelets", "shape": "cuboid",
-                        "size": {"d": 3.0, "ly": 3.0, "lz": 0.75, "unit": "um"}, "fraction": {"value": 50, "basis": "vol"}}],
-            "rve": {"auto": False, "L_um": 18, "voxel_um": 0.15, "quality": "standard", "seed": 1},
-            "analyses": {"thermal": True},
-            "options": {"directions": "z", "overlap_steps": {"share": "value", "max_pct": 0.3}}}
-    spec = S.normalize(form)
-    gp = PL._generator_phases(spec)
-    ov = PL.overlap_steps(spec["options"])
-    lines = []
-    lab, info = GEN.generate(120, 0.15, gp, seed=1, log=lines.append, contacts="keep", gap_vox=0.0, overlap_steps=ov)
-    vf = float((lab == 1).mean())
-    shr = info.get("shrunk") or {}
-    kept = info.get("overlap_over_share")
-    expect(vf > 0.98 * 0.50 and not shr.get("n") and kept, f"vf {vf:.4f}, shrunk {shr.get('n')}, kept {kept}")
-    return f"{100 * vf:.2f} % with {kept['share_pct']:.2f} % of the voxels in two particles (0.3 % allowed), none shrunk"
+
+    def build(shape, size):
+        form = {"name": "plates", "matrix": {"material_id": "epoxy"},
+                "phases": [{"material_id": "sio2", "name": "platelets", "shape": shape, "size": size,
+                            "fraction": {"value": 50, "basis": "vol"}}],
+                "rve": {"auto": False, "L_um": 18, "voxel_um": 0.15, "quality": "standard", "seed": 1},
+                "analyses": {"thermal": True},
+                "options": {"directions": "z", "overlap_steps": {"share": "value", "max_pct": 0.3}}}
+        spec = S.normalize(form)
+        gp = PL._generator_phases(spec)
+        ov = PL.overlap_steps(spec["options"])
+        lab, info = GEN.generate(120, 0.15, gp, seed=1, log=lambda *a: None, contacts="keep", gap_vox=0.0,
+                                 overlap_steps=ov)
+        return float((lab == 1).mean()), (info.get("shrunk") or {}).get("n"), info.get("overlap_over_share"), info
+    # cuboids 3 x 3 x 0.75 um: packed exactly, the loading reached without overlap
+    vf_c, shr_c, kept_c, inf_c = build("cuboid", {"d": 3.0, "ly": 3.0, "lz": 0.75, "unit": "um"})
+    expect(vf_c > 0.98 * 0.50 and not shr_c and not kept_c and "polyhedra" in inf_c.get("route", ""),
+           f"cuboids: vf {vf_c:.4f}, shrunk {shr_c}, kept {kept_c}, route {inf_c.get('route', '')[:40]}")
+    # discs of the same size (clump relaxation): the build with 1 voxel of overlap is kept, none shrunk
+    vf, shr, kept, _ = build("cylinder", {"d": 3.0, "length": 0.75, "unit": "um"})
+    expect(vf > 0.97 * 0.50 and not shr and kept, f"discs: vf {vf:.4f}, shrunk {shr}, kept {kept}")
+    return (f"cuboids {100 * vf_c:.2f} % without overlap (exact); discs {100 * vf:.2f} % with {kept['share_pct']:.2f} % "
+            f"of the voxels in two particles (0.3 % allowed), none shrunk")
 
 
 @check("A structure that misses its loading is not solved: spheres asked at 72 vol% with progressive overlap off "
@@ -3229,8 +3524,9 @@ def t_overlap_steps():
             f"permeability {a_perm['grow_pct']:g} %")
 
 
-@check("Overlap Auto (5.12.0): equal spheres at 60 vol% stop just short of the loading and are drawn at their full "
-       "size where they stand (overlap at most 2 % of the size, the loading within 1 %); at 66 vol%, above the random "
+@check("Overlap Auto (5.12.0): equal spheres at 60 vol% reach the loading within 1 % - without overlap where the jamming "
+       "protocol finishes the growth (5.14.0), else drawn at their full size where they stand with an overlap of at most "
+       "2 % of the size; at 66 vol%, above the random "
        "close packing of equal spheres (Farr-Groot 64.3 %), they are not grown and the loading is not forced - sizes "
        "kept, content reduced", quick=False)
 def t_overlap_auto():
@@ -3260,7 +3556,9 @@ def t_overlap_auto():
         expect(depth <= GEN.GROW_PCT / 100.0 * 1.001 and float(np.max(np.abs(r / 5.0 - 1.0))) < 0.005,
                f"{vf}: deepest overlap {100 * depth:.2f} % of the size, radii {r.min():.4f}-{r.max():.4f} of 5")
         if vf < 0.64:
-            expect(g.get("depth_pct", 9) <= GEN.GROW_PCT and abs(v / vf - 1.0) < 0.01 and not lo,
+            # reached without overlap (the jamming protocol finishes a growth that stops short, 5.14.0) or grown in
+            # place by at most GROW_PCT
+            expect((not g or g.get("depth_pct", 9) <= GEN.GROW_PCT) and abs(v / vf - 1.0) < 0.01 and not lo,
                    f"60 vol%: {g}, vf {v}, left out {lo}")
         else:
             expect(lo.get("content_factor", 1.0) < 1.0 and v < 0.645, f"66 vol%: left out {lo}, vf {v}")

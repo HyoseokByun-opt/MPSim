@@ -303,7 +303,7 @@
       } catch (err) { console.warn("GIF", err); }
       finally { b.disabled = false; b.textContent = "Save GIF"; await show(keep); if (was) setPlaying(true); }
     });
-    const ro = new ResizeObserver(() => { try { grw.resize(); rw.render(); } catch (e) { } });
+    const ro = new ResizeObserver(() => { try { const c = grw.getContainer(), b = c && c.getBoundingClientRect(); if (b && (b.width < 2 || b.height < 2)) return; grw.resize(); rw.render(); } catch (e) { } });
     ro.observe(view);
     // the last step first (the box as it ended), seen from the iso direction
     // on the first box; Play runs from the start

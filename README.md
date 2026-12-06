@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.13.0-0b62c4" alt="version 5.13.0">
+  <img src="https://img.shields.io/badge/version-5.14.0-0b62c4" alt="version 5.14.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
@@ -59,7 +59,17 @@ The main capabilities are listed below.
   particle-size distribution loaded from the analyser's file (by volume or by number). Every dimension beyond the size can
   have a distribution of its own, independent of it (a fibre's length, a flake's thickness ratio, a box's edges), and the
   size can be read as the volume-equivalent diameter that laser diffraction reports. Coated and hollow particles, several
-  filler phases in one RVE, pores as a material phase and gas matrices. Dense packings are obtained by rigid-clump relaxation and Monte-Carlo compression;
+  filler phases in one RVE, pores as a material phase and gas matrices. Spheres near random close packing are packed by
+  the jamming protocol (overlap energy minimised from random positions at full size, the size bisected where it does not
+  vanish; C. S. O'Hern et al., Phys. Rev. E 68, 011306 (2003)) and reach it without overlap - equal spheres 63-64 vol%, a
+  log-normal size of CV 0.5 0.68 (5.14.0; the growth had stopped at 61.5 and 0.65); spheroids, platelets and rods with
+  their exact contact function (J. W. Perram, M. S. Wertheim, J. Comput. Phys. 58, 409 (1985)), aligned ones as spheres in
+  a stretched box, cylinders along one axis with their exact overlap, so that none is shrunk to clear an overlap (random
+  platelets at 55 vol%: 55.0, where clumps of spheres reached 45.7 with 1,063 of 1,134 shrunk); cubes, cuboids and
+  polyhedra - regular ones and irregular grains like crushed silica - with their exact overlap by separating axes, grown
+  from half their size with Monte-Carlo moves between the steps (log-normal irregular grains at 62 vol%: 62.0 in 196 s,
+  where clumps reached 59.9 with 721 shrunk in 792 s; random cubes, octahedra and dodecahedra jam at 0.65-0.66, near
+  shaken dice); other shapes, and polyhedra with them, by rigid-clump relaxation with an exact-shape repair;
   spheres of very different sizes (a coarse and a fine filler, a wide distribution) are packed largest first, which
   takes minutes where growing all of them at once took an hour (alumina 2.4 + 0.3 µm, 50.5 vol% in a 10 µm film: 139 s
   against 3,807 s) and leaves the small spheres around the large ones within 4-9 % of the equilibrium of a hard-sphere
@@ -72,9 +82,9 @@ The main capabilities are listed below.
   tetrahedral FEM separates them again at a face with a resin film); a loading further off is not forced - the
   particles keep the sizes entered, the structure is packed again with less content and the run stops before the solves,
   with the random close packing of the size distribution as the reference (Farr-Groot): spheres asked above it are not
-  grown at all (equal spheres at 60 vol% are mostly compressed to full size without overlap, at 62-64 vol% grown in place
-  by 1.7-1.8 %; at 66 vol%, above their random close packing of 64.3 %, the run stops; log-normal spheres of CV 0.35
-  reach 66 vol% grown by 1.1 %). Overlaps merged into solid necks
+  grown at all (equal spheres at 60-62 vol% are packed to full size without overlap, at 64 vol% grown in place by 0.27 %
+  - 1.7-1.8 % before the jamming protocol of 5.14.0; at 66 vol%, above their random close packing of 64.3 %, the run
+  stops; log-normal spheres of CV 0.3 reach 65 vol% without overlap). Overlaps merged into solid necks
   raised the conductivity of 60 vol% spheres by 55-75 %; separated, they read 0 to 8 % below packings made without
   overlap, as the arrangement differs. Overlap in whole voxels until the content is reached - the default up to 5.11 - remains a choice for
   comparison and for particles that do merge (sintered, pressed). A DOE whose factor is a particle size shows the size
@@ -83,7 +93,10 @@ The main capabilities are listed below.
   distributions of CV 0.2-0.5 and blends on 256³-400³ grids (5.9.0): irregular grains at 60 vol% that had locked in
   the dense packing and fallen back to 40 % reach 59.5 %, platelets that a share of overlap had sent to 43 % reach
   49.3 % at their sizes, and every case reaches its loading within 2 %, its mean sizes within 2 % of the input (3 % with
-  only 800 particles in the box).
+  only 800 particles in the box). 5.14.0 pushed every way of building a structure to its limit (93 harsh cases of every
+  shape, distribution, orientation, film, section, dispersion and overlap setting) and removed every limit that came
+  before the physics did (guide 5.5): bimodal 10:1 blends at 72 vol% and 150,000 spheres pack in minutes (they had not
+  finished in 20), aligned platelets in seconds, a film as thick as its spheres is made (it stopped with "do not fit").
   Every structure sets the sizes it holds against the input, dimension by dimension (means, D10/D50/D90 by number and
   by volume, a two-sample test, a check), while the run goes on; up to 5.6.5 the random placement of non-spherical
   particles dropped the smallest of every round (a log-normal CV of 0.34 came out as 0.15-0.20, the number mean 9-50 %

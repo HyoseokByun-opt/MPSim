@@ -42,7 +42,7 @@
 
   /* ------------------------------------------------------------ state */
   const S = {
-    jobId: null, meta: null, labels: null, fields: {}, surfaces: {}, surfLoaded: false, network: null,
+    jobId: null, meta: null, labels: null, fields: {}, surfaces: {}, surfLoaded: false, network: null, gen: 0,
     // "smooth": SurfaceNets skins, one per particle; "voxels": the voxel faces
     // the solver sees, flat shaded and coloured voxel by voxel
     surfStyle: "voxels", voxels: {}, voxLoaded: false,
@@ -277,7 +277,26 @@
     for (let i = 0; i < 9 * m; i += 3) { pts[i] = o0 + q[i] * st; pts[i + 1] = o1 + q[i + 1] * st; pts[i + 2] = o2 + q[i + 2] * st; }
     const polys = new Uint32Array(4 * m);
     for (let i = 0, o = 0; i < m; i++) { polys[o++] = 3; polys[o++] = 3 * i; polys[o++] = 3 * i + 1; polys[o++] = 3 * i + 2; }
-    return { m, pts, polys, fields: {} };
+    return { m, pts, polys, st, fields: {} };
+  }
+  // The triangles of a particle's surface that lie on a face of the RVE - its cut by the box. The FEM faces of the
+  // RVE hold the matrix only, so with the particles hidden their cuts left holes in the faces that read as pores
+  // (5.14.0); these triangles fill them.
+  function femCut(g, L) {
+    if (g.cut) return g.cut;
+    const p = g.pts, eps = 0.3 * g.st, idx = [], Rg = (S.meta.fem || {}).region_um || null;
+    for (let t = 0; t < g.m; t++) {
+      for (let a = 0; a < 3; a++) {
+        const v0 = p[9 * t + a], v1 = p[9 * t + 3 + a], v2 = p[9 * t + 6 + a];
+        const on = (x) => Math.abs(v0 - x) < eps && Math.abs(v1 - x) < eps && Math.abs(v2 - x) < eps;
+        // the RVE's faces, and the inner faces of a corner region (5.14.0 closes it there too)
+        if (on(0) || on(L[a]) || (Rg && on(Rg[a]))) { idx.push(t); break; }
+      }
+    }
+    const n = idx.length, pts = new Float32Array(9 * n), polys = new Uint32Array(4 * n);
+    idx.forEach((t, i) => { pts.set(p.subarray(9 * t, 9 * t + 9), 9 * i); polys.set([3, 3 * i, 3 * i + 1, 3 * i + 2], 4 * i); });
+    g.cut = { n, idx: Uint32Array.from(idx), pts, polys };
+    return g.cut;
   }
   async function loadFem() {
     const fem = S.meta.fem;
@@ -299,7 +318,7 @@
   async function buildFem(ctf) {
     const fem = S.meta.fem, on = !!fem && S.surfStyle === "fem";
     R.fem = R.fem || {};
-    if (!on) { Object.values(R.fem).forEach((x) => x.a.setVisibility(false)); return false; }
+    if (!on) { Object.values(R.fem).forEach((x) => x.a.setVisibility(false)); Object.values(R.femcut || {}).forEach((x) => x.a.setVisibility(false)); return false; }
     await loadFem();
     const PD = ns("Common.DataModel.vtkPolyData"), DataArray = ns("Common.Core.vtkDataArray");
     const Mapper = ns("Rendering.Core.vtkMapper"), Actor = ns("Rendering.Core.vtkActor"), Plane = ns("Common.DataModel.vtkPlane");
@@ -349,6 +368,50 @@
       if (S.clip) m.addClippingPlane(Plane.newInstance({ origin: [0, 0, (S.slices.z + 0.5) * s], normal: [0, 0, -1] }));
       pd.modified();
     }
+    // the faces on with a particle phase not drawn: its cuts by the box, so the faces stay whole
+    R.femcut = R.femcut || {};
+    const facesOn = !!(S.fem.faces && S.faces && (!S.field || !!ff));
+    const L = S.meta.length_um || S.meta.shape.map((n) => n * s);
+    for (const part of Object.keys(S.fem)) {
+      if (part === "faces") continue;
+      const drawn = S.particles && !S.hidden[part] && opOf(+part) > 0;
+      const want = facesOn && !drawn;
+      if (!want) { if (R.femcut[part]) R.femcut[part].a.setVisibility(false); continue; }
+      const g = S.fem[part], cut = femCut(g, L);
+      if (!cut.n) continue;
+      if (!R.femcut[part]) {
+        const pd = PD.newInstance();
+        pd.getPoints().setData(cut.pts, 3);
+        pd.getPolys().setData(cut.polys);
+        const m = Mapper.newInstance();
+        m.setInputData(pd);
+        const a = Actor.newInstance();
+        a.setMapper(m);
+        R.renderer.addActor(a);
+        R.femcut[part] = { pd, m, a };
+      }
+      const { pd, m, a } = R.femcut[part];
+      const all = ff ? await loadFemField(part, ff) : null;
+      if (all) {
+        const v = new Float32Array(cut.n);
+        for (let i = 0; i < cut.n; i++) v[i] = all[cut.idx[i]];
+        pd.getCellData().setScalars(DataArray.newInstance({ name: "f", numberOfComponents: 1, values: S.log ? scalarsFor(v) : v }));
+        m.setScalarModeToUseCellData(); m.setLookupTable(ctf); m.setUseLookupTableScalarRange(true); m.setScalarVisibility(true);
+      } else {
+        m.setScalarVisibility(false);
+        const lab = S.meta.labels[+part];
+        a.getProperty().setColor(...hex2rgb(S.colours[part] || lab.color));
+      }
+      const P = a.getProperty(), Lt = S.light;
+      P.setInterpolationToFlat();
+      P.setAmbient(Math.max(Lt.ambient, all ? 0.35 : 0.22)); P.setDiffuse(all ? Math.min(Lt.diffuse, 0.75) : Lt.diffuse);
+      P.setSpecular(Math.min(Lt.specular, 0.2)); P.setSpecularPower(Lt.power);
+      P.setEdgeVisibility(!!S.femEdges); P.setEdgeColor(0.32, 0.35, 0.38); P.setLineWidth(0.5);
+      a.setVisibility(true);
+      m.removeAllClippingPlanes();
+      if (S.clip) m.addClippingPlane(Plane.newInstance({ origin: [0, 0, (S.slices.z + 0.5) * s], normal: [0, 0, -1] }));
+      pd.modified();
+    }
     return facesShown;
   }
   async function loadNetwork() {
@@ -389,6 +452,16 @@
     return (fem.fields || []).find((f) => f.of === key) || (fem.fields || []).find((f) => f.key === key) || null;
   }
   V.femFieldFor = femFieldFor;
+  // A quantity the run did not solve on its mesh has nothing to colour in the FEM style (the particles came out grey
+  // under a colour bar, 5.14.0): it is shown in the Voxels style, and the next quantity solved on the mesh goes back
+  // to the FEM style. A style the reader picks is kept (_femAuto false).
+  V.fitStyle = function () {
+    const m = S.meta;
+    if (!m) return;
+    const hasVox = !!(m.voxel_style || m.voxel_volume);
+    if (S.field && S.surfStyle === "fem" && !femFieldFor(S.field) && hasVox) { S.surfStyle = "voxels"; S._femAuto = true; }
+    else if (S._femAuto && S.surfStyle === "voxels" && (!S.field || femFieldFor(S.field))) { S.surfStyle = "fem"; S._femAuto = false; }
+  };
   // in the FEM style the colour range, units and label are those of the finite-element field
   function fieldMeta() {
     if (!S.field) return null;
@@ -470,7 +543,11 @@
     try { cameraLights(renderer); } catch (e) { console.warn("lights", e); }
     R = { grw, renderer, rw, interactor, omw, image: null, slices: {}, faces: null, surf: {}, vox: {}, outline: null,
           ctf: null, net: null, volume: null, vec: null, path: null, animId: null };
-    new ResizeObserver(() => { try { grw.resize(); rw.render(); } catch (e) { } }).observe(container);
+    // a hidden 3D pane (the 2D layout) has no size: rendering into it only fills the console with WebGL errors
+    // about an empty framebuffer (5.14.0)
+    new ResizeObserver(() => {
+      try { const b = container.getBoundingClientRect(); if (b.width < 2 || b.height < 2) return; grw.resize(); rw.render(); } catch (e) { }
+    }).observe(container);
     vtkReady = true;
     return true;
   }
@@ -514,12 +591,16 @@
 
   async function build3D() {
     if (!R || !S.meta) return;
+    // the view this build belongs to: once another run's view replaces it (V.open), the build stops at its next
+    // step instead of adding the old run's box and surfaces to the new scene
+    const gen = S.gen, gone = () => gen !== S.gen || !R;
     const { renderer, rw } = R;
     const [nx, ny, nz] = S.meta.shape, s = S.meta.spacing_um;
     const ImageData = ns("Common.DataModel.vtkImageData"), DataArray = ns("Common.Core.vtkDataArray");
     const ImageMapper = ns("Rendering.Core.vtkImageMapper"), ImageSlice = ns("Rendering.Core.vtkImageSlice");
     const [lo, hi] = currentRange();
     const arr = S.field ? await loadField(S.field) : null;
+    if (gone()) return;
     const ctf = S.field ? makeCTF(lo, hi) : labelCTF();
     R.ctf = ctf;
     if (!R.image) {
@@ -546,15 +627,21 @@
     if (!R.faces) R.faces = [["x", 0], ["x", nx - 1], ["y", 0], ["y", ny - 1], ["z", 0], ["z", nz - 1]].map(([ax, idx]) => newSlice(ax, idx));
     // the FEM style draws the RVE faces from the elements when the quantity has a finite-element field
     const femFaces = await buildFem(ctf);
+    if (gone()) return;
     const fine = S.faces && !femFaces ? await buildFaces(ctf) : (hideFaces(), false);
-    R.faces.forEach((f) => styleSlice(f.actor, ctf, !!S.faces && !fine && !femFaces));
+    if (gone()) return;
+    // cut at the Z section: no top face, the section in its place (the side faces of the browser volume cannot be
+    // shortened; the solver-resolution faces, drawn for every recent run, are)
+    capZ = !!(S.clip && S.faces && !femFaces);
+    R.faces.forEach((f, k) => styleSlice(f.actor, ctf, !!S.faces && !fine && !femFaces && !(S.clip && k === 5)));
     // optional section planes
     ["x", "y", "z"].forEach((ax) => {
       if (!R.slices[ax]) R.slices[ax] = newSlice(ax, S.slices[ax]);
       R.slices[ax].mapper.setSlice(S.slices[ax]);
-      styleSlice(R.slices[ax].actor, ctf, !!S.show[ax]);
+      styleSlice(R.slices[ax].actor, ctf, sectionShown(ax));
     });
     await fineSections(ctf);
+    if (gone()) return;
     // bounding box
     const PD = ns("Common.DataModel.vtkPolyData"), Mapper = ns("Rendering.Core.vtkMapper"), Actor = ns("Rendering.Core.vtkActor");
     if (!R.outline) {
@@ -583,7 +670,27 @@
         const ca = CubeAxes.newInstance();
         ca.setCamera(renderer.getActiveCamera());
         ca.setDataBounds([0, nx * s, 0, ny * s, 0, nz * s]);
-        ca.setAxisLabels(["x (µm)", "y (µm)", "z (µm)"]);
+        const U = lenUnit();
+        ca.setAxisLabels(["x", "y", "z"].map((a) => `${a} (${U.u})`));
+        if (ca.setGenerateTicks && CubeAxes.defaultGenerateTicks) {
+          // the ticks where the µm scale puts them, labelled in the RVE's own unit; the far end of each axis unlabelled,
+          // where it met the start of the next axis at a corner of the box and the two numbers were printed over each
+          // other ("1.5" on "0.0"; the edge length is in the read-out below the view)
+          // as many ticks as the axis is long beside the longest (a 56 µm side of a 300 µm column had six numbers
+          // crowded into a few pixels)
+          ca.setGenerateTicks((b) => {
+            const len = [0, 1, 2].map((i) => b[2 * i + 1] - b[2 * i]), Lm = Math.max(...len) || 1;
+            const ticks = len.map((Li, i) => {
+              const n = Math.max(2, Math.round(5 * Li / Lm)), st = niceStep(Li / n), out = [];
+              for (let v = Math.ceil(b[2 * i] / st - 1e-9) * st; v <= b[2 * i + 1] + 1e-9 * st; v += st) out.push(+v.toPrecision(12));
+              return out;
+            });
+            return { ticks, tickStrings: ticks.map((arr, i) => arr.map((v) => {
+              const end = v >= b[2 * i + 1] - 1e-6 * Math.max(Math.abs(b[2 * i + 1]), 1e-12) && v > b[2 * i];
+              return end ? "" : String(+(v * U.f).toPrecision(6));
+            })) };
+          });
+        }
         if (ca.setGridLines) ca.setGridLines(false);
         if (ca.setTickTextStyle) ca.setTickTextStyle({ fontColor: "#424a53", fontSize: 15, fontFamily: "Segoe UI, Arial" });
         if (ca.setAxisTextStyle) ca.setAxisTextStyle({ fontColor: "#1f2328", fontSize: 17, fontFamily: "Segoe UI, Arial" });
@@ -595,6 +702,7 @@
     } catch (e) { console.warn("cube axes", e); R.cube = null; }
     // particle and pore surfaces
     await loadSurfaces();
+    if (gone()) return;
     const Plane = ns("Common.DataModel.vtkPlane");
     for (const key of Object.keys(S.surfaces)) {
       const sd = S.surfaces[key];
@@ -618,6 +726,7 @@
       const { pd, m, a } = R.surf[key];
       const lab = S.meta.labels[+key];
       const vals = S.field && S.colorParticles ? await loadSurfaceField(+key, S.field) : null;
+      if (gone()) return;
       if (vals) {
         pd.getPointData().setScalars(DataArray.newInstance({ name: "f", numberOfComponents: 1, values: S.log ? scalarsFor(vals) : vals }));
         m.setLookupTable(ctf);
@@ -652,6 +761,7 @@
     // face in the colour of its own voxel's value
     const vs = S.meta.voxel_style;
     if (vs && S.surfStyle === "voxels") await loadVoxels();
+    if (gone()) return;
     for (const key of Object.keys(S.voxels)) {
       const vd = S.voxels[key];
       if (!R.vox[key]) {
@@ -669,6 +779,7 @@
       const lab = S.meta.labels[+key];
       const own = S.field && S.colorParticles ? await loadVoxField(key, S.field) : null;
       const arrF = S.field && S.colorParticles && !own ? await loadField(S.field) : null;
+      if (gone()) return;
       if (own || arrF) {
         let vals = own;
         if (!vals) { vals = new Float32Array(vd.m); for (let i = 0; i < vd.m; i++) vals[i] = arrF[vd.vidx[i]]; }
@@ -694,11 +805,15 @@
       pd.modified();
     }
     await buildVoxVolume();
+    if (gone()) return;
     buildRegion();
     buildSlabs();
     await buildNetwork();
+    if (gone()) return;
     await buildVectors(ctf);
+    if (gone()) return;
     await buildPaths();
+    if (gone()) return;
     buildVolume(ctf, lo, hi);
     V.updateOverlays();
     renderer.getActiveCamera().setParallelProjection(S.parallel);
@@ -718,10 +833,16 @@
     const [fx, fy, fz] = fc.dims, sp = fc.spacing_um, f0 = fc.first_um, P = fc.planes_um;
     const defs = [[0, 0, [1, fy, fz]], [0, 1, [1, fy, fz]], [1, 0, [fx, 1, fz]], [1, 1, [fx, 1, fz]], [2, 0, [fx, fy, 1]], [2, 1, [fx, fy, 1]]];
     const modes = [ImageMapper.SlicingMode.I, ImageMapper.SlicingMode.J, ImageMapper.SlicingMode.K];
+    // cut at the Z section, the side faces end there and the top face gives way to the section itself (5.14.0:
+    // the faces stood whole over the cut surfaces, and the cut showed nothing while the faces were on)
+    const kz = S.clip ? Math.max(1, Math.min(fz, Math.floor(((S.slices.z + 0.5) * S.meta.spacing_um - f0) / sp + 1e-9) + 1)) : fz;
     R.ffaces = R.ffaces || [];
     let off = 0;
-    defs.forEach(([ax, side, dims], k) => {
-      const n = dims[0] * dims[1] * dims[2];
+    defs.forEach(([ax, side, dims0], k) => {
+      const n = dims0[0] * dims0[1] * dims0[2];
+      // a side face holds its rows z by z (VTK order, x fastest): the first rows are the ones below the cut
+      const dims = ax < 2 ? [dims0[0], dims0[1], kz] : dims0, nk = dims[0] * dims[1] * dims[2];
+      if (R.ffaces[k] && R.ffaces[k].dims.join() !== dims.join()) { R.ffaces[k].img.setDimensions(...dims); R.ffaces[k].dims = dims; }
       if (!R.ffaces[k]) {
         const img = ImageData.newInstance();
         img.setDimensions(...dims);
@@ -736,18 +857,22 @@
         const actor = ImageSlice.newInstance();
         actor.setMapper(mapper);
         R.renderer.addActor(actor);
-        R.ffaces[k] = { img, mapper, actor };
+        R.ffaces[k] = { img, mapper, actor, dims };
       }
-      let vals = data.slice(off, off + n);
+      let vals = data.slice(off, off + nk);
       off += n;
-      if (S.field && S.log) for (let i = 0; i < n; i++) vals[i] = Math.log10(Math.max(vals[i], 1e-300));
+      if (S.field && S.log) for (let i = 0; i < nk; i++) vals[i] = Math.log10(Math.max(vals[i], 1e-300));
       const f = R.ffaces[k];
       f.img.getPointData().setScalars(DataArray.newInstance({ name: "v", numberOfComponents: 1, values: vals }));
       f.img.modified();
-      styleSlice(f.actor, ctf, true);
+      styleSlice(f.actor, ctf, !(S.clip && k === 5));
     });
     return true;
   }
+  // the Z section stands in for the top face while the view is cut there and the faces are drawn as images
+  // (the FEM style cuts its own element faces); set by build3D
+  let capZ = false;
+  const sectionShown = (ax) => !!S.show[ax] || (ax === "z" && capZ);
   // The section planes of the structure (no field shown) at the solver's
   // resolution; with a field, the browser volume's slices stay.
   // The Voxels style: GPU volume rendering of every voxel the solver used,
@@ -922,7 +1047,7 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     R.fsec = R.fsec || {};
     const h = S.meta.voxel_um || S.meta.spacing_um;
     for (const ax of ["x", "y", "z"]) {
-      const want = !!S.show[ax];
+      const want = sectionShown(ax);
       const sl = !want ? null : (S.field ? await fieldSlice(S.field, ax, S.slices[ax]) : await labelSlice(ax, S.slices[ax]));
       const cur = R.fsec[ax];
       if (!sl) { if (cur) cur.actor.setVisibility(false); continue; }
@@ -1017,21 +1142,21 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
   V.regionNote = function () {
     if (!S.meta) return "";
     const fmtN = (n) => Number(n).toLocaleString("en-US");
-    const dims = (r) => r.map((v) => fmtLen(v)).join(" × ");
+    const LU = lenUnit(), dims = (r) => r.map((v) => fmtLen(v * LU.f)).join(" × ") + " " + LU.u;
     if (S.surfStyle === "fem" && S.meta.fem) {
       const fe = S.meta.fem, ff = S.field ? femFieldFor(S.field) : null;
       const txt = [];
-      if (fe.region_um) txt.push(`The mesh has ${fmtN(fe.n_tri_total)} element faces on its surfaces, more than the 3D view draws: it shows the corner region ${dims(fe.region_um)} µm. Results use the whole RVE.`);
+      if (fe.region_um) txt.push(`The mesh has ${fmtN(fe.n_tri_total)} element faces on its surfaces, more than the 3D view draws: it shows the corner region ${dims(fe.region_um)}. Results use the whole RVE.`);
       if (S.field && !ff) txt.push("This quantity was not solved on the mesh: the mesh is drawn in the phase colours; the Voxels style shows the quantity.");
       return txt.join(" ");
     }
     if (S.surfStyle === "voxels" && !S.meta.voxel_volume && S.meta.voxel_style && S.meta.voxel_style.region_um) {
       const vs = S.meta.voxel_style;
-      return `The whole RVE has ${fmtN(vs.n_faces_total)} voxel faces, more than the 3D view draws: it shows the solver's own voxels in the corner region ${dims(vs.region_um)} µm (outlined). Smooth draws the whole RVE; 2D sections, the TIFF stack and every result use all of it.`;
+      return `The whole RVE has ${fmtN(vs.n_faces_total)} voxel faces, more than the 3D view draws: it shows the solver's own voxels in the corner region ${dims(vs.region_um)} (outlined). Smooth draws the whole RVE; 2D sections, the TIFF stack and every result use all of it.`;
     }
     const sr = S.meta.surface_region;
     if (S.surfStyle !== "voxels" && sr) {
-      return `The RVE holds ${fmtN(sr.n_total)} particles, more than the smooth surfaces draw in full detail: they show the corner region ${dims(sr.um)} µm (${fmtN(sr.n_particles)} particles, outlined).` + (S.meta.voxel_volume ? " Voxels draws every voxel of the whole RVE." : " 2D sections, the TIFF stack and every result use the whole RVE.");
+      return `The RVE holds ${fmtN(sr.n_total)} particles, more than the smooth surfaces draw in full detail: they show the corner region ${dims(sr.um)} (${fmtN(sr.n_particles)} particles, outlined).` + (S.meta.voxel_volume ? " Voxels draws every voxel of the whole RVE." : " 2D sections, the TIFF stack and every result use the whole RVE.");
     }
     return "";
   };
@@ -1431,12 +1556,45 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     const cam = renderer.getActiveCamera();
     const dirs = { iso: [1, -1.25, 0.9], x: [1, 0, 0], y: [0, -1, 0], z: [0, 0, 1] };
     const dir = dirs[which] || dirs.iso, len = Math.hypot(...dir);
+    // a view-up parallel to the old or the new direction of view makes vtk.js reset it with a console warning:
+    // go through one square to both
+    const od = cam.getDirectionOfProjection(), nd = dir.map((v) => -v / len);
+    let tmp = [od[1] * nd[2] - od[2] * nd[1], od[2] * nd[0] - od[0] * nd[2], od[0] * nd[1] - od[1] * nd[0]];
+    if (Math.hypot(...tmp) < 1e-6) tmp = Math.abs(nd[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    cam.setViewUp(...tmp);
     cam.setFocalPoint(...c);
     cam.setPosition(c[0] + dir[0] / len * d, c[1] + dir[1] / len * d, c[2] + dir[2] / len * d);
     cam.setViewUp(...(which === "z" ? [0, 1, 0] : [0, 0, 1]));
-    renderer.resetCamera();
-    cam.zoom(which === "iso" || which === "reset" ? 1.0 : 1.1);
+    fitBox(cam, which === "iso" || which === "reset" || !dirs[which] ? 1.45 : 1.3);
+    renderer.resetCameraClippingRange();
     rw.render();
+  }
+  // The camera at the distance where the RVE box, as seen from this side, fills the pane with room around it for
+  // the axes. 5.14.0: fitted to the box's bounding sphere, a long box - a 70 × 70 × 375 µm film seen end-on - took a
+  // fifth of the pane. m: how much larger than the box the view is.
+  function fitBox(cam, m) {
+    const L = S.meta.length_um || S.meta.shape.map((n) => n * S.meta.spacing_um);
+    const f = cam.getFocalPoint(), p = cam.getPosition(), up = cam.getViewUp();
+    let d = [f[0] - p[0], f[1] - p[1], f[2] - p[2]];
+    const dn = Math.hypot(...d) || 1;
+    d = d.map((v) => v / dn);
+    let r = [d[1] * up[2] - d[2] * up[1], d[2] * up[0] - d[0] * up[2], d[0] * up[1] - d[1] * up[0]];
+    const rn = Math.hypot(...r) || 1;
+    r = r.map((v) => v / rn);
+    const u = [r[1] * d[2] - r[2] * d[1], r[2] * d[0] - r[0] * d[2], r[0] * d[1] - r[1] * d[0]];
+    const box = R.grw.getContainer ? R.grw.getContainer().getBoundingClientRect() : null;
+    const aspect = box && box.width > 2 && box.height > 2 ? box.width / box.height : 1.6;
+    const t = Math.tan((cam.getViewAngle() * Math.PI) / 360);
+    let D = 0, hx = 0, hy = 0;
+    for (const x0 of [0, L[0]]) for (const y0 of [0, L[1]]) for (const z0 of [0, L[2]]) {
+      const v = [x0 - f[0], y0 - f[1], z0 - f[2]];
+      const x = v[0] * r[0] + v[1] * r[1] + v[2] * r[2], y = v[0] * u[0] + v[1] * u[1] + v[2] * u[2];
+      const z = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+      D = Math.max(D, (Math.abs(y) * m) / t - z, (Math.abs(x) * m) / (aspect * t) - z);
+      hx = Math.max(hx, Math.abs(x)); hy = Math.max(hy, Math.abs(y));
+    }
+    cam.setPosition(f[0] - d[0] * D, f[1] - d[1] * D, f[2] - d[2] * D);
+    cam.setParallelScale(Math.max(hy, hx / aspect) * m);
   }
 
   function cameraState() {
@@ -1473,8 +1631,8 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     const barH = S.mode === "quad" ? 120 : 210;
     const f = fieldMeta();
     const m = S.meta;
-    const cube = m.length_um.every((v) => v === m.length_um[0]);
-    foot.textContent = `${m.full_shape.join(" × ")} voxels · ${fmt(m.voxel_um)} µm · ${cube ? `RVE ${fmt(m.length_um[0])} µm` : `${m.length_um.map(fmt).join(" × ")} µm`}`;
+    const cube = m.length_um.every((v) => v === m.length_um[0]), U = lenUnit();
+    foot.textContent = `${m.full_shape.join(" × ")} voxels · ${fmtL(m.voxel_um)} · ${cube ? `RVE ${fmtL(m.length_um[0])}` : `${m.length_um.map((v) => fmtLen(v * U.f)).join(" × ")} ${U.u}`}`;
     if (f) {
       const [lo, hi] = currentRange();
       el.innerHTML = colorbarHTML(f.label, f.unit, lo, hi, S.cmap, S.log, barH);
@@ -1683,15 +1841,15 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     }
     g.strokeStyle = "#57606a"; g.lineWidth = 1; g.strokeRect(ox, oy, d.w * px, d.h * px);
     g.fillStyle = "#424a53"; g.font = "10.5px Segoe UI";
-    const s = S.meta.spacing_um, Lw = d.w * s, Lh = d.h * s;
+    const LU = lenUnit(), s = S.meta.spacing_um * LU.f, Lw = d.w * s, Lh = d.h * s;
     const step = niceStep(Lw / 5);
     g.textAlign = "center";
     for (let t = 0; t <= Lw + 1e-9; t += step) { const x = ox + (t / s) * px; g.fillRect(x, oy + d.h * px, 1, 4); g.fillText(fmtLen(t), x, oy + d.h * px + 15); }
     g.textAlign = "right";
     for (let t = 0; t <= Lh + 1e-9; t += step) { const y = oy + d.h * px - (t / s) * px; g.fillRect(ox - 4, y, 4, 1); g.fillText(fmtLen(t), ox - 6, y + 4); }
     g.textAlign = "center"; g.font = "600 11px Segoe UI";
-    g.fillText(`${d.u} (µm)`, ox + (d.w * px) / 2, oy + d.h * px + 31);
-    g.save(); g.translate(Math.max(11, ox - 40), oy + (d.h * px) / 2); g.rotate(-Math.PI / 2); g.fillText(`${d.v} (µm)`, 0, 0); g.restore();
+    g.fillText(`${d.u} (${LU.u})`, ox + (d.w * px) / 2, oy + d.h * px + 31);
+    g.save(); g.translate(Math.max(11, ox - 40), oy + (d.h * px) / 2); g.rotate(-Math.PI / 2); g.fillText(`${d.v} (${LU.u})`, 0, 0); g.restore();
     const bx = W - 70, by = Math.max(oy, 34), bh = Math.min(d.h * px, H - by - 40);
     if (arr && bh > 40) {
       for (let i = 0; i < bh; i++) { const c = cm(1 - i / bh).map((x) => Math.round(x * 255)); g.fillStyle = `rgb(${c})`; g.fillRect(bx, by + i, 14, 1); }
@@ -1739,7 +1897,8 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     }
     const arr = S.field ? S.fields[S.field] : null, f = fieldMeta();
     const pos = { [p.d.u]: (p.a + 0.5) * s, [p.d.v]: (p.b + 0.5) * s, [this.axis]: (S.slices[this.axis] + 0.5) * s };
-    tip.textContent = `x ${fmtLen(pos.x)}  y ${fmtLen(pos.y)}  z ${fmtLen(pos.z)} µm\n${lab ? lab.name : ""}` +
+    const LU = lenUnit();
+    tip.textContent = `x ${fmtLen(pos.x * LU.f)}  y ${fmtLen(pos.y * LU.f)}  z ${fmtLen(pos.z * LU.f)} ${LU.u}\n${lab ? lab.name : ""}` +
       (arr ? `\n${f.label}: ${fmt(fval != null ? fval : arr[idx])} ${f.unit}` : "");
     const stage = document.getElementById("vStage").getBoundingClientRect(), cr = this.canvas.getBoundingClientRect();
     tip.style.left = (cr.left - stage.left + p.rx + 14) + "px";
@@ -1755,6 +1914,16 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
   function niceStep(v) { const e = Math.floor(Math.log10(v || 1)), f = v / 10 ** e; return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * 10 ** e; }
   function fmtLen(v) { return Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toPrecision(2); }
   V.fmtLen = fmtLen;
+  // lengths in the unit that suits the RVE: nm below 1 µm, mm from 10 mm (5.14.0: a porous low-k of 40 nm read
+  // "RVE 0.04 µm", its voxel "8.00e-4 µm" and its axes 0.00 … 0.04)
+  function lenUnit() {
+    const m = S.meta;
+    const L = m ? Math.max(...(m.length_um || m.shape.map((n) => n * m.spacing_um))) : 1;
+    return L < 1 ? { f: 1000, u: "nm" } : L >= 10000 ? { f: 1e-3, u: "mm" } : { f: 1, u: "µm" };
+  }
+  function fmtL(um) { const U = lenUnit(); return `${fmtLen(um * U.f)} ${U.u}`; }
+  V.lenUnit = lenUnit;
+  V.fmtL = fmtL;
 
   /* ------------------------------------------------------------ public */
   V.state = S;
@@ -1776,26 +1945,37 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     (m.vectors || []).map((v) => v.key).join(","), (m.paths || []).map((p) => p.key).join(","),
     (m.surfaces || []).length, m.network ? 1 : 0, ((m.fem || {}).fields || []).map((f) => f.key).join(",")].join("|") : "");
 
+  let openSeq = 0;
   V.open = async function (jobId) {
+    // the latest request wins: a click on one run and then another, quicker than the first one loads, opened the
+    // first one last (5.14.0). A superseded request returns null.
+    const tok = ++openSeq;
     // meta.json is read every time. A run opened here before it finished - a
     // structure generated first and then continued with analyses, or a view
     // opened while the run went on - writes it again with every analysis; the
     // copy kept from the first opening left the later fields out of the list
     // (the viscosity fields, the last analysis of a run, never appeared).
     const r = await fetch(`/api/jobs/${jobId}/view/meta.json`, { cache: "no-store" });
+    if (tok !== openSeq) return null;
     if (!r.ok) throw new Error("This run has no visualisation data");
     const meta = await r.json();
+    if (tok !== openSeq) return null;
     if (S.jobId === jobId && S.meta && V.metaSig(S.meta) === V.metaSig(meta)) return S.meta;
     const keep = S.jobId === jobId ? S.field : null;
     const sameRun = S.jobId === jobId;
     // load the labels before publishing the new meta: a refresh running in
     // between would otherwise pair the new grid with old (or no) labels
     const labels = new Uint8Array(await fetchBin(`/api/jobs/${jobId}/view/labels.u8?v=${meta.built || 0}`));
+    if (tok !== openSeq) return null;
+    // the refresh of the view on screen stops at its next step and is let finish before its actors go
+    S.gen = (S.gen || 0) + 1;
+    await V.idle();
+    if (tok !== openSeq) return null;
     Object.assign(S, { jobId, meta, labels, fields: {}, surfaces: {}, surfLoaded: false, voxels: {}, voxLoaded: false,
                        faceData: {}, lslices: {}, fslices: {}, vvolLab: null, vvolField: null,
                        hidden: sameRun ? S.hidden : {}, popac: sameRun ? S.popac : {}, network: null,
                        fem: null, femLoaded: false,
-                       vecData: {}, pathData: {}, pathKey: "", vectors: false });
+                       vecData: {}, pathData: {}, pathKey: "", vectors: false, _femAuto: false, _insideBefore: null, _facesForParticles: false });
     // a run solved on a body-fitted mesh opens in the FEM style: its results are shown on the elements they
     // were computed on; the Voxels and Smooth styles stay a click away
     if (!sameRun) S.surfStyle = meta.fem && (meta.fem.fields || []).length ? "fem" : (S.surfStyle === "fem" ? "voxels" : S.surfStyle);
@@ -1812,6 +1992,7 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     // by default and carry the field, and the faces stay off unless there is
     // no surface to show the field on at all
     S.faces = !(meta.surfaces || []).length && !!S.field;
+    V.fitStyle();
     S.log = f0 ? !!f0.log : false;
     S.range = "auto";
     S.volume = false;
@@ -1830,12 +2011,14 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
       Object.values(R.surf).forEach((o) => R.renderer.removeActor(o.a));
       Object.values(R.vox || {}).forEach((o) => R.renderer.removeActor(o.a));
       Object.values(R.fem || {}).forEach((o) => R.renderer.removeActor(o.a));
+      Object.values(R.femcut || {}).forEach((o) => R.renderer.removeActor(o.a));
+      (R.slabs || []).forEach((a) => R.renderer.removeActor(a));
       if (R.outline) R.renderer.removeActor(R.outline);
       if (R.net) { R.renderer.removeActor(R.net.balls); R.renderer.removeActor(R.net.sticks); }
       if (R.volume) R.renderer.removeVolume(R.volume.actor);
       if (R.cube) R.renderer.removeActor(R.cube);
       Object.assign(R, { image: null, slices: {}, faces: null, ffaces: [], fsec: {}, region: null, vvol: null,
-                         surf: {}, vox: {}, fem: {}, outline: null, net: null, volume: null,
+                         surf: {}, vox: {}, fem: {}, femcut: {}, slabs: [], outline: null, net: null, volume: null,
                          cube: null, vec: null, path: null, animId: null });
     }
     return meta;
@@ -1852,21 +2035,44 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     }
   };
 
-  V.refresh = async function (rebuild3d = true) {
+  // One refresh at a time. Two that overlapped each found an actor missing after their loads and both built it - a
+  // surface or a box drawn twice, the spare never removed - and a run opened during a refresh got the old run's
+  // actors added to its scene, which then framed both (5.14.0). A request made during a refresh runs once after it.
+  let refreshing = null, again = false, againRebuild = false;
+  V.refresh = function (rebuild3d = true) {
+    if (refreshing) { again = true; againRebuild = againRebuild || rebuild3d; return refreshing; }
+    refreshing = (async () => {
+      let rb = rebuild3d;
+      const g0 = S.gen;
+      try {
+        for (;;) {
+          await refreshOnce(rb);
+          // another run is being opened: what was asked meanwhile is for it, and its opener refreshes
+          if (!again || S.gen !== g0) { again = false; againRebuild = false; break; }
+          rb = againRebuild; again = false; againRebuild = false;
+        }
+      } catch (e) {
+        console.warn("refresh", e);
+      } finally { refreshing = null; }
+    })();
+    return refreshing;
+  };
+  V.idle = () => refreshing || Promise.resolve();
+  async function refreshOnce(rebuild3d) {
     if (!S.meta || !S.labels || S.labels.length !== S.meta.shape[0] * S.meta.shape[1] * S.meta.shape[2]) return;
     V.hideEmpty();
     V.mount();
     if (S.mode !== "2d" && R) {
       if (rebuild3d || S.clip || !R.image) await build3D();
       else {
-        ["x", "y", "z"].forEach((ax) => { if (R.slices[ax]) { R.slices[ax].mapper.setSlice(S.slices[ax]); R.slices[ax].actor.setVisibility(!!S.show[ax]); } });
+        ["x", "y", "z"].forEach((ax) => { if (R.slices[ax]) { R.slices[ax].mapper.setSlice(S.slices[ax]); R.slices[ax].actor.setVisibility(sectionShown(ax)); } });
         if (R.ctf) await fineSections(R.ctf);
         R.rw.render();
       }
     }
-    Object.values(views2d).forEach((v) => v.draw());
+    await Promise.all(Object.values(views2d).map((v) => v.draw()));
     V.updateOverlays();
-  };
+  }
 
   V.syncSliders = function () {
     if (!S.meta) return;
@@ -1874,17 +2080,19 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
       const el = document.getElementById("vS" + ax);
       if (!el) return;
       el.min = 0; el.max = S.meta.shape[i] - 1; el.value = S.slices[ax];
-      document.getElementById("vS" + ax + "v").textContent = fmtLen((S.slices[ax] + 0.5) * S.meta.spacing_um) + " µm";
+      document.getElementById("vS" + ax + "v").textContent = fmtL((S.slices[ax] + 0.5) * S.meta.spacing_um);
     });
     const a = S.axis2d || "z", i = "xyz".indexOf(a), sl = document.getElementById("v2dSlice");
     if (sl) {
       sl.min = 0; sl.max = S.meta.shape[i] - 1; sl.value = S.slices[a];
-      document.getElementById("v2dPos").textContent = `${a} = ${fmtLen((S.slices[a] + 0.5) * S.meta.spacing_um)} µm`;
+      document.getElementById("v2dPos").textContent = `${a} = ${fmtL((S.slices[a] + 0.5) * S.meta.spacing_um)}`;
     }
   };
 
   V.camera = camera;
   V.cameraState = cameraState;
+  // the bounds of everything drawn in 3D (µm) - what the camera frames; for checks
+  V.sceneBounds = () => (R && R.renderer.computeVisiblePropBounds ? R.renderer.computeVisiblePropBounds() : null);
   V.screenshot = async function () {
     if (!R) return null;
     const imgs = await R.rw.captureImages();

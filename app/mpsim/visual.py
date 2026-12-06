@@ -1553,50 +1553,101 @@ def _fem_scene(p, view_dir, meta, fem, req, show_particles, opl, cmap, clim, log
     faces_on = bool(ff) and bool(req.get("box_faces", True)) and (fem.get("faces") or {}).get("n_tri")
     if faces_on:
         parts.append(("faces", fem["faces"]["file"]))
+        # a particle phase not drawn leaves its cuts by the faces open in them (holes that read as pores): those
+        # triangles of its surface are drawn with the faces (5.14.0, as the viewer does)
+        for lab, e in (fem.get("labels") or {}).items():
+            if not show_particles or opl(lab) <= 0:
+                parts.append(("cut:" + lab, e["file"]))
+    L = np.asarray(fem.get("length_um") or meta["length_um"], float)
+    Rg = fem.get("region_um")
+    eps = 1e-3 * float(L.max())
+
+    def on_planes(P):
+        # the triangles that lie in a face of the RVE (or an inner face of a corner region)
+        m_ = np.zeros(len(P), bool)
+        for ax in range(3):
+            for c in [0.0, L[ax]] + ([float(Rg[ax])] if Rg else []):
+                m_ |= np.all(np.abs(P[:, :, ax] - c) < eps, axis=1)
+        return m_
+
+    def tri_poly(P):
+        k = len(P)
+        return pv.PolyData(P.reshape(-1, 3), np.column_stack([np.full(k, 3), np.arange(3 * k).reshape(k, 3)]).ravel())
+
     for part, fn in parts:
-        a = 1.0 if part == "faces" else opl(part)
+        cut = part.startswith("cut:")
+        lab_key = part[4:] if cut else part
+        a = 1.0 if (part == "faces" or cut) else opl(part)
         if a <= 0:
             continue
         mesh = poly_of(fn)
-        vals_fn = (ff or {}).get("files", {}).get(part)
-        if ff and vals_fn and (req.get("color_particles", True) or part == "faces"):
-            v = np.fromfile(os.path.join(view_dir, vals_fn), "<f4")
-            mesh.cell_data["f"] = np.maximum(v, clim[0] * 1e-3) if log else v
-            p.add_mesh(mesh, scalars="f", preference="cell", cmap=cmap, clim=clim, log_scale=log, opacity=a,
-                       smooth_shading=False, show_edges=edges, edge_color="#1b1f24", line_width=0.5,
-                       show_scalar_bar=not bar_done, scalar_bar_args=sbar)
-            bar_done = True
+        P = mesh.points.reshape(-1, 3, 3)
+        vals_fn = (ff or {}).get("files", {}).get(lab_key)
+        coloured = bool(ff and vals_fn and (req.get("color_particles", True) or part == "faces" or cut))
+        # the RVE faces and the triangles of a particle that lie in them show the value's own colour, as the voxel
+        # faces do (unlit); the rest of a particle's surface is lit as the viewer lights it (ambient 0.35,
+        # diffuse 0.75). With the default light the faces turned from it came out up to half as bright as the colour
+        # bar says, and lit particle cuts read as other values than the matrix around them (5.14.0)
+        if part == "faces":
+            flat = np.ones(len(P), bool)
+        elif cut or (faces_on and coloured):
+            flat = on_planes(P)
         else:
-            lab = meta["labels"][int(part)] if part != "faces" else meta["labels"][0]
-            p.add_mesh(mesh, color=lab["color"], opacity=a, smooth_shading=False, specular=0.2, show_edges=edges,
-                       edge_color="#1b1f24", line_width=0.5)
+            flat = np.zeros(len(P), bool)
+        if cut and not flat.any():
+            continue
+        v = None
+        if coloured:
+            v = np.fromfile(os.path.join(view_dir, vals_fn), "<f4")
+            v = np.maximum(v, clim[0] * 1e-3) if log else v
+        for unlit in (True, False):
+            sel = flat if unlit else ~flat
+            if cut and not unlit:
+                continue
+            if not sel.any():
+                continue
+            sub = mesh if sel.all() else tri_poly(P[sel])
+            if v is not None:
+                # every triangle has its own three corners, so the element's value on its corners colours it flat;
+                # as cell data, a few hundred thousand cells came out in random stripes on some GPUs (5.14.0)
+                sub.point_data["f"] = np.repeat(v if sel.all() else v[sel], 3)
+                light = dict(lighting=False) if unlit else dict(ambient=0.35, diffuse=0.75, specular=0.12)
+                p.add_mesh(sub, scalars="f", preference="point", cmap=cmap, clim=clim, log_scale=log, opacity=a,
+                           smooth_shading=False, show_edges=edges, edge_color="#1b1f24", line_width=0.5,
+                           show_scalar_bar=not bar_done, scalar_bar_args=sbar, **light)
+                bar_done = True
+            else:
+                lab = meta["labels"][int(lab_key)] if part != "faces" else meta["labels"][0]
+                p.add_mesh(sub, color=lab["color"], opacity=a, smooth_shading=False, ambient=0.22, diffuse=0.85,
+                           specular=0.2, show_edges=edges, edge_color="#1b1f24", line_width=0.5)
     return bool(faces_on), bar_done
 
 
-def _volume_voxels(p, view_dir, meta, vvol, fmeta, clim, log, cmap, op, pop=None):
-    """Every voxel of the structure as a volume (nearest neighbour, shaded):
-    coloured by phase, or by the field (RGBA, from the 16-bit copy) with the
-    matrix transparent. One empty voxel is added around the box so that the
-    particles cut by its faces are shaded like the rest. pop: each phase's own
-    opacity (label -> 0..1), reached through GHOST_VOX voxels as in the viewer."""
+def _volume_voxels(p, view_dir, meta, vvol, fmeta, clim, log, cmap, op, pop=None, skip_box=False):
+    """Every voxel of the structure drawn as its own faces: flat, each in the colour of its voxel (its phase, or the
+    field from the 16-bit copy), crisp at any size, as the viewer's crisp Voxels style draws them. A face is kept
+    between a drawn voxel and an undrawn one or the outside of the box (a particle cut by a face shows its cut), and
+    between two drawn phases where the neighbour is see-through. pop: each phase's own opacity (label -> 0..1).
+    skip_box: the RVE faces are drawn with the field, so the cuts by the box are left to them.
+
+    5.14.0: before, a GPU volume (nearest neighbour, shaded); its shading normal vanished over wide flat regions cut
+    by the box - a pore spanning the top face of a porous low-k came out as a black blot."""
     import gzip
     import pyvista as pv
-    import vtk
-    nx, ny, nz = vvol["dims"]
+    nx, ny, nz = (int(v) for v in vvol["dims"])
     h = float(vvol["spacing_um"])
     with gzip.open(os.path.join(view_dir, vvol["labels"]), "rb") as fh:
         lab = np.frombuffer(fh.read(), np.uint8).reshape((nx, ny, nz), order="F")
-    lab = np.pad(lab, 1)
     pop = pop or {}
     drawn = np.array([0.0 if (l["kind"] in ("matrix", "interphase")) else max(0.0, min(1.0, pop.get(l["value"], 1.0)))
-                      for l in meta["labels"]])
-    img = pv.ImageData(dimensions=lab.shape, spacing=(h, h, h), origin=(-0.5 * h,) * 3)
+                      for l in meta["labels"]] + [0.0] * (256 - len(meta["labels"])), np.float32)
+    rgb = None
     full = fmeta.get("full") if fmeta else None
     if full and os.path.exists(os.path.join(view_dir, full["file"])):
         import matplotlib
         cm = matplotlib.colormaps[cmap]
         q = _full_memmap(view_dir, meta, full)
-        rgba = np.zeros(lab.shape + (4,), np.uint8)
+        rgb = np.zeros((nx, ny, nz, 3), np.uint8)
         lo, hi = clim
         for k0 in range(0, nz, 32):
             v = _decode(np.asarray(q[k0:k0 + 32]), full).transpose(2, 1, 0)       # -> x, y, z
@@ -1605,45 +1656,57 @@ def _volume_voxels(p, view_dir, meta, vvol, fmeta, clim, log, cmap, op, pop=None
             else:
                 t = (v - lo) / (hi - lo)
             c = (cm(np.clip(np.nan_to_num(t, nan=0.0), 0.0, 1.0)) * 255).astype(np.uint8)
-            rgba[1:-1, 1:-1, 1 + k0:1 + k0 + c.shape[2], :3] = c[..., :3]
-        rgba[..., 3] = (255 * drawn[lab] * op).astype(np.uint8)
-        arr = rgba.reshape(-1, 4, order="F")
-        img.point_data.set_array(arr, "rgba")
-        img.point_data.active_scalars_name = "rgba"
-        mapper = vtk.vtkSmartVolumeMapper()
-        mapper.SetInputData(img)
-        prop = vtk.vtkVolumeProperty()
-        prop.IndependentComponentsOff()
-        otf = vtk.vtkPiecewiseFunction()
-        otf.AddPoint(0, 0.0)
-        otf.AddPoint(1, 1.0)
-        otf.AddPoint(255, 1.0)
-        prop.SetScalarOpacity(otf)
-    else:
-        img.point_data["l"] = lab.ravel(order="F")
-        mapper = vtk.vtkSmartVolumeMapper()
-        mapper.SetInputData(img)
-        prop = vtk.vtkVolumeProperty()
-        ctf = vtk.vtkColorTransferFunction()
-        otf = vtk.vtkPiecewiseFunction()
-        for l in meta["labels"]:
-            c = [int(l["color"][i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
-            ctf.AddRGBPoint(l["value"], *c)
-            otf.AddPoint(l["value"], float(drawn[l["value"]]) * op)
-        prop.SetColor(ctf)
-        prop.SetScalarOpacity(otf)
-    prop.SetInterpolationTypeToNearest()
-    prop.ShadeOn()
-    prop.SetAmbient(0.35)
-    prop.SetDiffuse(0.75)
-    prop.SetSpecular(0.2)
-    # an opacity is reached through GHOST_VOX voxels (1 stays solid at once), as in the viewer
-    prop.SetScalarOpacityUnitDistance(GHOST_VOX * h)
-    mapper.SetSampleDistance(0.5 * h)
-    vol = vtk.vtkVolume()
-    vol.SetMapper(mapper)
-    vol.SetProperty(prop)
-    p.renderer.AddVolume(vol)
+            rgb[:, :, k0:k0 + c.shape[2]] = c[..., :3]
+    D = drawn[lab]
+    dims = (nx, ny, nz)
+    for lv in np.unique(lab):
+        a = float(drawn[int(lv)]) * float(op)
+        if a <= 0.0:
+            continue
+        mine = lab == lv
+        corners, cols = [], []
+        for ax in range(3):
+            for sgn in (-1, 1):
+                # the neighbour along ax; beyond the box counts as undrawn
+                nbD = np.roll(D, -sgn, axis=ax)
+                nbL = np.roll(lab, -sgn, axis=ax)
+                edge = [slice(None)] * 3
+                edge[ax] = dims[ax] - 1 if sgn > 0 else 0
+                nbD[tuple(edge)] = 1.0 if skip_box else 0.0          # the box's own faces show this cut
+                nbL[tuple(edge)] = lv if skip_box else 255
+                face = mine & ((nbD <= 0.0) | ((nbL != lv) & (nbD < 1.0)))
+                ii = np.nonzero(face)
+                if not len(ii[0]):
+                    continue
+                I = np.stack(ii, axis=1).astype(np.int64)
+                b, c = [x for x in (0, 1, 2) if x != ax]
+                base = I.copy()
+                if sgn > 0:
+                    base[:, ax] += 1
+                quad = np.repeat(base[:, None, :], 4, axis=1)
+                quad[:, 1, b] += 1
+                quad[:, 2, b] += 1
+                quad[:, 2, c] += 1
+                quad[:, 3, c] += 1
+                corners.append(quad[..., 0] + (nx + 1) * (quad[..., 1] + (ny + 1) * quad[..., 2]))
+                if rgb is not None:
+                    cols.append(rgb[ii])
+        if not corners:
+            continue
+        C = np.concatenate(corners)
+        uniq, inv = np.unique(C, return_inverse=True)
+        pts = np.stack([uniq % (nx + 1), (uniq // (nx + 1)) % (ny + 1), uniq // ((nx + 1) * (ny + 1))], axis=1) * h
+        n = len(C)
+        cells = np.hstack([np.full((n, 1), 4, np.int64), inv.reshape(n, 4).astype(np.int64)]).ravel()
+        mesh = pv.PolyData(pts.astype(np.float64), cells)
+        kw = dict(opacity=a, smooth_shading=False, lighting=True, ambient=0.4 if rgb is not None else 0.25,
+                  diffuse=0.7 if rgb is not None else 0.85, specular=0.12, show_scalar_bar=False)
+        if cols:
+            mesh.cell_data["rgb"] = np.concatenate(cols)
+            p.add_mesh(mesh, scalars="rgb", rgb=True, **kw)
+        else:
+            lab_ = meta["labels"][int(lv)]
+            p.add_mesh(mesh, color=lab_["color"], **kw)
 
 
 def render_scene(view_dir, req, out_png):
@@ -1708,8 +1771,11 @@ def render_scene(view_dir, req, out_png):
                                          bar_done, mode)
     vvol = meta.get("voxel_volume") if req.get("surface_style") == "voxels" else None
     if vvol and show_particles:
+        # with the field on the RVE faces, the voxels' own cuts by the box would lie in the same planes and fight
+        # them for the depth in specks: the faces show them
+        box_drawn = mode == "field" and fmeta is not None and bool(req.get("box_faces", True)) and not fem_faces
         _volume_voxels(p, view_dir, meta, vvol, fmeta if (mode == "field" and req.get("color_particles", True))
-                       else None, clim, log, cmap, op, pop=pop)
+                       else None, clim, log, cmap, op, pop=pop, skip_box=box_drawn)
     vox = meta.get("voxel_style") if (req.get("surface_style") == "voxels" and not vvol) else None
     for key_, vf in ((vox or {}).get("files") or {}).items():
         # the voxel faces, flat shaded, each coloured by its own voxel
@@ -1730,10 +1796,12 @@ def render_scene(view_dir, req, out_png):
                     else arr.ravel(order="F")[vi])
             mesh.cell_data["f"] = np.maximum(flat, clim[0] * 1e-3) if log else flat
             p.add_mesh(mesh, scalars="f", preference="cell", cmap=cmap, clim=clim, log_scale=log,
-                       smooth_shading=False, opacity=opl(key_), show_scalar_bar=not bar_done, scalar_bar_args=sbar)
+                       smooth_shading=False, ambient=0.4, diffuse=0.7, specular=0.12, opacity=opl(key_),
+                       show_scalar_bar=not bar_done, scalar_bar_args=sbar)
             bar_done = True
         else:
-            p.add_mesh(mesh, color=lab["color"], smooth_shading=False, opacity=opl(key_), specular=0.2)
+            p.add_mesh(mesh, color=lab["color"], smooth_shading=False, opacity=opl(key_), ambient=0.25, diffuse=0.85,
+                       specular=0.2)
     for sf in meta["surfaces"]:
         if not show_particles or vox or vvol or fem:
             break
@@ -1970,9 +2038,17 @@ def slice_figure(view_dir, req, out_png):
         axp.quiver(GX[keep], GY[keep], du[keep] * L, dv[keep] * L, angles="xy", scale_units="xy", scale=1,
                    color="#111418", width=0.0032, headwidth=4.2, headlength=4.6, pivot="middle", alpha=0.85)
     names = ["x", "y", "z"]
-    axp.set_xlabel(f"{names[other[0]]} (µm)")
-    axp.set_ylabel(f"{names[other[1]]} (µm)")
-    axp.set_title(f"{title} — section {ax_name} = {(idx + 0.5) * s:.3g} µm", fontsize=10)
+    # lengths in the RVE's own unit, as the viewer shows them: nm below 1 µm, mm from 10 mm (5.14.0)
+    Lmax = max(float(v) for v in (meta.get("length_um") or [meta["shape"][i] * s for i in range(3)]))
+    fu, uu = (1000.0, "nm") if Lmax < 1.0 else ((1e-3, "mm") if Lmax >= 1e4 else (1.0, "µm"))
+    if fu != 1.0:
+        from matplotlib.ticker import FuncFormatter
+        fmt_ = FuncFormatter(lambda v, _p: f"{v * fu:g}")
+        axp.xaxis.set_major_formatter(fmt_)
+        axp.yaxis.set_major_formatter(fmt_)
+    axp.set_xlabel(f"{names[other[0]]} ({uu})")
+    axp.set_ylabel(f"{names[other[1]]} ({uu})")
+    axp.set_title(f"{title} — section {ax_name} = {(idx + 0.5) * s * fu:.3g} {uu}", fontsize=10)
     fig.tight_layout()
     fig.savefig(out_png)
     plt.close(fig)

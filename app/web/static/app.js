@@ -1711,7 +1711,7 @@
         <div class="seg" id="domainSeg"><button data-film="0" class="${f.rve.film ? "" : "on"}">Periodic bulk</button><button data-film="1" class="${f.rve.film ? "on" : ""}">Thin film</button></div>
         ${f.rve.film ? `<div class="g2" style="margin-top:6px"><div><label class="f">Film thickness (z)</label><div class="row uin"><input type="number" step="any" data-k="rve.T_um" data-uk="rve.T_unit" data-num style="flex:1"><select data-k="rve.T_unit">${unitOpts()}</select></div></div>
             <div><label class="f">Grid through the thickness</label><div class="hint" style="padding-top:6px" data-live="filmgrid">${filmGridHtml()}</div></div></div>
-          <div class="g2" style="margin-top:4px"><div><label class="f">Matrix skin at each face <span class="u">empty = 1 voxel</span></label><div class="row"><input type="number" step="any" min="0" data-k="rve.skin_um" data-uk="rve.T_unit" data-num placeholder="1 voxel" style="flex:1"><span class="hint" style="padding-top:6px">${LEN_LABEL[f.rve.T_unit || "um"]}</span></div></div><div></div></div>
+          <div class="g2" style="margin-top:4px"><div><label class="f">Matrix skin at each face <span class="u">empty = 1 voxel (none where the largest spheres need the room)</span></label><div class="row"><input type="number" step="any" min="0" data-k="rve.skin_um" data-uk="rve.T_unit" data-num placeholder="1 voxel" style="flex:1"><span class="hint" style="padding-top:6px">${LEN_LABEL[f.rve.T_unit || "um"]}</span></div></div><div></div></div>
           <div class="hint">x and y repeat periodically; z is the real film thickness. Every particle lies wholly inside the film: none is cut by the faces or continues through them, and a thin matrix skin stays at each face (0 lets particles touch the faces - the electrode plates of the through-thickness solve, through contacts whose area depends on the voxel size). Conduction and permittivity: along the film (x, y) the two faces are insulated; through it (z) two plates on the faces drive the flux, as in a measurement across the film. z is solved and displayed first.</div>`
           : `<div class="hint" style="margin-top:6px">The RVE repeats in x, y and z: a bulk material, or a layer much thicker than its particles.</div>`}</div></div>
       ${arrangementSec(f)}
@@ -1807,7 +1807,7 @@
     if (vf !== null && m === "region") { const a = (+d.from || 0) / 100, b = (d.to === undefined ? 50 : +d.to) / 100; peak = b > a ? vf / (b - a) : null; }
     if (vf !== null && m === "gradient") { const r = d.ratio === undefined ? 3 : +d.ratio; peak = vf * 2 * Math.max(r, 1) / (1 + r); }
     if (vf !== null && m === "clusters") { const fv = (d.cluster_vol === undefined ? 30 : +d.cluster_vol) / 100, sh = (d.share === undefined ? 45 : +d.share) / 100; peak = vf * Math.max(sh / fv, (1 - sh) / (1 - fv)); }
-    const dense = peak !== null && peak > 0.64 ? `<div class="note warn">Where the particles are densest they would fill ${fmt(100 * peak)} vol%; no random packing exceeds about 64 vol%. Lower the contrast or widen the region.</div>` : "";
+    const dense = peak !== null && peak > 0.64 ? `<div class="note warn">Where the particles are densest they would fill ${fmt(100 * peak)} vol%; equal spheres and most other particles pack at random to about 64 vol% at most. Spheres with a size distribution pack denser (their random close packing, Farr–Groot, which the run checks); otherwise lower the contrast or widen the region.</div>` : "";
     const warn = m === "uniform" ? "" : dense + (f.rve.arrangement === "sheared" ? `<div class="note warn">The arrangement after shear flow starts from an even dispersion; set the arrangement to random packing.</div>`
       : m === "region" && f.rve.film ? `<div class="note warn">A particle region is set in a periodic cube; in a thin film use a gradient or clusters.</div>` : "");
     return `<div class="sec"><div class="sh">${I("layers")}Particle dispersion</div><div class="sb">
@@ -2680,11 +2680,15 @@
   async function openDoeCase(id) {
     const j = state.jobs.find((x) => x.id === id);
     const st = j ? j.state : null;
+    const c0 = state.center;
     attach(id, false);
     state.result = null; state.resultJob = null;
-    state.noResult = st === "done" ? null : { id, state: st || "queued", label: (j && j.meta && j.meta.doe_label) || "" };
+    state.noResult = st === "done" ? null : { id, state: st || "queued", label: (j && ((j.meta && j.meta.doe_label) || j.doe_label || j.name)) || "" };
     if (st === "done") await loadResult(id);
     else if (st === "running") await loadPartialResult(id);
+    // the reader moved on while the case loaded (to the 3D view, say): the page they chose stays, showing this case
+    // (5.14.0: the Result Viewer was forced back over it, and the 3D view kept the case before)
+    if (state.center !== c0 && state.center !== "res") return;
     setCenter("res");
     renderResults();
   }
@@ -2705,9 +2709,14 @@
     setCenter("res");
     renderResults();
   }
-  async function loadResult(id) {
+  // the result of the last run asked for: a click on one run and then another, quicker than the first one loaded,
+  // left the first one on screen (5.14.0)
+  let resultSeq = 0;
+  async function loadResult(id, fromViewer) {
+    const tok = ++resultSeq;
     try {
       const got = await api("GET", `/api/jobs/${id}/result`);
+      if (tok !== resultSeq) return;
       if (got && got.kind === "calibration") {
         // a calibration has its own page; the Result Viewer keeps its run
         const c = CAL();
@@ -2723,6 +2732,8 @@
       drawRuns();
       if (state.center === "res") renderResults();
       if (state.center === "rep") renderReport();
+      // the 3D view on screen follows the run just loaded
+      if (state.center === "vis" && !fromViewer) openViewer();
       if (state.tab === "results") { renderLeft(); renderRibbon(); }
     } catch (err) { toast("The result could not be loaded: " + err.message); }
   }
@@ -5281,6 +5292,9 @@
       if (on) rb.textContent = `Smooth surfaces of a corner region only (${Number(sr.n_particles).toLocaleString("en-US")} of ${Number(sr.n_total).toLocaleString("en-US")} particles, outlined in orange) - Voxels shows the whole RVE. Results use the whole RVE.`;
     }
     $("#vVolume").checked = S.volume;
+    // the volume rendering is of a field: with the structure alone it has nothing to draw
+    $("#vVolume").disabled = !S.field;
+    const vvr = $("#vVolumeRow"); if (vvr) vvr.title = S.field ? "" : "Choose a field to render it as a volume";
     $("#vNetwork").checked = S.networkOn;
     $("#vShowX").checked = S.show.x; $("#vShowY").checked = S.show.y; $("#vShowZ").checked = S.show.z;
     $$("#vMode button").forEach((b) => b.classList.toggle("on", b.dataset.m === S.mode));
@@ -5363,7 +5377,7 @@
   const hasDem = (r) => !!(r && r.properties && r.properties.viscosity && r.properties.viscosity.dem && r.properties.viscosity.dem.anim);
   async function openViewer(prefer) {
     // a finished run followed here whose result the page has not loaded yet
-    if (!state.result && state.active && state.activeState === "done") await loadResult(state.active);
+    if (!state.result && state.active && state.activeState === "done") await loadResult(state.active, true);
     const id = state.resultJob;
     const info = $("#vInfo");
     let viewDem = false;
@@ -5385,12 +5399,22 @@
     if (state.demShown && state.viewerJob !== id) await showDemInView(false);
     if (state.pressShown && state.viewerJob !== id) await showPressInView(false);
     if (!id || !state.result || !state.result.view) {
-      V.showEmpty(`${I("cube")}<div><b>No structure is displayed.</b><br>A preset is selected on the Home tab; <i>Generate structure</i> or <i>Run analyses</i> then fills this view.</div>`);
+      // a run or DOE case without a structure says why, not the Home-tab hint (5.14.0: a failed DOE case read as
+      // "a preset is selected")
+      const nr = state.noResult && state.noResult.id === state.active ? state.noResult : null;
+      const who = nr ? `<b>${esc(nr.label || "This run")}</b>` : "";
+      const why = !nr ? `<b>No structure is displayed.</b><br>A preset is selected on the Home tab; <i>Generate structure</i> or <i>Run analyses</i> then fills this view.`
+        : nr.state === "failed" ? `${who} failed and left no structure to show.<br>Its console (Runs list → the run) gives the reason.`
+        : nr.state === "stopped" ? `${who} was stopped and left no structure to show.`
+        : `${who} has no structure yet: it is ${esc((STATE[nr.state] || nr.state).toLowerCase())}.<br>This view fills when the run has built its structure.`;
+      V.showEmpty(`${I("cube")}<div>${why}</div>`);
       info.textContent = "";
       return;
     }
     try {
       const meta = await V.open(id);
+      // a later request (another run clicked meanwhile) has taken over
+      if (!meta) return;
       const S = V.state;
       // the lists are rebuilt when the run's view has gained fields too, not
       // only for another run: a run continued with more analyses keeps its id
@@ -5413,7 +5437,7 @@
         if (psel) psel.innerHTML = `<option value="">None</option>` + paths.map((p) => `<option value="${p.key}">${esc(p.label)}</option>`).join("");
         if (psec) psec.style.display = paths.length || vecs.length ? "" : "none";
         V.syncSliders();
-        info.textContent = `Grid ${meta.full_shape.join("×")} → viewer ${meta.shape.join("×")} (${fmt(meta.spacing_um)} µm) · ${meta.surfaces.reduce((s, x) => s + x.n_tris, 0).toLocaleString()} surface triangles`;
+        info.textContent = `Grid ${meta.full_shape.join("×")} → viewer ${meta.shape.join("×")} (${V.fmtL ? V.fmtL(meta.spacing_um) : fmt(meta.spacing_um) + " µm"}) · ${meta.surfaces.reduce((s, x) => s + x.n_tris, 0).toLocaleString()} surface triangles`;
         syncViewerControls();
         setTimeout(async () => { await V.refresh(true); V.camera("iso"); }, 30);
       }
@@ -5440,6 +5464,7 @@
           if (!(meta.surfaces || []).length) S.faces = !!S.field;
           S.range = "auto";
         }
+        V.fitStyle();
       }
       syncViewerControls();
       await V.refresh(true);
@@ -5581,7 +5606,14 @@
       // the field colours the surfaces; whether the RVE faces are drawn is the
       // viewer's own setting and is left as the user put it
       S.log = f ? !!f.log : false; S.range = "auto"; S.particles = true;
+      if (S._facesForParticles) { S.faces = false; S._facesForParticles = false; }
       if (S.field) S.networkOn = false;
+      // no field, no volume rendering: the view it had changed for comes back
+      if (!S.field && S.volume) {
+        S.volume = false;
+        if (!S.networkOn && S._insideBefore) { S.faces = S._insideBefore.faces; S.opacity = S._insideBefore.opacity; S._insideBefore = null; }
+      }
+      V.fitStyle();
       syncViewerControls(); V.refresh(true);
     });
     $("#vCmap").addEventListener("change", (e) => { S.cmap = e.target.value; V.refresh(true); });
@@ -5597,16 +5629,48 @@
     });
     // a control missing from an older cached page must not stop the rest of the UI
     const tog = (id, key) => { const el = $("#" + id); if (el) el.addEventListener("change", (e) => { S[key] = e.target.checked; V.refresh(true); }); };
-    tog("vFaces", "faces"); tog("vClip", "clip"); tog("vParticles", "particles"); tog("vColorParticles", "colorParticles");
+    tog("vFaces", "faces"); tog("vClip", "clip"); tog("vColorParticles", "colorParticles");
+    // a field with the RVE faces off and the particles switched off left an empty box under a colour bar (5.14.0):
+    // the faces then show the field; the particles back, the faces are put back as they were (a faces tick of the
+    // user's own in between is kept)
+    { const fEl = $("#vFaces"); if (fEl) fEl.addEventListener("change", () => { S._facesForParticles = false; }); }
+    { const pEl = $("#vParticles");
+      if (pEl) pEl.addEventListener("change", (e) => {
+        S.particles = e.target.checked;
+        const inner = S.volume || S.networkOn || S.show.x || S.show.y || S.show.z;
+        if (!S.particles && S.field && !S.faces && !inner) { S.faces = true; S._facesForParticles = true; }
+        else if (S.particles && S._facesForParticles) { S.faces = false; S._facesForParticles = false; }
+        syncViewerControls(); V.refresh(true);
+      }); }
     tog("vVoxCrisp", "voxCrisp"); tog("vVoxGrid", "voxGrid");
     const styleSeg = $("#vSurfStyle");
     if (styleSeg) styleSeg.addEventListener("click", (e) => {
       const b = e.target.closest("[data-style]");
       if (!b) return;
-      S.surfStyle = b.dataset.style; S.particles = true;
+      S.surfStyle = b.dataset.style; S.particles = true; S._femAuto = false;
+      if (S._facesForParticles) { S.faces = false; S._facesForParticles = false; }
       syncViewerControls(); V.refresh(true);
     });
-    tog("vOutline", "outline"); tog("vOutlines2d", "outlines2d"); tog("vParallel", "parallel"); tog("vVolume", "volume"); tog("vNetwork", "networkOn"); tog("vAxes", "axes");
+    tog("vOutline", "outline"); tog("vOutlines2d", "outlines2d"); tog("vParallel", "parallel"); tog("vAxes", "axes");
+    // the pore network and the volume rendering are inside the RVE: the opaque faces and particles hid them, so a
+    // tick changed nothing on screen (5.14.0). Switched on, the faces go and the particles turn see-through; switched
+    // off, the view is put back as it was.
+    const inside = (id, key) => {
+      const el = $("#" + id);
+      if (!el) return;
+      el.addEventListener("change", (e) => {
+        S[key] = e.target.checked;
+        if (S[key]) {
+          if (!S._insideBefore) S._insideBefore = { faces: S.faces, opacity: S.opacity };
+          S.faces = false;
+          S.opacity = Math.min(S.opacity, key === "volume" ? 0.15 : 0.25);
+        } else if (!S.volume && !S.networkOn && S._insideBefore) {
+          S.faces = S._insideBefore.faces; S.opacity = S._insideBefore.opacity; S._insideBefore = null;
+        }
+        syncViewerControls(); V.refresh(true);
+      });
+    };
+    inside("vVolume", "volume"); inside("vNetwork", "networkOn");
     tog("vAnimate", "pathAnim");
     // lighting is re-applied to the actors already on screen, so a slider moves
     // the structure that is being looked at rather than only the next one
