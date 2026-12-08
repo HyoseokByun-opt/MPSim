@@ -55,20 +55,39 @@ def main():
     zname = f"MPSim-{v}-offline-win64.zip"
     zpath = os.path.join(OUT, zname)
     src = os.path.join(ROOT, "Download")
-    with zipfile.ZipFile(zpath + ".part", "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for base, dirs, files in os.walk(src):
-            dirs.sort()
-            for f in sorted(files):
-                p = os.path.join(base, f)
-                arc = "/".join(("MPSim-" + v, os.path.relpath(p, src).replace(os.sep, "/")))
-                z.write(p, arc, compress_type=zipfile.ZIP_STORED if f.lower().endswith(STORED)
-                        else zipfile.ZIP_DEFLATED)
-    os.replace(zpath + ".part", zpath)
+    import make_aimpsim as MA                                  # noqa: E402
+
+    def write(split):
+        gpu = []
+        with zipfile.ZipFile(zpath + ".part", "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            for base, dirs, files in os.walk(src):
+                dirs.sort()
+                for f in sorted(files):
+                    p = os.path.join(base, f)
+                    if split and MA.is_gpu_file(os.path.relpath(p, src)):
+                        gpu.append(p)
+                        continue
+                    arc = "/".join(("MPSim-" + v, os.path.relpath(p, src).replace(os.sep, "/")))
+                    z.write(p, arc, compress_type=zipfile.ZIP_STORED if f.lower().endswith(STORED)
+                            else zipfile.ZIP_DEFLATED)
+        os.replace(zpath + ".part", zpath)
+        return gpu
+    # the GPU worker goes in the package while it stays under GitHub's 2 GiB a file, else in an add-on of its own
+    gpu = write(False)
+    if os.path.getsize(zpath) >= MA.GITHUB_ASSET_MAX:
+        gpu = write(True)
+        gname = f"MPSim-{v}-gpu-win64.zip"
+        with zipfile.ZipFile(os.path.join(OUT, gname), "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            for p in gpu:
+                z.write(p, "/".join(("MPSim-" + v, os.path.relpath(p, src).replace(os.sep, "/"))))
+        names.append(gname)
+    if os.path.getsize(zpath) >= MA.GITHUB_ASSET_MAX:
+        sys.exit(f"{zname}: over 2 GiB")
     with zipfile.ZipFile(zpath) as z:
         bad = z.testzip()
     if bad:
         sys.exit(f"{zname}: damaged entry {bad}")
-    names.append(zname)
+    names.insert(0, zname)
     for lang in ("EN", "KO"):
         name = f"MPSim-User-Guide-{lang}.pdf"
         shutil.copy2(os.path.join(ROOT, "docs", f"USER_GUIDE_{lang}.pdf"), os.path.join(OUT, name))

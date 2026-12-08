@@ -177,6 +177,22 @@ def _stats(ds):
     return float(fin.min()), float(fin.max()), float(p[0]), float(p[1])
 
 
+def _stats_full(a, cap=8_000_000):
+    """_stats of a field on the solver's grid: the extremes exact, the percentiles from an even sample of at most
+    `cap` values (a 500³ field holds 125 million). Also the 1st percentile of the positive values (log scale)."""
+    flat = np.asarray(a).ravel()
+    fin = np.isfinite(flat)
+    if not fin.any():
+        return (0.0, 1.0, 0.0, 1.0), None
+    vals = flat[fin]
+    mn, mx = float(vals.min()), float(vals.max())
+    step = max(1, int(math.ceil(vals.size / cap)))
+    smp = vals[::step]
+    p = np.percentile(smp, [1, 99])
+    pos = smp[smp > 0]
+    return (mn, mx, float(p[0]), float(p[1])), (float(np.percentile(pos, 1)) if pos.size else None)
+
+
 def _region(shape, frac_vol, floor=8):
     """Edges of a corner region holding about frac_vol of the box: a cube cut
     from a block, only the in-plane edges cut for a flat film."""
@@ -497,13 +513,23 @@ class ViewWriter:
         the browser volume keeps a block mean.
         """
         ds = block_mean(data, self.stride)
-        mn, mx, p1, p99 = _stats(ds)
+        # The range the view states (min, max) and colours by (1-99 %) is that of the values it draws: particle
+        # surfaces, voxel faces and RVE faces are coloured from the solver's grid; the block mean only feeds the
+        # browser volume, and its extremes are smoothed away (a thermal stress of 281 MPa was stated as 101 MPa
+        # at a stride of 3).
+        if self.stride > 1 and tuple(np.shape(data)) == self._full_shape:
+            (mn, mx, p1, p99), lp_full = _stats_full(data)
+        else:
+            (mn, mx, p1, p99), lp_full = _stats(ds), None
         fn = f"field_{key}.f32"
         ds.ravel(order="F").astype("<f4").tofile(os.path.join(self.dir, fn))
         self.fields[key] = ds
         if log:
-            pos = ds[ds > 0]
-            lp1 = float(np.percentile(pos, 1)) if pos.size else 1e-12
+            if lp_full is not None:
+                lp1 = lp_full
+            else:
+                pos = ds[ds > 0]
+                lp1 = float(np.percentile(pos, 1)) if pos.size else 1e-12
         else:
             lp1 = None
         self.meta["fields"] = [f for f in self.meta["fields"] if f["key"] != key]
@@ -1993,6 +2019,12 @@ def slice_figure(view_dir, req, out_png):
     if req.get("field"):
         fmeta, arr = load_field(view_dir, meta, req["field"])
         f2 = np.take(arr, idx, axis=a)
+        # the field at the solver's resolution too, where the run kept its full copy: the block mean of the
+        # browser volume drew a stress section as blocks of three voxels and smoothed its peaks
+        if full is not None:
+            ff = field_slice(view_dir, meta, req["field"], ax_name, idx * st + st // 2)
+            if ff is not None:
+                f2 = ff[:meta["shape"][other[0]] * st, :meta["shape"][other[1]] * st]
         lo, hi = _clim(fmeta, req)
         norm = LogNorm(vmin=max(lo, 1e-30), vmax=hi) if req.get("log") else Normalize(vmin=lo, vmax=hi)
         im = axp.imshow(np.ma.masked_invalid(f2.T), origin="lower", extent=ext, cmap=req.get("colormap", "jet"),

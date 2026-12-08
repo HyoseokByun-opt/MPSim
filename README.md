@@ -6,12 +6,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.14.0-0b62c4" alt="version 5.14.0">
+  <img src="https://img.shields.io/badge/version-5.15.0-0b62c4" alt="version 5.15.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
   <a href="https://doi.org/10.5281/zenodo.23120194"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.23120194.svg" alt="DOI 10.5281/zenodo.23120194"></a>
-  <img src="https://img.shields.io/badge/self--test-128%20checks-2da44e" alt="128 self-test checks">
+  <img src="https://img.shields.io/badge/self--test-140%20checks-2da44e" alt="140 self-test checks">
   <a href="#documentation"><img src="https://img.shields.io/badge/user%20guide-EN%20%7C%20KO-8250df" alt="user guide in English and Korean"></a>
 </p>
 
@@ -144,15 +144,31 @@ The main capabilities are listed below.
   to solve can be replaced by small ones solved again with new arrangements until the 95 % interval of every mean is
   within a target (a statistical RVE after the same paper), and the random seed is a DOE factor.
 - **Thin films.** Periodic in x and y, with the real film thickness in z and every particle inside the film.
-- **Finite elements on a mesh fitted to the particles (5.9.0, 5.10.0; the default since 5.12.0 / 5.13.0).** The
+- **GPU and every core (5.15.0).** On a PC with an NVIDIA GPU of compute capability 6.0 or newer (Pascal to Blackwell;
+  only the driver is needed) the periodic finite-volume solves and FANS - elasticity, thermal expansion and the creeping
+  flow of a compression - run on the GPU through AMReX (Lawrence Berkeley National Laboratory, BSD-3-Clause), whose
+  worker MPSim ships; the particle dynamics runs there with Taichi. Before its first solve the GPU worker is checked
+  against MPSim's own solvers (the conduction to 1e-6, FANS to 1e-6) and is not used if it differs or cannot start; its
+  solves run side by side as far as the card's memory holds. AMReX's adaptive grid keeps every interface and contact at
+  voxel resolution and coarsens only the inside of uniform regions; it takes several levels when they need at most half
+  the cells or when the uniform grid would not fit in memory, and a grid of 256 voxels or more is rounded to a multiple
+  of 8 (16 from 512, at most 2.9 % longer) so that it halves into levels. Without a GPU MPSim's own solvers run on every
+  core. The Monte-Carlo equilibration of a packing moves a class of 2,000 spheres or more in blocks on every core (16,264
+  spheres: 3.3 times faster, the same contacts within the scatter between random seeds, the same packing on any number
+  of threads).
+- **Finite elements on a mesh fitted to the particles (5.9.0, 5.10.0; the default from 5.12.0 / 5.13.0 to 5.14.0, one choice away since 5.15.0).** The
   conduction-type properties and the stiffness and thermal expansion are solved on a tetrahedral mesh that follows the
   particles' exact surfaces instead of the voxels - no staircase, and a film of matrix between two particles thinner than
   a voxel carried at its width - with linear elements that give FEniCSx's values to twelve digits on the same mesh. The mesh is the lattice of
-  the voxel corners or an octree graded by the particles' sizes; the multigrid solve runs on all cores; every FEM result
-  is drawn in 3D on the mesh itself, the voxel solver's beside it.
-- **Conduction.** Thermal, electrical, dielectric and magnetic conduction on the fitted mesh (the default), with a
-  periodic finite-volume solver on the voxels (multi-core, FFT-preconditioned; its operator is NASA PuMA's
-  finite-volume operator, with periodic instead of fixed faces) and the finite elements of NASA PuMA as alternatives.
+  the voxel corners or an octree graded by the particles' sizes (Auto takes the octree where it has a quarter fewer
+  tetrahedra); the multigrid solve runs on all cores; every FEM result is drawn in 3D on the mesh itself, the voxel
+  solver's beside it. Since 5.15.0 the voxel solvers are the default again - the FEM took real cases on fine grids several
+  times the time and memory - and the presets whose values were measured on the FEM choose it themselves.
+- **Conduction.** Thermal, electrical, dielectric and magnetic conduction by a periodic finite-volume solver on the
+  voxels (the default; NASA PuMA's finite-volume operator, with periodic instead of fixed faces): on an NVIDIA GPU on
+  the adaptive grid of AMReX, on a CPU by MPSim's own multi-core, FFT-preconditioned conjugate gradients - the same
+  discretisation and the same values to 1e-9 - with the fitted mesh and the finite elements of NASA PuMA as
+  alternatives.
   The **contacts between particles** (5.13.0) are taken from the particles' exact shapes and from the contacts of a cured
   composite - the closest pairs, Z = Z<sub>max</sub> φ / φ<sub>m</sub> per particle (Bueche 1972, Janzen 1975; φ<sub>m</sub>
   the filler's maximum packing, Z<sub>max</sub> its contacts per particle, 6 for spheres and about 10 for elongated or flat
@@ -169,11 +185,12 @@ The main capabilities are listed below.
   particle list or an image keeps the contacts it has. Interfacial thermal resistance
   between filler and matrix and at filler-filler contacts is applied on the voxel faces. Anisotropic fillers (for
   example h-BN platelets) carry their conductivity tensor rotated with each particle.
-- **Mechanics.** Stiffness, engineering constants and the thermal-expansion tensor on the fitted mesh (the default
-  since 5.13.0: within −7 to +5 % of Smith's measured moduli of glass-filled epoxy, where voxel elements of the same grid
-  are 15 to 35 % high) or with FANS, the periodic voxel finite elements of NASA PuMA solved with an FFT preconditioner
-  whose iteration count does not grow with the grid (seven load cases on 96³ voxels in 49 s, 11 times faster than
-  MINRES on the same discretisation), optionally above the glass transition. A mechanical test in tension or compression, controlled by displacement, strain, force or pressure on a
+- **Mechanics.** Stiffness, engineering constants and the thermal-expansion tensor with FANS (the default), the
+  periodic voxel finite elements of NASA PuMA solved with an FFT preconditioner whose iteration count does not grow with
+  the grid (seven load cases on 96³ voxels in 49 s, 11 times faster than MINRES on the same discretisation; on an NVIDIA
+  GPU through AMReX and cuFFT), or on the fitted mesh (the default from 5.13.0 to 5.14.0: within −7 to +5 % of Smith's
+  measured moduli of glass-filled epoxy, where voxel elements of the same grid are 15 to 35 % high), optionally above
+  the glass transition. A mechanical test in tension or compression, controlled by displacement, strain, force or pressure on a
   specimen of given length and area, with free or confined sides, gives the force-displacement line, the apparent
   modulus and Poisson's ratio, the stress and strain fields in the RVE and the load at which the matrix reaches its
   strength.
@@ -245,12 +262,12 @@ of the user guide describes the workspace in detail; chapter 33 is a tutorial fo
 
 | Group | Analysis | Solver | Main results |
 |---|---|---|---|
-| Conduction | Thermal conductivity | Body-fitted tetrahedral FE (default since 5.12.0, with interface and contact resistances and, since 5.13.0, the contacts between particles of a cured composite), periodic FV, NASA PuMA FE | k tensor, directional k(n), diffusivity, area-specific resistance, bounds and mean-field models |
-| | Electrical conductivity | Body-fitted tetrahedral FE with the contacts of a cured composite (default since 5.13.0), periodic FV, NASA PuMA FE | σ tensor, resistivity, sheet resistance, percolation, contacts per particle |
+| Conduction | Thermal conductivity | Periodic FV (default), body-fitted tetrahedral FE (the default from 5.12.0 to 5.14.0, with interface and contact resistances and the contacts between particles of a cured composite), NASA PuMA FE | k tensor, directional k(n), diffusivity, area-specific resistance, bounds and mean-field models |
+| | Electrical conductivity | Periodic FV (default), body-fitted tetrahedral FE with the contacts of a cured composite (the default from 5.13.0 to 5.14.0), NASA PuMA FE | σ tensor, resistivity, sheet resistance, percolation, contacts per particle |
 | Electromagnetics | Permittivity and loss | as the electrical conductivity | Dk tensor, Df, local field enhancement per region |
 | | Magnetic permeability | as the electrical conductivity | μr tensor |
 | | EMI shielding | Complex homogenisation → scikit-rf; openEMS FDTD check | SE(f) with reflection, absorption and multiple-reflection terms, validity limits |
-| Mechanics | Elasticity and thermal expansion | Body-fitted tetrahedral FE with the contacts between particles (default since 5.13.0), FANS voxel FE, NASA PuMA FE | C\*, S\*, E, G, ν, Hill moduli, anisotropy index, α tensor, thermal stress per region; optionally α2 and E above Tg |
+| Mechanics | Elasticity and thermal expansion | FANS voxel FE (default), body-fitted tetrahedral FE with the contacts between particles (the default from 5.13.0 to 5.14.0), NASA PuMA FE | C\*, S\*, E, G, ν, Hill moduli, anisotropy index, α tensor, thermal stress per region; optionally α2 and E above Tg |
 | | Mechanical test (tension or compression) | Effective stiffness + one solve at the test load with the elasticity's method | Force-displacement line, apparent modulus, Poisson's ratio or lateral stress, von Mises and axial stress and strain fields, load at the matrix strength |
 | Multiphysics | Thermal stress and warpage (thin film) | Film FV heat flow → FANS voxel FE with a thermal eigenstrain per voxel → laminate theory | Temperature field, curvature and warpage, in-plane stress through the film, largest principal and peeling stress per region, substrate stress |
 | | Joule heating (thin film) | Film FV potential and heat solved in turn with σ(T) | Voltage, peak and face temperatures per step, runaway estimate, current-density and Joule-heat fields |
@@ -282,7 +299,9 @@ and the arrangement it leaves is taken as the cured microstructure. Thermal cond
 permittivity, dielectric loss and moisture uptake are solved on this one structure (60 µm RVE, 240³ voxels). All
 results below were obtained with the presets *MUF · epoxy + silica 15 + 3 µm 55 vol%* and *MUF · from flow to the cured
 part* on a 14-core laptop without a GPU, with the particles touching where they meet (*Gap between particles* 0, the
-default).
+default), computed with MPSim 5.10.2. From 5.15.0 the Monte-Carlo moves of the large packing run on every core and
+draw another realisation of the same packing; its values differ within the scatter of one realisation (through the
+gap 0.595 W/m·K, close pairs 1.8 → 3.9 per sphere).
 
 <p align="center">
   <img src="docs/images/muf_datasheet.png" alt="Summary of the properties of the cured compound" width="72%">
@@ -351,7 +370,7 @@ substrate side of the gap; a cut plane travels through the RVE.
 | y (vorticity) | 0.579 | 0.602 | +4.0 % |
 | z (velocity gradient, through the gap) | 0.576 | 0.596 | +3.5 % |
 
-On the finite volume (5.10.2; since 5.12.0 the thermal conductivity is solved on the tetrahedral FEM by default, about 60 GB
+On the finite volume (the default; the tetrahedral FEM, the default from 5.12.0 to 5.14.0, would need about 60 GB
 for this 240³ RVE) the conductivity through the gap is 0.596 W/m·K, 3.0 times that of the resin. It lies 9.5 % above the Maxwell-Garnett
 estimate, which coincides with the lower Hashin–Shtrikman bound (0.544), and well below the Bruggeman estimate (0.685):
 at a conductivity ratio of 7 between silica and epoxy, the points where particles touch carry little of the heat, and
@@ -366,8 +385,8 @@ diffusivity is 0.400 mm²/s.
 ### Thermal expansion and stiffness
 
 The effective stiffness tensor and the thermal-expansion tensor are obtained from six unit strains and a uniform
-temperature change - here with FANS on the 240³ voxels of this structure (5.10.2; the FEM, the default since 5.13.0,
-would need about 140 GB there). The render shows the von Mises stress for a temperature rise of 100 K with the RVE held at
+temperature change - here with FANS on the 240³ voxels of this structure (the default; the FEM would need about 140 GB
+there). The render shows the von Mises stress for a temperature rise of 100 K with the RVE held at
 its size.
 
 <p align="center">
@@ -456,9 +475,9 @@ y held (a closed mould), on 60³ voxels in four steps of the three-dimensional r
 
 A voxel solver sees a particle as the voxels whose centres it holds: its surface is a staircase, and two particles
 conduct into each other wherever two of their voxels touch. *Finite elements on a tetrahedral mesh fitted to the
-particles (FEM)* - the default for the thermal conductivity since 5.12.0, at every filler content, and for the
-elasticity and the electrical conductivity, the permittivity and the permeability since 5.13.0 (*Simulation → Solver
-settings*) - solves the problem on a
+particles (FEM)* - the default for the thermal conductivity from 5.12.0, and for the elasticity and the electrical
+conductivity, the permittivity and the permeability from 5.13.0, to 5.14.0; one choice away since 5.15.0 (*Simulation →
+Solver settings*) - solves the problem on a
 tetrahedral mesh that follows the particles' exact surfaces instead: the lattice of the voxel
 corners is cut into tetrahedra, every tetrahedron is cut where it crosses a particle (bisection on the exact shape), and a
 film of matrix between two particles that is thinner than a voxel is carried as an interface element of its width
@@ -673,10 +692,10 @@ the Castro–Macosko constants of the viscosity rise were measured on a neat epo
 
 | Time (s) | Compression | Conversion α | Axial stress (Pa) |
 |---|---|---|---|
-| 0 | 0 % | 0 | 0.95 |
-| 48 | 38.3 % | 0.47 | 14 |
-| 58 | 44.0 % | 0.59 | 114 |
-| 65 | 47.8 % | 0.67 | 2847 |
+| 0 | 0 % | 0 | 0.94 |
+| 48 | 38.3 % | 0.47 | 12.9 |
+| 58 | 44.0 % | 0.59 | 107 |
+| 65 | 47.8 % | 0.67 | 2595 |
 | 69.2 | 49.9 % | 0.709 (gel) | — |
 
 The compound gels with the mould closed by 49.9 % of the 55 % asked; the temperature of the RVE stays within 0.66 K of
@@ -692,7 +711,7 @@ pressed at a constant stress creeps by ∫P/3η dt to the gel point (0.86747 aga
 A 24-case Latin hypercube varies four inputs of an alumina-filled epoxy together - the alumina content (20-50 vol%), the
 particle diameter (6-14 µm), the filler's conductivity (5-35 W/m·K) and the matrix's (0.15-0.35 W/m·K) - and the
 Sensitivity Analysis tab asks 25 measures which of them move the thermal conductivity (preset "Sensitivity · alumina
-in epoxy", about 13 min for the study with the thermal conductivity on the tetrahedral FEM and 10-40 s for the analysis).
+in epoxy", about 8 min for the study with the thermal conductivity on the tetrahedral FEM and 10-40 s for the analysis).
 
 | Input | Consensus | Sobol S₁ / S_T | Pearson r | PRCC |
 |---|---|---|---|---|
@@ -796,8 +815,8 @@ reference values. A selection:
 | Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy | Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% | [1] | 5.08 / 6.01 / 7.94 / 12.09 GPa | FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.83 / 7.62 / 10.68 / 16.16 (+14.7 %, +26.7 %, +34.6 %, +33.7 %); 48³ |
 | Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%) | Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% | [2] | 7.4 / 31.9 / 145.0 | friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9 |
 | Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), 8.85 ppm/K (+8 %, voxel elements); FEM 9.23 ppm/K (+12 %) |
-| mmWave substrate · PTFE + fused silica 60 wt% | Permittivity of PTFE with 60 wt% silica | [5] | Dk 2.9 | Dk 3.01 (+3.8 %) |
-| Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 8.52 (+14 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.12, −32 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset) |
+| mmWave substrate · PTFE + fused silica 60 wt% | Permittivity of PTFE with 60 wt% silica | [5] | Dk 2.9 | Dk 3.02 (+4.3 %) |
+| Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset) |
 
 Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the default friction 0.25 with it; that evaluation kept only μ1 of the contact term of their eq. (8). Against the law as printed no single friction coefficient follows it over the three loadings (guide 13.3); the default is still 0.25 - fit it to a measured viscosity where there is one.
 
@@ -821,8 +840,8 @@ Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the 
 | Benchmark · two layers: series and parallel (exact) | Two equal layers, across and along (k, ε_r) | exact | k 0.39735 / 15.1; ε 5.57956 / 6.85 | k 0.39735 / 15.1; ε 5.57956 / 6.85 (exact) |
 | Benchmark · Poiseuille: a straight cylindrical pore (flow, tortuosity, acoustic lengths) | Straight cylindrical pore, r 16 µm: permeability, tortuosity, Λ, Λ′ | [13] | K φr²/8 = 4.060e-12 m²; τ 1; Λ = Λ′ = 16 µm | K 3.914e-12 (-3.60 %); τ 1.0000; Λ 15.85, Λ′ 15.85 µm |
 | Benchmark · Maxwell: moisture diffusion around impermeable spheres | Moisture diffusivity around impermeable spheres (5 vol%) | [14] | D*/D_m = 2/(2+φ) = 0.9756 | 0.9726 (-0.31 %) |
-| PCB thermal vias · FR-4 with Cu-plated vias | Conductivity through and along a laminate with straight Cu vias | exact | parallel paths 8.9518 W/m·K; in the plane 0.8456 (Maxwell, parallel cylinders) | 8.9517 (−0.001 %); 0.8452 (−0.05 %) |
-| Die-attach solder · SAC305 with 15 % voids | Conductivity of solder with 15 % insulating voids | [14] | below 2(1 − φ)/(2 + φ) = 79.1 % of the dense value (Maxwell's bound for insulating spheres) | 76.9 % |
+| PCB thermal vias · FR-4 with Cu-plated vias | Conductivity through and along a laminate with straight Cu vias | exact | parallel paths 9.0555 W/m·K; in the plane 0.8461 (Maxwell, parallel cylinders) | 9.0554 (−0.002 %); 0.8461 (+0.007 %) |
+| Die-attach solder · SAC305 with 15 % voids | Conductivity of solder with 15 % insulating voids | [14] | 2(1 − φ)/(2 + φ) = 79.1 % of the dense value (Maxwell's bound for insulating spheres) | 79.1 % (FEM; +0.03 %) |
 
 *In the self-test only* (a test function, a two-layer strip, a single plate, a second code): Maximum packing of bidisperse spheres (the φ_m of the viscosity models) [15] - within 0.011; Sobol indices of the Ishigami function (DOE sensitivity) [16] - passed; Curvature of a bimetal strip (thermal stress and warpage) [17] - −20.002 1/m; Exact two-phase relation between stiffness and expansion (Levin, 1967; no DOI) - 5×10⁻⁷; Moisture uptake of a plate (Crank's series) - within 2×10⁻³; A homogeneous slab in openEMS against the exact slab transmission - within 0.001 dB; The tetrahedral FEM against FEniCSx (DOLFINx 0.11) on the same mesh: a second code, not a literature value - the same to 12 digits.
 
@@ -877,14 +896,14 @@ package.
 | CPU | 4 cores | 16 or more cores (solvers and independent solutions run in parallel) |
 | Memory | 16 GB (grids up to about 240³ for conduction and elasticity) | 64 GB or more; 512 GB runs 500³ elasticity |
 | Disk | 2 GB for the installation, plus the runs | SSD |
-| GPU | not required | NVIDIA GPU with CUDA for the particle dynamics |
+| GPU | not required | NVIDIA GPU of compute capability 6.0 or newer (driver 527.41 or later) for the finite volume, FANS and the particle dynamics |
 | Browser | Chrome or Edge (WebGL 2) | same |
 
 The RVE grid limit is 500³ by default and can be changed per server. The planner estimates the peak memory of each
-solver before the run and warns with the estimate instead of refusing. Estimates per voxel: conduction on the FEM
-(the default) about 4.3 kB (128³ ≈ 9 GB), on the voxels about 230 bytes (500³ ≈ 29 GB); elasticity on the FEM (the
-default since 5.13.0) about 10 kB (64³ 2.7 GB, 80³ 5.0 GB measured), with FANS about 300 bytes (240³ measured at 3 GB,
-500³ ≈ 38 GB) and 2.5 kB with PuMA FE; Stokes flow about 2.3 kB.
+solver before the run and warns with the estimate instead of refusing. Estimates per voxel: conduction on the voxels
+(the default) about 230 bytes (500³ ≈ 29 GB), on the FEM about 4.3 kB (128³ ≈ 9 GB); elasticity with FANS (the default)
+about 300 bytes (240³ measured at 3 GB, 500³ ≈ 38 GB), on the FEM about 10 kB (64³ 2.7 GB, 80³ 5.0 GB measured),
+2.5 kB with PuMA FE; Stokes flow about 2.3 kB.
 
 ## Installation
 
@@ -914,10 +933,16 @@ path such as `C:\MPSim` is recommended (see [Common errors](#common-errors)).
 NASA PuMA is distributed on conda-forge as the package `puma`. The PyPI project `pumapy` is an unrelated package and
 must not be installed.
 
+The repository holds the AMReX worker's source (`amr/`), not its executables: installed this way, MPSim solves
+everything on the CPU with its own solvers and the same values. For an NVIDIA GPU, copy `app\bin` from the offline
+package of the same release, or build the worker with `amr/scripts/build_windows.ps1` (its README).
+
 ### On an offline PC
 
 The offline package contains the official Python 3.11.9 runtime from python.org, 78 wheels (320 MB) including NASA
-PuMA, and openEMS. Neither internet access nor conda is required.
+PuMA, openEMS, and the AMReX workers for an NVIDIA GPU and the CPU in `app\bin`. Neither internet access nor conda is
+required; a GPU needs only its driver. (A release whose package would pass GitHub's 2 GiB a file carries the GPU worker
+as `…-gpu-win64.zip`, unzipped into the same folder.)
 
 1. Copy the folder to the offline PC, preferably to a short path such as `C:\MPSim`.
 2. Run **`1_INSTALL_OFFLINE.bat`**. It unpacks the runtime into `python\`, installs the wheels with pinned versions,
@@ -985,16 +1010,19 @@ app/
     solvers/             conduction.py (periodic FV), fans.py and elastic.py (FANS mechanics),
                          viscosity.py (creeping flow), suspension.py (particle dynamics),
                          compress.py (compression of the RVE while its resin flows),
-                         puma_backend.py (NASA PuMA), complex_cond.py and emi.py (EMI), fullwave.py (openEMS)
+                         puma_backend.py (NASA PuMA), complex_cond.py and emi.py (EMI), fullwave.py (openEMS),
+                         amr_fv.py (the AMReX worker: finite volume and FANS on the GPU, its checks and GPU sharing)
     morphology.py, poro.py, percolation.py, grains.py, filtration.py, acoustics.py, streamlines.py
     analytical.py        rigorous bounds and mean-field models
     doe.py, optimise.py, calibrate.py, links.py        studies, surrogate models, calibration, linked inputs
     sensitivity.py       sensitivity analysis of a study: 25 measures, interactions, consensus
     visual.py, tetview.py, report.py   viewer data (voxels, surfaces, finite elements), figures, HTML report
     pipeline.py          one run end to end
-    data/                materials.json (68 materials), presets.json (62 presets)
+    data/                materials.json (68 materials), presets.json (63 presets)
+  bin/                   the AMReX workers (GPU and CPU) and the runtime libraries they load (offline package only)
   web/                   Flask server, job queue, workspace UI (vtk.js)
   run_web.py, run_cli.py, selftest.py
+amr/                     the AMReX worker's source (C++: adaptive finite volume, FANS), its build and install scripts
 docs/images/             the README images (the user guides are attached to the releases)
 tools/                   build_offline.py, check_imports.py, make_download.py
 runtime/, wheels/        Python runtime, openEMS and wheels (offline package only, not in the repository)

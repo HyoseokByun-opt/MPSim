@@ -147,6 +147,273 @@ def t_fe_parallel():
     return f"tables identical; converged k and C(xy) differ by {ek:.0e} and {eC:.0e}"
 
 
+@check("GPU finite volume (5.15.0): the CuPy path takes the CPU's steps - same conductivity and iterations")
+def t_gpu_fv():
+    import os
+    from mpsim.solvers import conduction as CD
+    from mpsim.solvers import gpu_fv as GPU
+    from scipy import ndimage
+    rng = np.random.default_rng(3)
+    lab = ndimage.binary_opening(rng.random((40, 44, 36)) < 0.45).astype(np.uint8)
+    rp = np.array([[0, 0.05], [0.05, 0]])
+    cp = GPU.cupy_or_none()
+    xp = cp if cp is not None else np
+    out = []
+    for d, rpair in ((0, None), (2, None), (2, rp)):
+        ref = CD.solve_direction(lab, [0.2, 30.0], d, rpair=rpair, tol=1e-8)
+        old = os.environ.get("MPSIM_GPU")
+        os.environ["MPSIM_GPU"] = "auto" if cp is not None else "numpy"
+        try:
+            g = CD.solve_direction(lab, [0.2, 30.0], d, rpair=rpair, tol=1e-8)
+        finally:
+            if old is None:
+                os.environ.pop("MPSIM_GPU", None)
+            else:
+                os.environ["MPSIM_GPU"] = old
+        rel = abs(g["k_eff"] - ref["k_eff"]) / abs(ref["k_eff"])
+        expect(g["device"] != "cpu", f"the GPU path was not taken ({g['device']})")
+        expect(rel < 1e-8 and abs(g["iterations"] - ref["iterations"]) <= 1,
+               f"direction {d}: {g['k_eff']:.10g} in {g['iterations']} against {ref['k_eff']:.10g} in {ref['iterations']}")
+        out.append(f"{g['k_eff']:.6g} ({g['iterations']} it, {rel:.0e})")
+    dev = GPU.device_info()
+    return ("on " + (dev["name"] if dev else "NumPy (no NVIDIA GPU here: the CuPy code run on the CPU)") + ": " + "; ".join(out))
+
+
+@check("AMReX finite volume (5.15.0): the adaptive worker gives the built-in FV's column, energy split and fields "
+       "(plain, interface and contact resistances, axis anisotropy, an odd non-cubic grid)")
+def t_amr_fv():
+    from mpsim.solvers import amr_fv as AF
+    from mpsim.solvers import conduction as CD
+    from scipy import ndimage
+    if not AF.available():
+        return "not run: the AMReX worker (app/bin/mpsim_amr_*.exe or MPSIM_AMR_EXE) is not installed here"
+    rng = np.random.default_rng(5)
+    a = ndimage.binary_opening(rng.random((32, 32, 32)) < 0.40)
+    b = ndimage.binary_opening(rng.random((32, 32, 32)) < 0.08) & ~a
+    lab = (a.astype(np.uint8) + 2 * b.astype(np.uint8))
+    cm = np.zeros(lab.shape, np.uint8)
+    for ax in range(3):
+        nb = np.roll(lab, -1, axis=ax)
+        cm |= (((lab == 1) & (nb == 2)) | ((lab == 2) & (nb == 1))).astype(np.uint8) << ax
+    rp = np.array([[0, 0.5, 0.5], [0.5, 0, 0], [0.5, 0, 0]])
+    rc = np.zeros((3, 3))
+    rc[1, 2] = rc[2, 1] = 2.0
+    vals = [0.2, 30.0, 5.0]
+    cases = [("plain", lab, {}), ("R_int", lab, {"rpair": rp}), ("R_c", lab, {"cmask": cm, "rcpair": rc}),
+             ("axes", lab, {"aniso": {"label_axes": {1: (30.0, 30.0, 3.0)}}}),
+             ("21x21x18 grid", np.ascontiguousarray(lab[:21, :21, :18]), {})]
+    out = []
+    for name, g, kw in cases:
+        ref = CD.solve_direction(g, vals, 2, tol=1e-10, flux_h=1e-6, **kw)
+        r = AF.solve_direction(g, vals, 2, tol=1e-10, flux_h=1e-6, h_um=1.0, **kw)
+        rel = np.abs(np.asarray(r["column"]) - ref["column"]).max() / abs(ref["k_eff"])
+        de = np.abs(np.asarray(r["energy_frac"]) - ref["energy_frac"]).max()
+        dq = np.abs(r["q"] - ref["q"]).max() / np.abs(ref["q"]).max()
+        expect(rel < 1e-7 and de < 1e-6 and dq < 1e-5,
+               f"{name}: column {rel:.1e}, energy split {de:.1e}, flux field {dq:.1e}")
+        out.append(f"{name} {r['k_eff']:.6g} ({rel:.0e})")
+    return f"{r['device']}, {len(r['amr']['levels'])} level(s): " + "; ".join(out)
+
+
+@check("Finite-volume solver choice (5.15.0): AMReX on the GPU, the built-in solver on a CPU unless its grid does "
+       "not fit in memory; 'amrex' and 'builtin' force one; a GPU worker is used only after its check")
+def t_fv_choice():
+    from mpsim import pipeline as P
+    from mpsim.solvers import amr_fv as AF
+    if not AF.available():
+        return "not run: the AMReX worker is not installed here"
+    spec = {"options": {"fv_solver": "auto"}}
+    gpu = AF.on_gpu()
+    small, huge = P.fv_amrex(spec, 1000), P.fv_amrex(spec, 10 ** 13)
+    expect(small == gpu and huge, f"auto: small grid {small}, too large a grid {huge}, GPU {gpu}")
+    expect(P.fv_amrex({"options": {"fv_solver": "amrex"}}, 1000), "'amrex' must force AMReX")
+    expect(not P.fv_amrex({"options": {"fv_solver": "builtin"}}, 10 ** 13), "'builtin' must keep the built-in solver")
+    out = [f"GPU {'used' if gpu else 'not used'}" + (f" ({AF.gpu_note()})" if AF.gpu_note() else "")]
+    cpu = AF.APP / "bin" / "mpsim_amr_cpu.exe"
+    if not gpu and cpu.exists():
+        # the check's plumbing on the CPU worker: it solves and compares, then declines (no GPU)
+        ok, why = AF._gpu_checked([str(cpu)])
+        expect(not ok and "did not run on the GPU" in why, f"GPU check on the CPU worker: {ok}, {why}")
+        out.append("GPU check declines a CPU worker")
+    return "; ".join(out)
+
+
+@check("GPU solves side by side (5.15.0): as many as the card's memory holds, at most three; a solve larger than the "
+       "share runs alone; places of ended processes are freed", quick=True)
+def t_gpu_slots():
+    import tempfile
+    import threading
+    from mpsim.solvers import amr_fv as AF
+    old_tmp, old_total = tempfile.tempdir, AF._GPU_TOTAL
+    with tempfile.TemporaryDirectory() as td:
+        tempfile.tempdir = td
+        AF._GPU_TOTAL = 10e9                                   # a 10 GB card: 8 GB for MPSim's solves
+        try:
+            run, peak, lock = [], [0], threading.Lock()
+
+            def solve(gb, hold):
+                with AF._GpuSlot(gb * 1e9):
+                    with lock:
+                        run.append(gb)
+                        peak[0] = max(peak[0], len(run))
+                    time.sleep(hold)
+                    with lock:
+                        run.remove(gb)
+            ts = [threading.Thread(target=solve, args=(3, 0.6)) for _ in range(3)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            expect(peak[0] == 2, f"three 3 GB solves on 8 GB: {peak[0]} side by side (expected 2)")
+            peak[0] = 0
+            ts = [threading.Thread(target=solve, args=(1, 0.5)) for _ in range(5)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            expect(peak[0] == 3, f"five 1 GB solves: {peak[0]} side by side (expected the cap, 3)")
+            peak[0] = 0
+            ts = [threading.Thread(target=solve, args=(20, 0.4)), threading.Thread(target=solve, args=(1, 0.4))]
+            for t in ts:
+                t.start()
+                time.sleep(0.05)
+            for t in ts:
+                t.join()
+            expect(peak[0] == 1, f"a 20 GB solve beside a 1 GB one: {peak[0]} side by side (expected 1)")
+            # a place left by a process that ended is freed
+            import json as _json
+            (AF.Path(td) / "mpsim_amr_gpu_ledger.json").write_text(_json.dumps({"999999999:1:0": 8e9}))
+            t0 = time.time()
+            with AF._GpuSlot(1e9):
+                pass
+            expect(time.time() - t0 < 2, "the place of an ended process was not freed")
+        finally:
+            tempfile.tempdir, AF._GPU_TOTAL = old_tmp, old_total
+    return "3 GB x 3 on 8 GB: 2 at a time; 1 GB x 5: 3 at a time; 20 GB alone; ended process freed"
+
+
+@check("Monte-Carlo moves of a large packing on every core (5.15.0): no overlap made, a film's spheres stay in it, an "
+       "uneven dispersion still settles into its profile, and the packing is the same on any number of threads")
+def t_mc_parallel():
+    import numba
+    from mpsim import generate as GEN
+    from scipy.spatial import cKDTree
+    rng = np.random.default_rng(3)
+    L, r = 40.0, 0.5
+    # spheres on a jittered lattice, none touching: 34^2 x 5 in a film 5.4 thick, or 34^3 in a box
+    def lattice(nz, Wt):
+        g = np.arange(34) * (L / 34) + L / 68
+        zz = (np.arange(nz) * (Wt / nz) + Wt / (2 * nz)) if Wt > 0 else g
+        P = np.stack(np.meshgrid(g, g, zz, indexing="ij"), -1).reshape(-1, 3)
+        return np.ascontiguousarray(P + rng.uniform(-0.05, 0.05, P.shape))
+
+    def overlaps(P, Lz):
+        box = np.array([L, L, Lz])
+        t = cKDTree(np.mod(P, box), boxsize=box)
+        return len(t.query_pairs(2 * r * (1 - 1e-9)))
+    out = []
+    Wt = 5.4
+    P = lattice(5, Wt)
+    R = np.full(len(P), r)
+    rate = GEN.mc_sweeps(P, R, L, 60, 0.1, 11, L, Wt)
+    zin = bool(((P[:, 2] - r) >= -1e-12).all() and ((P[:, 2] + r) <= Wt + 1e-12).all())
+    expect(overlaps(P, 4 * L) == 0 and zin, f"film: {overlaps(P, 4 * L)} overlaps, inside the film {zin}")
+    out.append(f"film {len(P)} spheres: no overlap, all inside (acceptance {rate:.2f})")
+    P0 = lattice(34, 0.0)
+    # an uneven dispersion (the upper half three times as dense) of 8,000 spheres: the drift of the serial moves
+    g = np.arange(20) * (L / 20) + L / 40
+    Q0 = np.ascontiguousarray(np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3))
+    rho = np.ones((1, 1, 2))
+    rho[0, 0, 1] = 3.0
+    up = []
+    for fn in (GEN._mc_sweeps, GEN.mc_sweeps):
+        Q = Q0.copy()
+        fn(Q, np.full(len(Q), r), L, 60, 0.1, 5, L, 0.0, rho, 3.0, 0.1)
+        up.append(float((Q[:, 2] >= L / 2).mean()))
+    expect(overlaps(Q, L) == 0 and up[1] > 0.6 and abs(up[1] - up[0]) < 0.05,
+           f"uneven dispersion: {overlaps(Q, L)} overlaps, upper half {100 * up[1]:.0f} % (serial {100 * up[0]:.0f} %)")
+    out.append(f"uneven 8,000: {100 * up[1]:.0f} % in the denser half (serial {100 * up[0]:.0f} %)")
+    R = np.full(len(P0), r)
+    n0 = numba.get_num_threads()
+    res = []
+    for thr in (n0, max(1, n0 // 3)):
+        numba.set_num_threads(thr)
+        Q = P0.copy()
+        GEN.mc_sweeps(Q, R, L, 20, 0.1, 9, L)
+        res.append(Q)
+    numba.set_num_threads(n0)
+    expect(np.array_equal(res[0], res[1]), "the packing depends on the number of threads")
+    out.append("same on any number of threads")
+    return "; ".join(out)
+
+
+@check("FANS on the AMReX worker (5.15.0): the mean stresses, iterations and stress field of MPSim's FANS, thermal and "
+       "shear loads, a warm start and the B-bar flow form on an odd grid (needs a worker with FFT: the GPU build)")
+def t_fans_worker():
+    from mpsim.solvers import amr_fv as AF
+    from mpsim.solvers import fans as FA
+    if not AF.available():
+        return "not run: the AMReX worker is not installed here"
+    rng = np.random.default_rng(1)
+    lab = (rng.random((16, 16, 16)) < 0.4).astype(np.int32)
+    E, nu, al = [3.0, 150.0], [0.35, 0.2], [60e-6, 5e-6]
+    cpu = FA.FANS(lab, E, nu, al, worker=False)
+    wk = FA.FANS(lab, E, nu, al, worker=True)
+    loads = [(np.zeros(6), 1.0, None), (np.array([0, 0, 0, 0, 0, 0.01]), 0.0, None)]
+    try:
+        rw = AF.fans_batch(wk, loads, 1e-10, 3000, keep_stress=True, keep_disp=True)
+    except AF.WorkerFailed as e:
+        if "no FFT" in str(e) or not AF._is_gpu(AF.executable()):
+            return "not run: this worker has no FANS (MPSim's CPU build; FANS runs on the GPU build)"
+        raise
+    out = []
+    for (Ev, dT, _), r in zip(loads, rw):
+        s0, i0, st0 = cpu.solve(Ev, dT, 1e-10, 3000, keep_stress=True, keep_disp=True)
+        d = float(np.abs(np.asarray(r["sbar"]) - s0).max() / np.abs(s0).max())
+        ds = float(np.abs(r["stress"] - st0).max() / np.abs(st0).max())
+        expect(d < 1e-9 and ds < 1e-9 and r["iterations"] == i0["iterations"],
+               f"load dT={dT}: stress {d:.1e}, field {ds:.1e}, iterations {r['iterations']} / {i0['iterations']}")
+        out.append(f"{'thermal' if dT else 'shear'} {d:.0e} ({r['iterations']} it)")
+    x0 = cpu.last_disp
+    rw2 = AF.fans_batch(wk, [(loads[1][0], 0.0, x0)], 1e-10, 3000)
+    expect(rw2[0]["iterations"] <= 2, f"warm start took {rw2[0]['iterations']} iterations")
+    labv = (rng.random((21, 21, 18)) < 0.3).astype(np.int32)
+    mu = np.array([1.0, 1e4])
+    lam = 1e3 * mu.max() * np.ones(2)
+    v0 = FA.FANS(labv, None, None, None, lam_mu=(lam, mu), bbar=True, worker=False)
+    v1 = FA.FANS(labv, None, None, None, lam_mu=(lam, mu), bbar=True, worker=True)
+    Ea = np.array([-0.5, -0.5, 1.0, 0, 0, 0])
+    a0, ia, _ = v0.solve(Ea, 0.0, 1e-9, 20000)
+    a1 = AF.fans_batch(v1, [(Ea, 0.0, None)], 1e-9, 20000)[0]
+    dv = float(np.abs(np.asarray(a1["sbar"]) - a0).max() / np.abs(a0).max())
+    expect(dv < 1e-9, f"B-bar flow 21x21x18: {dv:.1e}")
+    out.append(f"warm start {rw2[0]['iterations']} it; B-bar flow 21x21x18 {dv:.0e} ({a1['iterations']} it)")
+    return f"{rw[0]['device']}: " + "; ".join(out)
+
+
+@check("Grid for the adaptive solver (5.15.0): from 256 voxels a grid is rounded up to a multiple of 8, from 512 "
+       "to a multiple of 16; smaller grids are kept")
+def t_grid_rounding():
+    from mpsim import rve as R
+    from mpsim import spec as S
+    from mpsim import pipeline as P
+    from mpsim.calibrate import fill_props
+    out = []
+    for L, want in ((40.0, 200), (51.4, 264), (80.2, 408), (104.1, 528)):
+        form = {"name": "t", "matrix": {"material_id": "epoxy"},
+                "phases": [{"material_id": "al2o3", "name": "f", "shape": "sphere", "size": {"d": 20, "unit": "um"},
+                            "dist": {"type": "mono"}, "fraction": {"value": 40, "basis": "vol"}}],
+                "rve": {"auto": False, "L_um": L, "voxel_um": 0.2, "quality": "standard", "auto_enlarge": False},
+                "analyses": {"thermal": True}}
+        spec = S.normalize(fill_props(form))
+        pl = R.plan(P._plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"],
+                                               **P.methods_used(spec)), {"thermal"}, None)
+        expect(pl["N"] == want and abs(pl["L_um"] - want * 0.2) < 1e-9,
+               f"L {L} µm at 0.2 µm: grid {pl['N']} (expected {want})")
+        out.append(f"{L:g} µm -> {pl['N']}")
+    return "; ".join(out)
+
+
 @check("Conduction discretisations: FV and PuMA FE bracket a converged simple-cubic reference; FV the closer")
 def t_fv_fe_reference():
     # One sphere per periodic cell, surface gap 5 % of the cell (45 vol%),
@@ -273,8 +540,9 @@ def t_tetfem():
 
 
 @check("Body-fitted tetrahedral FE in a run: thermal conductivity and permittivity of a filled epoxy (spheres with "
-       "platelets, 50 vol%) with the finite-volume cross-check, fields for the viewer; the thermal conductivity is "
-       "solved on the FEM by default (5.12.0) and keeps an interface resistance on the true surfaces", quick=False)
+       "platelets, 50 vol%) with the finite-volume cross-check, fields for the viewer; the thermal conductivity on the "
+       "FEM (its own choice, thermal_method; the default from 5.12.0 to 5.14.0) keeps an interface resistance on the "
+       "true surfaces", quick=False)
 def t_tetfem_pipeline():
     from mpsim import pipeline as PL
     f = {"name": "tet", "matrix": {"material_id": "epoxy"},
@@ -284,7 +552,7 @@ def t_tetfem_pipeline():
                      "fraction": {"value": 5, "basis": "vol"}}],
          "rve": {"auto": False, "L_um": 12, "voxel_um": 0.25, "auto_enlarge": False, "quality": "standard", "seed": 1},
          "analyses": {"thermal": True, "dielectric": True},
-         "options": {"directions": "z", "cond_method": "tet", "crosscheck": True}}
+         "options": {"directions": "z", "thermal_method": "tet", "cond_method": "tet", "crosscheck": True}}
     d = tempfile.mkdtemp()
     lines = []
     PL.run(f, d, log=lambda *a: lines.append(" ".join(map(str, a))))
@@ -297,20 +565,20 @@ def t_tetfem_pipeline():
     expect(0.2 < kz < fvz and di["stats"][0]["method"] == "tet-fe" and 3.0 < di["diag"][2] < 9.0,
            f"k {kz}, FV {fvz}, eps {di['diag'][2]}")
     expect(any(k.startswith("thermal_z") for k in (r.get("figures") or {})), "no thermal figure")
-    # the default options: thermal on the FEM, an R_int on the split particle-matrix interfaces, which lowers k
+    # thermal on the FEM with nothing else set: an R_int on the split particle-matrix interfaces, which lowers k
     f2 = json.loads(json.dumps(f))
     f2["phases"][0]["r_int"] = 1e-7
     f2["analyses"] = {"thermal": True}
-    f2["options"] = {"directions": "z"}
+    f2["options"] = {"directions": "z", "thermal_method": "tet"}
     d2 = tempfile.mkdtemp()
     PL.run(f2, d2, log=lambda *a: None)
     r2 = json.load(open(os.path.join(d2, "result.json"), encoding="utf-8"))
     th2 = r2["properties"]["thermal"]
     m2, k2 = th2["stats"][0]["method"], th2["diag"][2]
     expect(m2 == "tet-fe-interface" and th2.get("tet_mesh", {}).get("n_iface", 0) > 0 and k2 < kz,
-           f"default options with an interface resistance: {m2}, k {k2} (without {kz}), {th2.get('tet_mesh')}")
+           f"the FEM with an interface resistance: {m2}, k {k2} (without {kz}), {th2.get('tet_mesh')}")
     return (f"k_z {kz:.3f} W/m·K on {th['tet_mesh']['n_tets']:,} tetrahedra ({th['tet_mesh']['n_film_edges']:,} film edges); "
-            f"voxel FV {fvz:.3f}; ε_r {di['diag'][2]:.3f}; default options with R_int 1e-7 on the alumina: {m2}, "
+            f"voxel FV {fvz:.3f}; ε_r {di['diag'][2]:.3f}; the FEM with R_int 1e-7 on the alumina: {m2}, "
             f"k_z {k2:.3f} on {th2['tet_mesh']['n_iface']:,} interface elements")
 
 
@@ -425,7 +693,8 @@ def t_e_contacts_joined():
                  "phases": [{"material_id": "carbonyl_iron", "shape": "sphere", "size": {"d": 3, "unit": "um"},
                              "fraction": {"value": frac, "basis": "vol"}, **({"overlap": True} if ov else {})}],
                  "rve": {"auto": False, "L_um": 15, "voxel_um": 0.4, "auto_enlarge": False, "quality": "fast"},
-                 "analyses": {"electrical": True}, "options": {"directions": "z", "particle_contacts": rule}}
+                 "analyses": {"electrical": True},
+                 "options": {"directions": "z", "cond_method": "tet", "particle_contacts": rule}}
             lines = []
             run = os.path.join(td, tag)
             PL.run(f, run, log=lambda *x: lines.append(" ".join(map(str, x))))
@@ -459,8 +728,11 @@ def _sc8_run(td, tag, cell, rule, mat, an, N, matrix_over=None, cset=None):
          "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": 2 * cell / N, "box": [2 * cell] * 3,
                           "classes": [{"key": meta["phases"][0]["key"], "material_id": mat}]},
          "rve": {"quality": "standard"}, "analyses": {an: True},
+         # the lattice mesh (one node per voxel corner) the 5 % was measured on in 5.13.0: the Auto mesh of 5.15.0
+         # grades this cell to 10 cells across a sphere, where the closed alumina contacts came 6.6 % below touching
          "options": {"directions": "z" if an != "cte" else "xyz", "thermal_method": "tet", "cond_method": "tet",
-                     "elastic_method": "tet", "particle_contacts": rule, **({"contact_set": cset} if cset else {})}}
+                     "elastic_method": "tet", "tet_mesh": "lattice", "particle_contacts": rule,
+                     **({"contact_set": cset} if cset else {})}}
     run = os.path.join(td, tag)
     lines = []
     PL.run(f, run, log=lambda *x: lines.append(" ".join(map(str, x))))
@@ -469,7 +741,7 @@ def _sc8_run(td, tag, cell, rule, mat, an, N, matrix_over=None, cset=None):
 
 
 @check("Contacts between particles for every property on the FEM (5.13.0): spheres drawn 50 nm apart on a 2 x 2 x 2 "
-       "simple cubic cell, all six neighbours taken as contacts, conduct heat (iron; alumina with Every filler) and carry "
+       "simple cubic cell (lattice mesh), all six neighbours taken as contacts, conduct heat (iron; alumina with Every filler) and carry "
        "load (alumina in a soft matrix) within 5 % of the same spheres drawn touching - the drawn gap closed through the "
        "matrix film around the spot as the mesh's own films close it - where without contacts they give a fraction; an "
        "insulating filler by default keeps its arrangement as drawn",
@@ -628,7 +900,7 @@ def t_fem_view():
          "phases": [{"material_id": "al2o3", "name": "Alumina", "shape": "sphere", "size": {"d": 2.5, "unit": "um"},
                      "fraction": {"value": 35, "basis": "vol"}}],
          "rve": {"auto": False, "L_um": 8, "voxel_um": 0.25, "auto_enlarge": False, "quality": "standard", "seed": 2},
-         "analyses": {"thermal": True}, "options": {"directions": "z", "cond_method": "tet"}}
+         "analyses": {"thermal": True}, "options": {"directions": "z", "thermal_method": "tet", "cond_method": "tet"}}
     d = tempfile.mkdtemp()
     PL.run(f, d, log=lambda *a: None)
     vd = os.path.join(d, "view")
@@ -948,8 +1220,8 @@ def t_tetelast_pipeline():
                      "fraction": {"value": 5, "basis": "vol"}}],
          "rve": {"auto": False, "L_um": 10, "voxel_um": 0.3125, "auto_enlarge": False, "quality": "standard", "seed": 1},
          "analyses": {"thermal": True, "cte": True},
-         "options": {"directions": "z", "cond_method": "tet", "elastic_method": "tet", "crosscheck": True,
-                     "tet_mesh": "graded", "tet_refine": 0}}
+         "options": {"directions": "z", "thermal_method": "tet", "cond_method": "tet", "elastic_method": "tet",
+                     "crosscheck": True, "tet_mesh": "graded", "tet_refine": 0}}
     d = tempfile.mkdtemp()
     lines = []
     PL.run(f, d, log=lambda *a: lines.append(" ".join(map(str, a))))
@@ -3943,8 +4215,9 @@ def t_pipeline_film():
                         "fraction": {"value": 30, "basis": "vol"}}],
             "rve": {"auto": False, "L_um": 32, "voxel_um": 1.0, "auto_enlarge": False, "quality": "fast",
                     "film": True, "T_um": 14},
-            # the film finite volume (the thermal conductivity's default is the FEM since 5.12.0, checked below)
-            "analyses": {"thermal": True}, "options": {"directions": "xyz", "thermal_method": "fv"}}
+            # the default: the film finite volume (again since 5.15.0; the FEM, the default from 5.12.0 to 5.14.0,
+            # checked below)
+            "analyses": {"thermal": True}, "options": {"directions": "xyz"}}
     with tempfile.TemporaryDirectory() as d:
         pipeline.run(form, d, log=lambda *a: None)
         with open(os.path.join(d, "result.json"), encoding="utf-8") as fh:
@@ -3958,16 +4231,16 @@ def t_pipeline_film():
     expect(abs(th["derived"]["thickness_mm"] - 0.014) < 1e-9, f"thickness {th['derived']['thickness_mm']}")
     kx, ky, kz = th["diag"]
     expect(0.2 < kz < min(kx, ky) * 1.05, f"k {kx:.4f} {ky:.4f} {kz:.4f}")
-    # the default: the same film on the tetrahedral FEM, plates on its faces, z within 10 % of the finite volume
-    form["options"] = {"directions": "z"}
+    # the same film on the tetrahedral FEM, plates on its faces, z within 10 % of the finite volume
+    form["options"] = {"directions": "z", "thermal_method": "tet"}
     with tempfile.TemporaryDirectory() as d:
         pipeline.run(form, d, log=lambda *a: None)
         with open(os.path.join(d, "result.json"), encoding="utf-8") as fh:
             t2 = json.load(fh)["properties"]["thermal"]
     kz2 = t2["diag"][2]
     expect(str(t2["stats"][0]["method"]).startswith("tet") and abs(kz2 / kz - 1) < 0.10,
-           f"default {t2['stats'][0]['method']} kz {kz2:.4f} against FV {kz:.4f}")
-    return f"32 × 32 × 14: kxx {kx:.4f}, kyy {ky:.4f}, kzz {kz:.4f} W/m·K (FV); kzz {kz2:.4f} on the FEM (default)"
+           f"FEM {t2['stats'][0]['method']} kz {kz2:.4f} against FV {kz:.4f}")
+    return f"32 × 32 × 14: kxx {kx:.4f}, kyy {ky:.4f}, kzz {kz:.4f} W/m·K (FV, the default); kzz {kz2:.4f} on the FEM"
 
 
 @check("Complete pipeline: porous RVE with flow, diffusion, acoustics, radiation, porosimetry and pore network", quick=False)

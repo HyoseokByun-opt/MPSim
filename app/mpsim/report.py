@@ -344,7 +344,10 @@ def write(out_dir, r):
             ci = p["ci95"][i] if p.get("ci95") else None
             fv = (p.get("fv_diag") or [None] * 3)[i]
             rows.append([f"{d}{d}", _fmt(v), ("±" + _fmt(ci)) if ci else "—", _fmt(fv)])
-        rows.append(["<b>isotropic mean</b>", f"<b>{_fmt(p['iso'])}</b>", "", _fmt(p.get("fv_iso"))])
+        solved = [d for d, v in zip("xyz", p["diag"]) if v is not None and v == v]
+        mlab = ("isotropic mean" if len(solved) == 3 else f"along {solved[0]} (one direction solved)" if len(solved) == 1
+                else f"mean of {' and '.join(solved)} (the directions solved)")
+        rows.append([f"<b>{mlab}</b>", f"<b>{_fmt(p['iso'])}</b>", "", _fmt(p.get("fv_iso"))])
         xc_fe = p.get("xc_method") == "fe"
         meth = ((p.get("stats") or [{}])[0] or {}).get("method")
         prim = {"fe": "PuMA FE", "fv": "PuMA FV", "fv-film": "Film FV", "tet-fe": "Body-fitted tetrahedral FE",
@@ -364,12 +367,17 @@ def write(out_dir, r):
                      + (f"extrapolated to fine voxels {_fmt(rs['extrapolated'])}.</p>" if rs.get("extrapolated") is not None
                         else f"not extrapolated: {e(rs.get('extrapolation_note') or 'the change is too large')}.</p>"))
         der = p.get("derived") or {}
-        names = {"resistivity_mK_W": ("Thermal resistivity", "m·K/W"), "area_resistance_mm2K_W": ("Area-specific thermal resistance (isotropic)", "mm²·K/W"),
+        # the layer values of the mean k (of the directions solved) and, when z was solved beside another, of k_z
+        z_row = "area_resistance_z_mm2K_W" in der or "capacitance_z_pF_mm2" in der
+        dg = p.get("diag") or [None] * 3
+        no_y = not (dg[1] is not None and math.isfinite(dg[1]))
+        names = {"resistivity_mK_W": ("Thermal resistivity", "m·K/W"),
+                 "area_resistance_mm2K_W": ("Area-specific thermal resistance (mean k)" if z_row else "Area-specific thermal resistance", "mm²·K/W"),
                  "area_resistance_z_mm2K_W": ("Area-specific thermal resistance (through-plane z)", "mm²·K/W"),
                  "diffusivity_mm2_s": ("Thermal diffusivity", "mm²/s"), "volumetric_heat_capacity_MJ_m3K": ("Volumetric heat capacity", "MJ/m³·K"),
                  "resistivity_ohm_m": ("Electrical resistivity", "Ω·m"), "sheet_resistance_ohm_sq": ("Sheet resistance", "Ω/sq"),
-                 "capacitance_pF_mm2": ("Capacitance per area (isotropic)", "pF/mm²"), "capacitance_z_pF_mm2": ("Capacitance per area (z)", "pF/mm²"),
-                 "anisotropy_inplane_over_z": ("Anisotropy ratio (xx+yy)/2 : zz", "-")}
+                 "capacitance_pF_mm2": ("Capacitance per area (mean)" if z_row else "Capacitance per area", "pF/mm²"), "capacitance_z_pF_mm2": ("Capacitance per area (z)", "pF/mm²"),
+                 "anisotropy_inplane_over_z": ("Anisotropy ratio xx : zz" if no_y else "Anisotropy ratio (xx+yy)/2 : zz", "-")}
         drows = [[names[k][0], _fmt(v, names[k][1])] for k, v in der.items() if k in names]
         if drows:
             P.append(f"<p>Layer-based quantities refer to a thickness of {_fmt(der.get('thickness_mm'))} mm.</p>" + _table(["Derived quantity", "Value"], drows))
@@ -1016,6 +1024,9 @@ def input_html(spec, plan, meta=None, state="queued", created=None):
 def _methods(r):
     """The methods behind this run's numbers, from its own analyses and options."""
     spec = r["spec"]
+    import json as _json
+    props = _json.dumps(r.get("properties") or {}, default=str)
+    on_amrex = "-amrex" in props                         # a finite-volume solve ran on AMReX's adaptive grid
     o = spec.get("options") or {}
     an = set(spec.get("analyses") or [])
     be = r.get("backend") or o.get("backend", "puma")
@@ -1040,8 +1051,16 @@ def _methods(r):
                  "lattice of the voxel corners at the particles' exact surfaces; a film of matrix between two particles "
                  "thinner than a voxel as an interface element of its width), conjugate gradients with "
                  "smoothed-aggregation algebraic multigrid (PyAMG); properties with interface or contact resistances, "
-                 "anisotropic fillers, coated particles, networks or images are solved by the built-in periodic "
-                 "finite volume")
+                 "anisotropic fillers, coated particles, networks or images are solved by the periodic finite "
+                 "volume")
+        elif on_amrex:
+            m = ("the periodic finite volume - one value per voxel, harmonic-mean face conductances (PuMA's "
+                 "finite-volume operator with periodic instead of fixed faces), interface and contact resistances on "
+                 "the voxel faces - solved on the adaptive grid of AMReX (Zhang et al., J. Open Source Softw. 4, 1370 "
+                 "(2019)): cells coarser than a voxel only inside uniform regions, as many levels as the structure and "
+                 "the memory call for (one, the uniform grid, for a dense structure); GMRES preconditioned by an MLMG "
+                 "V-cycle, on the GPU where one is present; the same discretisation and the same values as MPSim's "
+                 "built-in solver")
         else:
             m = ("the built-in periodic finite volume: one value per voxel, harmonic-mean face conductances - PuMA's "
                  "finite-volume operator with periodic instead of fixed faces - solved by conjugate gradients "

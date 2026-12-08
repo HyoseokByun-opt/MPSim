@@ -25,6 +25,7 @@ elastic.py and the rest of the program.
 from __future__ import annotations
 
 import math
+import os
 import time
 
 import numpy as np
@@ -310,16 +311,42 @@ def _xpay(x, b, y):
         fy[t] = fx[t] + b * fy[t]
 
 
+# a grid of at least this many voxels goes to the GPU worker (amr_fv.fans_batch) when one runs there; a smaller one
+# is solved here (the worker's start would cost more than the GPU saves)
+FANS_WORKER_MIN = 40 ** 3
+
+
+def _fans_worker(nvox, want):
+    """amr_fv when this structure's FANS runs on the AMReX worker, else None. want: None (Auto: the GPU worker after
+    its FANS check, for a grid of FANS_WORKER_MIN voxels or more), True (the worker on any device: the self-test and
+    the GPU check), False (here). MPSIM_FANS_GPU=off keeps it here; MPSIM_FANS_WORKER=1 sends it to any worker."""
+    if want is False:
+        return None
+    try:
+        from . import amr_fv as AF
+    except Exception:                                                   # noqa: BLE001
+        return None
+    if want is True or os.environ.get("MPSIM_FANS_WORKER", "").strip() == "1":
+        return AF if AF.available() else None
+    if os.environ.get("MPSIM_FANS_GPU", "auto").strip().lower() == "off" or nvox < FANS_WORKER_MIN:
+        return None
+    try:
+        return AF if AF.fans_on_gpu() else None
+    except Exception:                                                   # noqa: BLE001
+        return None
+
+
 class FANS:
     """Periodic voxel-FE thermo-elasticity of a label map.
 
     E, nu, alpha: per label (alpha in 1/K). Phases with E <= 0 (pores) get
     void_ratio times the smallest positive modulus."""
 
-    def __init__(self, labels, E, nu, alpha=None, void_ratio=1e-4, workers=-1, lam_mu=None, bbar=False):
+    def __init__(self, labels, E, nu, alpha=None, void_ratio=1e-4, workers=-1, lam_mu=None, bbar=False, worker=None):
         """lam_mu: (lambda, mu) per label in place of E and nu (the viscous
         problem: mu the shear viscosity, lambda a large bulk penalty); bbar:
-        B-bar elements (see element)."""
+        B-bar elements (see element). worker: None (Auto), True or False - the
+        solves on the AMReX worker on the GPU (_fans_worker)."""
         if lam_mu is not None:
             lam, mu = (np.asarray(a, float).copy() for a in lam_mu)
             E = mu * (3 * lam + 2 * mu) / (lam + mu)
@@ -366,6 +393,9 @@ class FANS:
         # threads own x-slices; slices of one class share no node
         jj, kk = np.arange(self.shape[1]), np.arange(self.shape[2])
         self.passes = [(a, jj, kk) for a in _classes(self.shape[0])]
+        self.worker = _fans_worker(self.lab.size, worker)
+        self.device = "cpu"
+        self.worker_note = ""
 
     # ------------------------------------------------------------------
     def K(self, u, out=None):
@@ -419,6 +449,15 @@ class FANS:
         problem, such as the previous step of a deforming structure).
         eig: an isotropic eigenstrain per voxel (see rhs); the stresses are
         then C (eps - alpha dT - eig)."""
+        if self.worker is not None:
+            cb = (lambda l, it, res: callback(it, res)) if callback is not None else None
+            r = self.solve_batch([(E_voigt, dT, x0)], tol, maxiter, cb, should_stop, keep_stress, keep_strain,
+                                 keep_disp, eig)
+            if r is not None:
+                r = r[0]
+                self.last_disp = r["disp"]
+                self.last_strain = r["strain"]
+                return r["sbar"], r["info"], r["stress"]
         t0 = time.time()
         b = self.rhs(E_voigt, dT, eig)
         bn = math.sqrt(_dot(b, b))
@@ -482,6 +521,29 @@ class FANS:
         return sbar, info, stress
 
 
+    def solve_batch(self, loads, tol=1e-5, maxiter=5000, callback=None, should_stop=None, keep_stress=False,
+                    keep_strain=False, keep_disp=False, eig=None):
+        """The loads [(E_voigt, dT, x0 or None), ...] on the AMReX worker in one run: a list of {"sbar", "info",
+        "stress", "strain", "disp"}, or None when there is no worker (or it failed: the solves then stay here, and
+        worker_note says why). callback(l, it, res)."""
+        if self.worker is None:
+            return None
+        AF = self.worker
+        try:
+            res = AF.fans_batch(self, loads, tol, maxiter, callback, should_stop, keep_stress, keep_strain, keep_disp,
+                                eig)
+        except InterruptedError:
+            raise
+        except Exception as e:                                          # noqa: BLE001
+            self.worker, self.worker_note = None, f"{type(e).__name__}: {e}"[:300]
+            return None
+        self.device = res[0]["device"] if res else "cpu"
+        return [{"sbar": np.asarray(r["sbar"], float),
+                 "info": {"iterations": int(r["iterations"]), "residual": float(r["residual"]),
+                          "converged": bool(r["converged"]), "seconds": float(r["seconds"]), "device": r["device"]},
+                 "stress": r["stress"], "strain": r["strain"], "disp": r["disp"]} for r in res]
+
+
 def homogenize(labels, E, nu, alpha, tol=1e-5, maxiter=5000, void_ratio=1e-4, workers=-1,
                progress=None, should_stop=None, keep_thermal_stress=False, loads=None, stress_bc="th",
                C_known=None, bbar=False):
@@ -498,6 +560,38 @@ def homogenize(labels, E, nu, alpha, tol=1e-5, maxiter=5000, void_ratio=1e-4, wo
         loads = [x for x in loads if x not in names]
     C = np.array(C_known, float) if C_known is not None else np.zeros((6, 6))
     stats = {}
+    if sol.worker is not None:
+        keep = keep_thermal_stress and stress_bc != "free"
+        todo = [nm for nm in names if nm in loads] + (["th"] if "th" in loads else [])
+        batch = [(np.eye(6)[names.index(nm)] if nm != "th" else np.zeros(6), 0.0 if nm != "th" else 1.0, None)
+                 for nm in todo]
+        cb = (lambda l, it, res: progress(todo[l], it, res)) if progress else None
+        rb = sol.solve_batch(batch, tol, maxiter, cb, should_stop, keep_stress=keep and "th" in todo)
+        if rb is not None:
+            for nm, r in zip(todo, rb):
+                stats[nm] = r["info"]
+                if nm != "th":
+                    C[:, names.index(nm)] = r["sbar"]
+            out = {"C": 0.5 * (C + C.T), "C_raw": C, "stats": stats, "E_used": sol.E_used.tolist(),
+                   "nu_used": sol.nu_used.tolist(), "void_phases": sol.void_phases, "device": sol.device}
+            if "th" in todo:
+                rth = rb[todo.index("th")]
+                out["sigma_th"] = rth["sbar"]
+                out["alpha"] = -np.linalg.solve(out["C"], rth["sbar"])
+                stress = rth["stress"] if keep else None
+                if keep_thermal_stress and stress_bc == "free":
+                    rf = sol.solve_batch([(out["alpha"], 1.0, None)], tol, maxiter,
+                                         (lambda l, it, res: progress("free", it, res)) if progress else None,
+                                         should_stop, keep_stress=True)
+                    if rf is not None:
+                        stats["free"] = rf[0]["info"]
+                        stress = rf[0]["stress"]
+                    else:
+                        _, st, stress = sol.solve(out["alpha"], 1.0, tol, maxiter, None, should_stop, True)
+                        stats["free"] = st
+                out["thermal_stress"] = stress
+            out["asymmetry"] = float(np.abs(C - C.T).max() / max(np.abs(C).max(), 1e-300))
+            return out
     for k, nm in enumerate(names):
         if nm not in loads:
             continue
@@ -510,7 +604,8 @@ def homogenize(labels, E, nu, alpha, tol=1e-5, maxiter=5000, void_ratio=1e-4, wo
         C[:, k] = sbar
         stats[nm] = st
     out = {"C": 0.5 * (C + C.T), "C_raw": C, "stats": stats, "E_used": sol.E_used.tolist(),
-           "nu_used": sol.nu_used.tolist(), "void_phases": sol.void_phases}
+           "nu_used": sol.nu_used.tolist(), "void_phases": sol.void_phases, "device": "cpu",
+           "worker_note": sol.worker_note}
     if "th" in loads:
         cb = (lambda it, res: progress("th", it, res)) if progress else None
         if cb is not None and getattr(progress, "snapshot", None) is not None:

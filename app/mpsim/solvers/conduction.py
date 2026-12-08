@@ -42,6 +42,8 @@ from numba import njit, prange
 from scipy import fft as sfft
 from scipy import ndimage
 
+from . import gpu_fv as GPU
+
 
 # =========================================================================
 # kernels
@@ -609,55 +611,64 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     fmin = min(float(k.min()) for k in fpos)
     fmax = max(float(k.max()) for k in fpos)
     k0 = math.sqrt(fmin * fmax)
-    M = FFTPreconditioner(shape, k0, workers=workers,
-                          zbc="neumann" if film else "periodic")
+    # the conjugate gradients on an NVIDIA GPU when there is one (gpu_fv.py: the same steps with CuPy); the cross
+    # terms of turned anisotropic particles and a film's faces stay on the CPU
+    gp = None if (film or aid is not None) else GPU.usable(shape)
+    if gp is not None:
+        snap = getattr(callback, "snapshot", None)
+        u, it, res, converged, history, secs = GPU.cg_periodic(kf, b, k0, tol, maxiter, gp, callback=callback,
+                                                               should_stop=should_stop, snap=snap)
+        t0 = time.time() - secs
+    else:
+        M = FFTPreconditioner(shape, k0, workers=workers,
+                              zbc="neumann" if film else "periodic")
 
-    u = np.zeros(shape)
-    r = b.copy()
-    z = M(r)
-    z -= z.mean()
-    p = z.copy()
-    Ap = np.empty(shape)
-    rz = float(np.vdot(r, z))
-    bnorm = float(np.linalg.norm(b)) or 1.0
-    t0 = time.time()
-    it, res = 0, 0.0
-    converged = bnorm == 1.0 and float(np.linalg.norm(b)) == 0.0
-    history = []
-    snap = getattr(callback, "snapshot", None)          # the live view (mpsim/live.py)
-    ncell = float(u.size)
-    if not converged:
-        for it in range(1, maxiter + 1):
-            _apply(p, kf[0], kf[1], kf[2], Ap)
-            if aid is not None:
-                _cross_flux(p, aid, koff, direction, 0.0, Fx)
-                _cross_gather(Fx, Ap, 1.0)
-            # the mean of Ap is taken out (the periodic problem fixes it) in
-            # the same passes: p.(Ap - m) = p.Ap - m sum(p)
-            s_ap, s_pap, s_p = _sums3(Ap, p)
-            m_ap = s_ap / ncell
-            pAp = s_pap - m_ap * s_p
-            if pAp <= 0:
-                break
-            alpha = rz / pAp
-            res = math.sqrt(max(_cg_step(u, r, p, Ap, alpha, m_ap), 0.0)) / bnorm
-            if it % 5 == 0 or it == 1:
-                history.append((it, res))
-            if res < tol:
-                converged = True
-                break
-            if callback is not None and it % 10 == 0:
-                callback(it, res)
-                if snap is not None:
-                    snap(u, it, res)
-            if should_stop is not None and it % 25 == 0 and should_stop():
-                raise InterruptedError
-            z = M(r)
-            s_z, s_rz, s_r = _sums3(z, r)
-            m_z = s_z / ncell
-            rz_new = s_rz - m_z * s_r
-            _cg_direction(p, z, m_z, rz_new / rz)
-            rz = rz_new
+        u = np.zeros(shape)
+        r = b.copy()
+        z = M(r)
+        z -= z.mean()
+        p = z.copy()
+        Ap = np.empty(shape)
+        rz = float(np.vdot(r, z))
+        bnorm = float(np.linalg.norm(b)) or 1.0
+        t0 = time.time()
+        it, res = 0, 0.0
+        converged = bnorm == 1.0 and float(np.linalg.norm(b)) == 0.0
+        history = []
+        snap = getattr(callback, "snapshot", None)          # the live view (mpsim/live.py)
+        ncell = float(u.size)
+        if not converged:
+            for it in range(1, maxiter + 1):
+                _apply(p, kf[0], kf[1], kf[2], Ap)
+                if aid is not None:
+                    _cross_flux(p, aid, koff, direction, 0.0, Fx)
+                    _cross_gather(Fx, Ap, 1.0)
+                # the mean of Ap is taken out (the periodic problem fixes it) in
+                # the same passes: p.(Ap - m) = p.Ap - m sum(p)
+                s_ap, s_pap, s_p = _sums3(Ap, p)
+                m_ap = s_ap / ncell
+                pAp = s_pap - m_ap * s_p
+                if pAp <= 0:
+                    break
+                alpha = rz / pAp
+                res = math.sqrt(max(_cg_step(u, r, p, Ap, alpha, m_ap), 0.0)) / bnorm
+                if it % 5 == 0 or it == 1:
+                    history.append((it, res))
+                if res < tol:
+                    converged = True
+                    break
+                if callback is not None and it % 10 == 0:
+                    callback(it, res)
+                    if snap is not None:
+                        snap(u, it, res)
+                if should_stop is not None and it % 25 == 0 and should_stop():
+                    raise InterruptedError
+                z = M(r)
+                s_z, s_rz, s_r = _sums3(z, r)
+                m_z = s_z / ncell
+                rz_new = s_rz - m_z * s_r
+                _cg_direction(p, z, m_z, rz_new / rz)
+                rz = rz_new
     u -= u.mean()
     if snap is not None:
         snap(u, it, res, True)
@@ -700,6 +711,7 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
         "hill_mandel_gap": float(energy_gap),
         "iterations": it, "residual": res, "converged": bool(converged),
         "seconds": time.time() - t0, "history": history,
+        "device": ("cpu" if gp is None else "gpu" if gp is not np else "gpu-path on numpy"),
         "u": u, "q": q,
     }
 

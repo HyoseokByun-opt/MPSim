@@ -503,7 +503,17 @@ class Compress:
         prev = getattr(self, "_prev", {})
         if prev and getattr(self, "_prev_shape", None) != self.shape:
             prev = {k: self._resample(v) for k, v in prev.items()}
+        # on the GPU worker the load cases of a step are solved in one run (fans.FANS.solve_batch)
+        keys = list(cases)
+        rb = sol.solve_batch([(cases[k], 0.0, prev.get(k)) for k in keys], self.tol, 20000, None, self.should_stop,
+                             keep_disp=True) if sol.worker is not None else None
+        if rb is not None:
+            for k, r in zip(keys, rb):
+                S[k], U[k] = r["sbar"][:3], r["disp"]
+                its += r["info"]["iterations"]
         for k, E in cases.items():
+            if k in S:
+                continue
             # the previous step's solution of the same load case is a close
             # first guess (the structure moved little)
             sbar, st, _ = sol.solve(E, 0.0, self.tol, 20000, None, self.should_stop, keep_disp=True, x0=prev.get(k))
@@ -569,7 +579,7 @@ class Compress:
         stress[:3] -= np.float32(P)
         mean_s = stress.reshape(6, -1).mean(axis=1).astype(float)
         return {"e": e, "x": x, "eps": eps, "div": div, "stress": stress, "sigma": mean_s, "iterations": its,
-                "P": P}
+                "P": P, "device": sol.device}
 
     def _resample(self, v):
         """A nodal field of the previous grid on the current one: the box was
@@ -723,7 +733,8 @@ class Compress:
             self.log(f"    step {step}{'' if self.cure is not None else '/' + str(self.n_steps)}: compression {100 * comp:.1f} %, box "
                      + " × ".join(f"{v:.3g}" for v in self.L) + f" µm, σzz {flow['sigma'][2]:.4g} Pa, "
                      f"lateral strain rates {flow['e'][0] / max(self.rate, 1e-300):+.3f} / {flow['e'][1] / max(self.rate, 1e-300):+.3f}, "
-                     f"{flow['iterations']} iterations" + cure_txt)
+                     f"{flow['iterations']} iterations" + (" on the GPU" if flow.get("device") == "gpu" else "")
+                     + cure_txt)
             if self.cure is None:
                 if step == self.n_steps:
                     break

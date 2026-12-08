@@ -47,6 +47,7 @@ from . import materials as M
 from . import mechtest as MT
 from . import visual as V
 from .solvers import complex_cond as CC
+from .solvers import amr_fv as AF
 from .solvers import conduction as CD
 from .solvers import tetelast as TE
 from .solvers import tetfem as TF
@@ -578,8 +579,11 @@ def press_structure(spec, plan, gen_labels, ginfo, log, event, prog, should_stop
         + (f"; pores {100 * float(np.mean(pore[base])):.1f} vol%" if pore.any() else ""))
 
     def cb(step, n, c, szz):
-        event("stage", name=name, detail=f"{detail} · step {step} of {n}, compression {100 * c:.1f} %",
-              progress=prog.sub(0.2 + 0.8 * min(step / max(n, 1), 0.999)))
+        # the steps are refined where the stress rises (a curing resin near its gel point), so a run can take more
+        # than the n planned: the count then goes on without "of n", and the progress follows the compression
+        cnt = f"step {step} of {n}" if step <= n else f"step {step} (steps refined as the stress rises)"
+        event("stage", name=name, detail=f"{detail} · {cnt}, compression {100 * c:.1f} %",
+              progress=prog.sub(0.2 + 0.8 * min(c / max(comp, 1e-9), 0.999)))
     cure, cure_info = (press_cure(spec, base, mu, log) if rv.get("press_cure") else (None, None))
     if rv.get("press_cure") and cure is None:
         log(f"  (the compression runs without cure: {cure_info})")
@@ -962,12 +966,18 @@ def contact_network(spec, geo, mesh, labels, log):
     # less densely than spheres of their volume and form their network at lower contents (silver flakes 20 vol%
     # had gone without contacts with the spheres' 0.64)
     phi_m, phi_m_how = 0.637, "equal spheres"
+    # the phases that form the network: the conductive fillers alone (contact_set "conductive"), every solid one
+    # otherwise - a blend's other fillers neither enter phi nor phi_m (5.14.0 took them into phi_m: 1 vol% of
+    # copper fibres in alumina grains had the blend's 0.74 for the fibres' own 0.43, and its jamming ran 9 min of a
+    # 6-min run whose solves took 30 s)
+    net_q = {q for q in lab_of_phase if not spec["phases"][q].get("void") and (cset == "all" or cond_l[lab_of_phase[q]])}
+    net_phases = [ph for q, ph in enumerate(spec["phases"]) if q in net_q]
     try:
-        sd = sphere_distribution(spec["phases"])
+        sd = sphere_distribution(net_phases)
         if sd is not None:
             phi_m, phi_m_how = float(VI.rcp_farr_groot(*sd)), "random close packing of the spheres (Farr-Groot)"
         else:
-            sol = [p for p in spec["phases"] if not p.get("void") and p["shape"] not in G.NON_PARTICLE]
+            sol = [p for p in net_phases if not p.get("void") and p["shape"] not in G.NON_PARTICLE]
             phi_m = float(GEN.jamming_fraction(sol)[0])
             phi_m_how = "jammed packing of these particles"
     except Exception as e:                                               # noqa: BLE001
@@ -1408,8 +1418,8 @@ def _moisture_solve(labels, table, spec, h_um, vf_labels, prog, log, event, shou
             event("solver", name=f"Moisture {d}", it=it, res=res, target=opts["tol"], progress=None)
         r = (pre or {}).get(("moisture", d))
         if r is None:
-            r = CD.solve_direction(labels, v_used, di, tol=opts["tol"], callback=cb, should_stop=should_stop,
-                                   flux_h=(h_um * 1e-6) if keep else None, film=film)
+            r = _fv(spec, labels, v_used, di, h_um, log=log, tol=opts["tol"], callback=cb, should_stop=should_stop,
+                    flux_h=(h_um * 1e-6) if keep else None, film=film)
         Pd[di] = float(r["column"][di]) * P.max()
         stats.append({"direction": d, "policy": policy, **{k: r.get(k) for k in ("iterations", "residual",
                                                                                "converged", "seconds")}})
@@ -1423,8 +1433,10 @@ def _moisture_solve(labels, table, spec, h_um, vf_labels, prog, log, event, shou
                 shp[di] = n
                 act = ((np.arange(n) + 0.5) / n).reshape(shp) + u / n
             act = np.where(cs[labels] > 0, act, np.nan)
+            # the activity is continuous across an interface and undefined inside a filler that takes up no water:
+            # its surface reads the resin side (in_matrix), else every impermeable particle was drawn grey
             viewer.add_field(f"moist_{d}_a", act, f"Moisture activity c/c_sat ({d.upper()} gradient)", "-",
-                             "Moisture")
+                             "Moisture", in_matrix=True)
             q = r.pop("q", None)
             if q is not None:
                 jm = np.sqrt((q ** 2).sum(-1))
@@ -2709,14 +2721,29 @@ def _viscosity_entry(spec, opts, table, realisations, results_first, mus, checks
                                + ("the best estimate is the particle dynamics, which resolves them" if dem_ok else
                                   "the best estimate is Krieger-Dougherty with the jammed packing fraction")})
     if dem_ok:
-        late = [e_ for s_, e_ in zip(dem["strain"], dem["eta"]) if s_ >= dem.get("settle", 1.0)]
+        st_d, et_d = np.asarray(dem["strain"], float), np.asarray(dem["eta"], float)
+        s_set = float(dem.get("settle", 1.0))
+        late = et_d[st_d >= s_set]
         third = max(1, len(late) // 3)
-        drift = abs(float(np.mean(late[-third:])) - float(np.mean(late[third:2 * third]))) / max(dem["mu_r"], 1e-9)
+        mu_d = max(dem["mu_r"], 1e-9)
+        drift = abs(float(np.mean(late[-third:])) - float(np.mean(late[third:2 * third]))) / mu_d
+        # a trend is told from the noise of the two thirds: contact networks build and break over a strain of about
+        # one, so batches of one strain give the scatter, and a third holds a third of them. A dense compound scatters
+        # by 10-15 % per batch (2026-12-08: 5 runs, 2.9-14.8 %), so a fixed 10 % flagged noise as a trend.
+        span = float(st_d[-1] - s_set) if len(st_d) else 0.0
+        nb = int(span // 1.0)
+        noise = None
+        if nb >= 3:
+            bat = [float(et_d[(st_d >= s_set + k) & (st_d < s_set + k + 1.0)].mean()) for k in range(nb)]
+            noise = 2.0 * math.sqrt(2.0) * float(np.std(bat, ddof=1)) / math.sqrt(max(span / 3.0, 1.0)) / mu_d
+        tgt = max(0.1, noise or 0.0)
         checks.append({"id": "visc_dem_steady", "group": "Viscosity", "label": "Particle dynamics at steady state",
-                       "value": drift, "target": 0.1, "unit": "rel",
-                       "status": "pass" if drift <= 0.1 else "warn",
-                       "note": "Change of the mean viscosity between the middle and the last third of the sheared strain; "
-                               "a larger strain (Simulation tab) settles it further"})
+                       "value": drift, "target": tgt, "unit": "rel",
+                       "status": "pass" if drift <= tgt else "warn",
+                       "note": "Change of the mean viscosity between the middle and the last third of the sheared strain, "
+                               "against 10 % or twice its noise from batches of one strain, whichever is larger"
+                               + (f" ({100 * noise:.0f} %)" if noise else "")
+                               + "; a larger strain (Simulation tab) settles it further"})
         checks.append({"id": "visc_dem_overlap", "group": "Viscosity", "label": "Contact overlap in the particle dynamics",
                        "value": dem["max_overlap"], "target": 0.05, "unit": "radii",
                        "status": "pass" if dem["max_overlap"] <= 0.05 else "warn",
@@ -2943,6 +2970,103 @@ def thermal_values(spec, gas_factor=None):
             if t["props"]["E"] <= 0:
                 k[li] *= gas_factor
     return k
+
+
+FV_BUILTIN_BYTES = 120      # the built-in periodic finite volume per voxel (rve.memory_estimate)
+_GPU_NOTE = [False]
+
+
+def fv_amrex(spec, n_vox=None, log=None):
+    """Whether a periodic finite-volume solve runs on AMReX's adaptive grid (options.fv_solver).
+    "auto" (default): on the GPU whenever the AMReX GPU worker runs there (it is checked once against the built-in
+    solver); without one the built-in solver - the same values (to 1e-9), two to three times as fast on a CPU - unless its
+    uniform grid of n_vox voxels does not fit in the memory free now, when AMReX's adaptive grid takes the solve on
+    the CPU. "amrex": always AMReX's grid; "builtin": never."""
+    mode = spec["options"].get("fv_solver", "auto")
+    if mode == "builtin" or not AF.available():
+        return False
+    if mode == "amrex":
+        return True
+    if AF.on_gpu():
+        return True
+    if AF.gpu_note() and log is not None and not _GPU_NOTE[0]:
+        _GPU_NOTE[0] = True
+        log(f"    the AMReX GPU worker is not used here ({AF.gpu_note()}); the finite volume runs on the CPU")
+    if n_vox is None:
+        return False
+    try:
+        import psutil
+        return n_vox * FV_BUILTIN_BYTES > 0.8 * psutil.virtual_memory().available
+    except Exception:                                                   # noqa: BLE001
+        return False
+
+
+def _fv(spec, labels, vals, di, h_um, log=None, **kw):
+    """conduction.solve_direction, on AMReX's adaptive grid when fv_amrex(spec): the same discretisation; a structure
+    the worker does not take, or a failed worker, goes to the built-in solver with the reason in the log."""
+    if fv_amrex(spec, labels.size, log):
+        try:
+            r = AF.solve_direction(labels, vals, di, h_um=h_um, threads=_threads(), **kw)
+            r["solver"] = "amrex"
+            return r
+        except (AF.NotSupported, AF.WorkerFailed) as e:
+            if log is not None:
+                log(f"    {e} -> built-in periodic finite volume")
+    r = CD.solve_direction(labels, vals, di, **kw)
+    r["solver"] = "built-in"
+    return r
+
+
+def _threads():
+    """The cores this solve may use (the parallel pool gives each task its share)."""
+    try:
+        import numba
+        return int(numba.get_num_threads())
+    except Exception:                                                   # noqa: BLE001
+        return max(1, (os.cpu_count() or 2) - 1)
+
+
+def tet_unsupported(spec):
+    """The reason the body-fitted tetrahedral mesh cannot be made of this case, read from its input (tetfem.supported
+    says it of the generated structure), or None when it can. Coated and hollow particles, sections, compressed
+    structures, images and networks stay on the voxels."""
+    if spec.get("image") is not None:
+        return "a structure from an image has no particle shapes to mesh"
+    if spec["rve"].get("arrangement") == "pressed" or spec.get("matrix_regions"):
+        return "a compressed structure or sections live on their voxels"
+    table = spec["labels"]
+    if any(t["kind"] == "shell" for t in table):
+        return "coated and hollow particles are not meshed yet"
+    if sum(t["kind"] == "matrix" for t in table) > 1:
+        return "sections with a further matrix are not meshed yet"
+    if any(ph["shape"] in ("network", "image") and float(ph.get("vf") or 0) > 0 for ph in spec["phases"]):
+        return "a network phase has no particle shapes to mesh"
+    if spec.get("particles_in") is None and not any(float(ph.get("vf") or 0) > 0 for ph in spec["phases"]):
+        return "there are no particles to mesh"
+    return None
+
+
+def methods_used(spec):
+    """The methods a run will use for the thermal conductivity, the other conduction properties and the elasticity,
+    as the planner's memory estimate needs them (rve.plan's thermal_method, cond_method, elastic_method): what the
+    tetrahedral mesh cannot be made of goes to the finite volume and FANS (_cond_solve, _elastic), anisotropic
+    materials (k_x / k_y / k_z, stacked platelets) take the thermal conductivity to the finite volume with their
+    tensors, and a film's elasticity is FANS. The options alone overstated a hollow-silica case 40-fold (135 GB of
+    FEM it never built) and a BN-stack DOE case by 18 GB."""
+    o = spec["options"]
+    th, co, el = o.get("thermal_method", "tet"), o.get("cond_method", "tet"), o.get("elastic_method", "tet")
+    if tet_unsupported(spec):
+        return {"thermal_method": "fv" if th == "tet" else th, "cond_method": "fv" if co == "tet" else co,
+                "elastic_method": "fans" if el == "tet" else el}
+    if th == "tet":
+        for t in spec["labels"]:
+            ph_ = spec["phases"][t["phase"]] if t["kind"] == "core" and t["phase"] is not None else None
+            if M.k_axes(t["props"]) is not None or (ph_ is not None and int(ph_.get("stack_layers", 1) or 1) > 1):
+                th = "fv"
+                break
+    if el == "tet" and spec["rve"].get("film"):
+        el = "fans"
+    return {"thermal_method": th, "cond_method": co, "elastic_method": el}
 
 
 def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None):
@@ -3203,14 +3327,48 @@ def _tet_build(geo, spec, h_um, log, split=None):
             log(f"    thinnest resin film between particles: {why}")
         kw = dict(nz=geo.get("nz"), log=log, neck=float(o.get("tet_neck", 0.0)), neck_law=law,
                   overlap=o.get("tet_overlap", "separate"), split_phases=set(split or ()), t0_um=t0_um)
-        if o.get("tet_mesh") == "graded":
-            ref = o.get("tet_refine", "auto")
+        res = tet_res(spec)
+        mode, ref = o.get("tet_mesh", "auto"), o.get("tet_refine", "auto")
+        if mode == "auto":
+            # the graded octree where it saves; its finest cell the voxel, so that it is never finer than the
+            # lattice and its surfaces carry res cells across each particle (at most the voxel's resolution)
+            ref = 0
+            try:
+                n_g, n_u = TM.count_cells(geo["N"], h_um, geo["ginfo"], nz=geo.get("nz"), res=res, refine=0,
+                                          contact=int(o.get("tet_contact", 0)), neck=float(o.get("tet_neck", 0.0)),
+                                          neck_law=law)
+                frac = n_g / max(n_u, 1)
+            except Exception as e:                                       # noqa: BLE001
+                n_g, n_u, frac = 0, 0, 1.0
+                log(f"    tetrahedral mesh Auto: the graded cells could not be counted ({e}); the lattice")
+            mode = "graded" if frac < AUTO_GRADED_CELLS else "lattice"
+            if n_u:
+                log(f"    tetrahedral mesh Auto: {mode} - the graded octree has {n_g:,} cells against {n_u:,} voxels "
+                    f"({100 * frac:.0f} %; graded below {100 * AUTO_GRADED_CELLS:.0f} %, where it has a quarter fewer "
+                    f"tetrahedra or better), {res:g} cells across a particle's smallest dimension")
+        if mode == "graded":
             geo[key] = TM.build_mesh(geo["N"], h_um, geo["ginfo"], geo["gen_phases"], mats,
-                                     res=float(o.get("tet_res", 4)), refine=None if ref in (None, "auto") else int(ref),
+                                     res=res, refine=None if ref in (None, "auto") else int(ref),
                                      contact=int(o.get("tet_contact", 0)), **kw)
         else:
             geo[key] = TF.build_mesh(geo["N"], h_um, geo["ginfo"], geo["gen_phases"], mats, **kw)
     return geo[key]
+
+
+# Auto chooses the graded mesh below this share of graded cells to voxels. Measured 2026-12-08 (same voxel, the
+# finest cell the voxel): cells 27 / 46 / 62 % of the voxels gave 57 / 79 / 93 % of the lattice's tetrahedra
+# (15 vol% voids in solder; alumina 50 vol% 3-8 um; silica 50 vol% 12-32 um), at 0.05-0.4 % from its values
+AUTO_GRADED_CELLS = 0.42
+TET_RES_AUTO = {"fast": 6.0, "standard": 10.0, "accurate": 14.0}
+
+
+def tet_res(spec):
+    """Cells across a particle's smallest dimension on the graded mesh: the option, or by the accuracy level (the
+    voxels the level puts across the smallest particle: Fast 6, Standard 10, Accurate 14)."""
+    r = spec["options"].get("tet_res", "auto")
+    if r in (None, "auto"):
+        return TET_RES_AUTO.get(spec["rve"].get("quality", "standard"), 10.0)
+    return float(r)
 
 
 def _tet_info(m):
@@ -3240,19 +3398,19 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
     backend = cond_backend_of(spec, backend, key)
     tet_first = backend.partition("+")[0] == "tet"
     if aniso is not None and not iface:
-        log(f"    {info['title']}: anisotropic materials -> built-in periodic finite volume with their tensors")
+        log(f"    {info['title']}: anisotropic materials -> the periodic finite volume with their tensors")
         backend = "fv"
     elif aniso is not None and tet_first:
-        log(f"    {info['title']}: anisotropic materials -> built-in periodic finite volume with their tensors and "
+        log(f"    {info['title']}: anisotropic materials -> the periodic finite volume with their tensors and "
             f"face resistances (the tetrahedral elements carry isotropic materials)")
         backend = "fv"
     if iface and not (tet_first and key in ("thermal", "electrical")):
         # An interface resistance lives on voxel faces. The finite-volume
         # operator has faces; PuMA's finite elements share nodes across them
-        # and cannot carry it, so these solves use the built-in periodic FV.
+        # and cannot carry it, so these solves use the periodic FV (AMReX's grid or the built-in one).
         # (The tetrahedral elements carry the thermal ones on the true surfaces, and the electrical contact
         # resistance on the contacts of touching particles.)
-        log(f"    {info['title']}: interface resistances set -> built-in periodic finite volume with "
+        log(f"    {info['title']}: interface resistances set -> the periodic finite volume with "
             f"face resistances")
         backend = "fv"
     primary, _, check = backend.partition("+")
@@ -3262,7 +3420,7 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
     if primary == "tet":
         why = "the structure's particles are not at hand" if geo is None else TF.supported(spec, geo["ginfo"], geo["table"])
         if why:
-            log(f"    {info['title']}: the tetrahedral mesh cannot be made ({why}) -> built-in periodic finite volume")
+            log(f"    {info['title']}: the tetrahedral mesh cannot be made ({why}) -> the periodic finite volume")
             primary, check = "fv", ""
         else:
             split = set()
@@ -3337,7 +3495,7 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                 if check == "fv":
                     # an independent periodic FV discretisation of the same RVE
                     try:
-                        xc = CD.solve_direction(labels, v_used, di, tol=1e-8, should_stop=should_stop)
+                        xc = _fv(spec, labels, v_used, di, h_um, log=log, tol=1e-8, should_stop=should_stop)
                         r["crosscheck"], r["crosscheck_method"] = xc["k_eff"], "fv"
                         del xc
                     except InterruptedError:
@@ -3397,10 +3555,10 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                     xq = None
                     if check == "fv":
                         try:
-                            xc = CD.solve_direction(labels, v_used, di, tol=tol, should_stop=should_stop,
-                                                    rpair=rpair, cmask=cmask, rcpair=rcpair,
-                                                    film=bool(spec["rve"].get("film")),
-                                                    flux_h=(h_um * 1e-6) if first and d == dirs[0] else None)
+                            xc = _fv(spec, labels, v_used, di, h_um, log=log, tol=tol, should_stop=should_stop,
+                                     rpair=rpair, cmask=cmask, rcpair=rcpair,
+                                     film=bool(spec["rve"].get("film")),
+                                     flux_h=(h_um * 1e-6) if first and d == dirs[0] else None)
                             r["crosscheck"], r["crosscheck_method"] = xc["k_eff"], "fv"
                             xq = xc.get("q")
                             del xc
@@ -3409,12 +3567,34 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                         except Exception as e:                       # noqa: BLE001
                             log(f"    (the cross-check FV solve failed: {e})")
                 else:
-                    r = CD.solve_direction(labels, v_used, di, tol=tol, rpair=rpair, cmask=cmask, rcpair=rcpair,
-                                           callback=cb_d,
-                                           should_stop=should_stop, flux_h=(h_um * 1e-6) if first else None,
-                                           film=bool(spec["rve"].get("film")), aniso=aniso)
-                    r["method"] = ("fv-film" if spec["rve"].get("film") else "fv-anisotropic" if aniso is not None
-                                   else ("fv-interface" if iface else "fv-periodic"))
+                    r = None
+                    if fv_amrex(spec, labels.size, log):
+                        # the same finite volume on AMReX's adaptive grid (validated open-source solvers; the
+                        # grid coarsens the inside of uniform regions only, every interface stays a voxel)
+                        try:
+                            r = AF.solve_direction(labels, v_used, di, tol=tol, rpair=rpair, cmask=cmask,
+                                                   rcpair=rcpair, callback=cb_d, should_stop=should_stop,
+                                                   flux_h=(h_um * 1e-6) if first else None,
+                                                   film=bool(spec["rve"].get("film")), aniso=aniso, h_um=h_um,
+                                                   threads=_threads())
+                            a_ = r["amr"]
+                            log(f"    {info['title']} {d}: AMReX adaptive grid - {len(a_['levels'])} level(s), "
+                                f"{a_['cells']:,} cells for {int(a_['uniform_cells']):,} voxels"
+                                + (", on the GPU" if r.get("device") == "gpu" else ""))
+                        except (AF.NotSupported, AF.WorkerFailed) as e:
+                            log(f"    {info['title']}: {e} -> built-in periodic finite volume")
+                            r = None
+                    if r is None:
+                        r = CD.solve_direction(labels, v_used, di, tol=tol, rpair=rpair, cmask=cmask, rcpair=rcpair,
+                                               callback=cb_d,
+                                               should_stop=should_stop, flux_h=(h_um * 1e-6) if first else None,
+                                               film=bool(spec["rve"].get("film")), aniso=aniso)
+                        r["solver"] = "built-in"
+                    else:
+                        r["solver"] = "amrex"
+                    r["method"] = (("fv-film" if spec["rve"].get("film") else "fv-anisotropic" if aniso is not None
+                                    else ("fv-interface" if iface else "fv-periodic"))
+                                   + ("-amrex" if r["solver"] == "amrex" else ""))
                 if check == "fe":
                     # PuMA's periodic finite elements on the same RVE, as the check
                     try:
@@ -3457,7 +3637,8 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                       **{k: r.get(k) for k in ("iterations", "residual", "target", "converged", "seconds",
                                                "memory_mb", "method", "crosscheck", "crosscheck_method")}})
         log(f"    {info['title']} {d}: {T[di, di]:.6g} {info['unit']}  "
-            f"({r.get('seconds', 0):.1f} s, {r.get('iterations')} iterations)")
+            f"({r.get('seconds', 0):.1f} s, {r.get('iterations')} iterations"
+            + (", on the GPU" if r.get('device') == 'gpu' else "") + ")")
         if first and viewer is not None and pot is not None:
             st_f = _cond_fields(key, viewer, labels, spec["labels"], vals, pot, flux, d, h_um,
                                 with_vectors=(d == dirs[0]))
@@ -3601,8 +3782,8 @@ def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_rati
             kf = pre[("res:" + key, d)]["k_eff"]
         elif primary in ("fv", "tet") or rpair is not None:
             # (the tetrahedral elements: the voxel solve on the finer grid stands beside them as a second opinion)
-            kf = CD.solve_direction(labels_f, v_used, di, tol=spec["options"]["tol"], rpair=rpair,
-                                    should_stop=should_stop, film=film)["k_eff"]
+            kf = _fv(spec, labels_f, v_used, di, hf, log=log, tol=spec["options"]["tol"], rpair=rpair,
+                     should_stop=should_stop, film=film)["k_eff"]
         else:
             kf = PB.conductivity(labels_f, v_used, d, hf * 1e-6, kind=COND[key]["kind"], tol=spec["options"]["tol"],
                                  should_stop=should_stop, keep_fields=False,
@@ -3760,7 +3941,7 @@ def _cond_fields(key, viewer, labels, table, vals, pot, flux, d, h_um, with_vect
                              low_side="eps_r" if key == "dielectric" else "mu_r")
             stats["enhancement"] = _label_stats(enh, labels, table)
             stats["field_lines"] = _vector_layer(vec_viewer, f"{key}_{d}_E", evec, None, d, h_um,
-                                                 f"{name} field {sym}", "-", grp, f"{key}_{d}_E")
+                                                 f"{name} field", sym, grp, f"{key}_{d}_E")   # the bar: field magnitude [|E|/E₀]
             del evec
     return stats
 
@@ -3802,13 +3983,13 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     threads = threads or max(1, os.cpu_count() or 1)
     dirs = opts["directions"]
     n_vox = int(labels.size)
-    mem_est = R.memory_estimate(labels.shape[0], set(need) | {"thermal"}, nz=labels.shape[2],
-                                elastic=opts.get("elastic_method", "tet"))
+    el_used = methods_used(spec)["elastic_method"]           # FANS where the tetrahedral mesh cannot be made
+    mem_est = R.memory_estimate(labels.shape[0], set(need) | {"thermal"}, nz=labels.shape[2], elastic=el_used)
     # memory of one solve of each kind, GB: rve.memory_estimate per voxel,
     # Stokes from a measurement (PuMA's matrix-free solve held 0.64 GB on an
     # 80^3 RVE, ~1.25 kB per voxel; the planner's 2.3 kB is its upper bound)
     mem_of = {"fv": mem_est.get("conduction", n_vox * 230 / 1e9), "fe": mem_est.get("conduction", n_vox * 230 / 1e9),
-              "elastic": n_vox * R.elastic_bytes(opts.get("elastic_method", "tet")) / 1e9, "stokes": n_vox * 1300 / 1e9,
+              "elastic": n_vox * R.elastic_bytes(el_used) / 1e9, "stokes": n_vox * 1300 / 1e9,
               "tort": n_vox * 230 / 1e9, "emi": n_vox * 2 * 230 / 1e9, "radiation": n_vox * 16 / 1e9}
     for k in ("morph", "perc", "poros", "network", "grains"):
         mem_of[k] = n_vox * 100 / 1e9
@@ -3823,6 +4004,8 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
         t["mem_gb"] = mem_of[kind]
         if first and fn is PAR.cond_task and _LIVE["dir"]:
             t["live_dir"] = _LIVE["dir"]
+        if fn is PAR.cond_task:
+            t["amrex"] = fv_amrex(spec, n_vox, log)   # the finite volume on AMReX's grid, as in _cond_solve
         t["_units"] = units_of[kind] if units is None else units
         tasks.append((fn, t))
     for key in COND:
@@ -4039,7 +4222,13 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
                 else f"{res['what']} {res.get('gkey') or ''}".strip() if kind == "struct" else str(kind))
         sec = (res.get("r", {}).get("worker_seconds") or res.get("r", {}).get("seconds")
                or (res.get("stats") or {}).get("seconds") or 0.0)
-        log(f"      {i}/{n} {what} ({sec:.1f} s)")
+        rr = res.get("r") or {}
+        amr = rr.get("amr") if rr.get("solver") == "amrex" else None
+        how = (f", AMReX {len(amr['levels'])} level(s)" + (" on the GPU" if rr.get("device") == "gpu" else "")
+               if amr else "")
+        log(f"      {i}/{n} {what} ({sec:.1f} s{how})")
+        if res.get("note"):
+            log(f"        {res['note']}")
 
     def progressed(name, it, res, tgt):
         if event is not None:
@@ -4241,7 +4430,10 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
         stats = [dict(st, load=fnames[k]) for k, st in rf["stats"].items()]
         its = [st["iterations"] for st in rf["stats"].values()]
         log(f"    FANS: {len(its)} solves, {min(its)}-{max(its)} iterations each "
-            f"({sum(st['seconds'] for st in rf['stats'].values()):.1f} s)")
+            f"({sum(st['seconds'] for st in rf['stats'].values()):.1f} s"
+            + (", on the GPU (AMReX, cuFFT)" if rf.get("device") == "gpu" else "") + ")")
+        if rf.get("worker_note"):
+            log(f"    (FANS on the GPU worker failed: {rf['worker_note']} - solved on the CPU)")
         fields = None
         if rf.get("thermal_stress") is not None:
             ts = rf.pop("thermal_stress")
@@ -4249,7 +4441,8 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
             del ts
         r = {"C": rf["C"], "alpha": rf["alpha"], "sigma_th": rf["sigma_th"], "asymmetry": rf["asymmetry"],
              "stats": stats, "fields": fields, "void_phases": rf["void_phases"], "E_used": rf["E_used"],
-             "nu_used": rf["nu_used"], "void_ratio": 1e-4, "method": "fans"}
+             "nu_used": rf["nu_used"], "void_ratio": 1e-4, "method": "fans",
+             "device": rf.get("device", "cpu")}
     elif backend in ("puma", "puma_fv") and method == "puma":
         free = spec["options"].get("thermal_bc") == "free"
         r = PB.thermo_elastic(labels, E, nu, al, h_um * 1e-6, tol=tol, progress=cb, should_stop=should_stop,
@@ -4755,7 +4948,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         log("!! NASA PuMA could not be imported; the built-in verification solvers are used instead: "
             + str(PB.unavailable_reason()))
         backend = "builtin"
-    plan = R.plan(_plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), elastic_method=spec["options"]["elastic_method"], thermal_method=spec["options"].get("thermal_method", "tet"), cond_method=spec["options"].get("cond_method", "tet")), need, limits)
+    plan = R.plan(_plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), **methods_used(spec)), need, limits)
     log(f"== {spec['name']}")
     resolve_overlap_share(spec, plan, log)
     if prev is not None:
@@ -4934,8 +5127,11 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 entry["fv_iso"] = float(np.mean(fv_fin))
                 entry["disc_band"] = [min(iso, entry["fv_iso"]), max(iso, entry["fv_iso"])]
             derived = {}
-            if all(np.isfinite(diag)) and diag[2] > 0:
-                derived["anisotropy_inplane_over_z"] = 0.5 * (diag[0] + diag[1]) / diag[2]
+            # z against the plane from the directions solved (a run of x and z has no y: its x stands for the plane)
+            inpl = [float(v) for v in diag[:2] if v is not None and np.isfinite(v)]
+            z_ok = diag[2] is not None and np.isfinite(diag[2]) and diag[2] > 0
+            if inpl and z_ok:
+                derived["anisotropy_inplane_over_z"] = float(np.mean(inpl)) / diag[2]
             if key == "thermal" and wants_thermal_contacts(spec):
                 # R_c of every pair of phases that touch, and how many voxel
                 # faces carry it (the same filler and two different ones)
@@ -4954,7 +5150,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             if key == "thermal" and iso:
                 derived["resistivity_mK_W"] = 1.0 / iso
                 derived["area_resistance_mm2K_W"] = thick_m / iso * 1e6
-                if all(np.isfinite(diag)) and diag[2] > 0:
+                # through the layer: k_z whenever z was solved beside another direction (z alone is the value above)
+                if z_ok and inpl:
                     derived["area_resistance_z_mm2K_W"] = thick_m / diag[2] * 1e6
                 if rho > 0 and cp > 0:
                     derived["diffusivity_mm2_s"] = iso / (rho * 1e3 * cp) * 1e6
@@ -4967,7 +5164,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 derived["sheet_resistance_ohm_sq"] = 1.0 / (iso * thick_m)
             if key == "dielectric" and iso:
                 derived["capacitance_pF_mm2"] = EPS0 * iso / thick_m * 1e12 * 1e-6
-                if all(np.isfinite(diag)):
+                if z_ok and inpl:
                     derived["capacitance_z_pF_mm2"] = EPS0 * diag[2] / thick_m * 1e12 * 1e-6
             derived["thickness_mm"] = opts["thickness_mm"]
             entry["derived"] = derived
@@ -5017,7 +5214,13 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 checks.append({"id": "cte_levin", "group": "Thermo-mechanics", "label": "Levin theorem (exact two-phase relation)",
                                "value": err, "target": 0.01, "unit": "rel",
                                "status": "pass" if err <= 0.01 else ("warn" if err <= 0.05 else "fail"),
-                               "note": "Mutual consistency of the thermal load case and the six mechanical load cases"})
+                               "note": "Mutual consistency of the thermal load case and the six mechanical load cases"
+                               + (f"; Levin's α from the computed stiffness: {', '.join(f'{v:.4g}' for v in lev[:3])} ppm/K. "
+                                  "On the tetrahedral FEM a film of matrix thinner than the mesh is a thin layer held between "
+                                  "two stiff faces, without the pull of the faces' own strain across it: a soft matrix "
+                                  "with many films (PTFE with 60 vol% silica: about 3 %) departs from the exact relation "
+                                  "by that much, an epoxy compound by under 1 %"
+                                  if err > 0.01 and el.get("method") == "tet-fe" else "")})
             checks.append({"id": "cte_sym", "group": "Thermo-mechanics", "label": "Symmetry of the stiffness matrix",
                            "value": el["asymmetry"], "target": 1e-3, "unit": "rel",
                            "status": "pass" if el["asymmetry"] <= 1e-3 else "warn", "note": ""})
@@ -6078,7 +6281,9 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
 
         if "permeability" in need:
             wr = CD.wrapping_axes(pore_open)
-            Kt = np.zeros((3, 3))
+            # a direction that is not solved stays unknown (NaN, shown as "-"), not 0: a zero read as an
+            # impermeable direction and pulled the mean permeability down by the unsolved directions
+            Kt = np.full((3, 3), np.nan)
             flow_stats = {}
             u_filt = None
             for d in dirs:
@@ -6680,7 +6885,8 @@ def headline_numbers(props, comp):
         out.append({"key": "mu_c", "label": f"Compound viscosity at {props['viscosity']['gd_ref']:g} 1/s",
                     "value": props["viscosity"]["mu_compound_ref"], "unit": "Pa·s"})
     if "permeability" in props:
-        out.append({"key": "K", "label": "Permeability", "value": float(np.mean(props["permeability"]["diag"])), "unit": "m²",
+        kd = [float(x) for x in props["permeability"]["diag"] if x is not None and np.isfinite(x)]
+        out.append({"key": "K", "label": "Permeability", "value": float(np.mean(kd)) if kd else None, "unit": "m²",
                     "diag": list(props["permeability"]["diag"])})
     if "tortuosity" in props and props["tortuosity"].get("mean_tortuosity"):
         out.append({"key": "tau", "label": "Tortuosity factor", "value": props["tortuosity"]["mean_tortuosity"], "unit": "-"})

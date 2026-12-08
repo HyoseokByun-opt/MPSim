@@ -10,6 +10,7 @@ __pycache__/
 /runtime/
 /wheels/
 /tools/openEMS/
+/app/bin/
 /Download/
 /GitHub/
 /Release/

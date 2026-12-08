@@ -292,11 +292,33 @@ def cond_task(t):
         an = t.get("aniso")
         if an:
             an = dict(an, aid=np.load(an["aid"]) if an.get("aid") else None)
-        r = CD.solve_direction(labels, t["vals"], "xyz".index(t["d"]), tol=t["tol"], rpair=t.get("rpair"),
-                               cmask=cm, rcpair=t.get("rcpair"), callback=rep,
-                               flux_h=t["voxel_m"] if t["fields"] else None, film=bool(t.get("film")), aniso=an)
+        r = None
+        if t.get("amrex"):
+            # the same finite volume on AMReX's adaptive grid (pipeline.fv_amrex); a structure it does not take or
+            # a failed worker goes to the built-in solver, with the reason in the run's log
+            from .solvers import amr_fv as AF
+            try:
+                import numba
+                thr = int(numba.get_num_threads())
+            except Exception:                                         # noqa: BLE001
+                thr = None
+            try:
+                r = AF.solve_direction(labels, t["vals"], "xyz".index(t["d"]), tol=t["tol"], rpair=t.get("rpair"),
+                                       cmask=cm, rcpair=t.get("rcpair"), callback=rep,
+                                       flux_h=t["voxel_m"] if t["fields"] else None, film=bool(t.get("film")),
+                                       aniso=an, h_um=t["voxel_m"] * 1e6, threads=thr)
+                r["solver"] = "amrex"
+            except (AF.NotSupported, AF.WorkerFailed) as e:
+                out["note"] = f"{e} -> built-in periodic finite volume"
+                r = None
+        if r is None:
+            r = CD.solve_direction(labels, t["vals"], "xyz".index(t["d"]), tol=t["tol"], rpair=t.get("rpair"),
+                                   cmask=cm, rcpair=t.get("rcpair"), callback=rep,
+                                   flux_h=t["voxel_m"] if t["fields"] else None, film=bool(t.get("film")), aniso=an)
+            r["solver"] = "built-in"
         r["method"] = ("fv-film" if t.get("film") else "fv-anisotropic" if an else
-                       "fv-interface" if (t.get("rpair") is not None or t.get("rcpair") is not None) else "fv-periodic")
+                       "fv-interface" if (t.get("rpair") is not None or t.get("rcpair") is not None) else
+                       "fv-periodic") + ("-amrex" if r["solver"] == "amrex" else "")
         if check == "fe":
             try:
                 xc = PB.conductivity(labels, t["vals"], t["d"], t["voxel_m"], kind=t["kind"], tol=t["tol"],

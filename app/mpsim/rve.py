@@ -94,6 +94,12 @@ def even_up(n):
     return n + (n % 2)
 
 
+def grid_step(N):
+    """The multiple a grid of N voxels is rounded to so that it halves into AMReX levels: 16 from 512 voxels,
+    8 from 256, none below (a small grid gains little from coarser levels)."""
+    return 16 if N >= 512 else 8 if N >= 256 else 1
+
+
 def _status(value, target, warn_frac=0.7):
     if value >= target * (1 - 1e-9):
         return "pass"
@@ -260,6 +266,18 @@ def plan(phases, rve=None, props=None, limits=None):
             h = h_new
             capped = True
     N = max(N, 8)
+    # ---- a large grid halves into the adaptive solver's levels (5.15.0) ----
+    # AMReX coarsens a grid by halving it; a size with few factors of 2 (e.g. 2 x 131) leaves it one level. From
+    # 256 voxels the grid is rounded up to a multiple of 8, from 512 to a multiple of 16: at most 2.7 % and 2.9 %
+    # more edge length, the RVE only grows, the voxel size is kept. (Under the voxel ceiling it is rounded down.)
+    step = grid_step(N)
+    if N % step:
+        N_new = N + (-N) % step
+        if N_new > budget:
+            N_new = N - N % step
+        notes.append(f"The grid was rounded from {N} to {N_new} voxels along an edge ({N * h:.4g} → {N_new * h:.4g} µm) "
+                     f"so that the adaptive solver can halve it {int(math.log2(step))} times into coarser levels.")
+        N = N_new
     L = N * h
     Nz = max(2, int(round(T_film / h))) if film else N
     T = Nz * h

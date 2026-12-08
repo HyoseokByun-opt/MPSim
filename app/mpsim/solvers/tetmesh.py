@@ -572,6 +572,44 @@ def plan(N, h, ginfo, nz=None, res=4.0, refine=None, max_refine=3, coarsest=None
     return s0, int(refine), int(lmax), lev, w
 
 
+def count_cells(N, h, ginfo, nz=None, res=4.0, refine=None, contact=1, coarsest=None, neck=0.0, neck_law=None):
+    """The cells the graded mesh of this structure would have (its octree after the 2:1 balance), before any
+    tetrahedron is made, and the cells of a uniform mesh of the same finest cell: (graded, uniform). The first steps
+    of build_mesh, a second or two; the mesh Auto (pipeline._tet_build) chooses with it."""
+    film = bool(ginfo.get("film"))
+    nzv = int(nz) if nz is not None else (int(round(ginfo["T_um"] / h)) if film else N)
+    gper = np.array([True, True, not film])
+    per = np.array(gper, np.bool_)
+    parts = ginfo["particles"]
+    planes, nfaces = ginfo["planes"]
+    s0, refine, lmax, lev, w = plan(N, h, ginfo, nz=nz, res=res, refine=refine, coarsest=coarsest)
+    nf = np.array([N << refine, N << refine, nzv << refine], np.int64)
+    if int(nf.max()) >= B:
+        raise ValueError("the graded mesh holds at most 16,384 finest cells along an axis")
+    Lg = np.array([N * h, N * h, nzv * h], float)
+    codes = parts["codes"].astype(np.int64)
+    centers = np.ascontiguousarray(parts["centers"], float)
+    R = np.ascontiguousarray(parts["R"], float)
+    P = np.ascontiguousarray(parts["P"], float)
+    ext = np.zeros((len(codes), 3))
+    _extents(codes, R, P, planes, nfaces, ext)
+    nk, grow = TF.neck_pairs(ginfo, float(neck), Lg, gper, neck_law)
+    ext += grow
+    S = (1 << lmax) * s0
+    nroot = (nf >> lmax).astype(np.int64)
+    ptr = np.zeros(int(nroot.prod()) + 1, np.int64)
+    _root_lists(nroot, S, centers, ext, gper, False, ptr, np.zeros(1, np.int64))
+    cnt = ptr[:-1].copy()
+    ptr[1:] = np.cumsum(cnt)
+    ptr[0] = 0
+    idx = np.zeros(max(int(ptr[-1]), 1), np.int64)
+    fillp = ptr.copy()
+    _root_lists(nroot, S, centers, ext, gper, True, fillp, idx)
+    leaves = _octree(nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev, w, int(contact), ptr, idx, nk, grow)
+    leaves = _balance(leaves, nf, per, lmax)
+    return int(len(leaves)), int(np.prod(nf))
+
+
 def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, delta=TF.DELTA, log=None, res=4.0,
                refine=None, contact=1, coarsest=None, neck=0.0, neck_law=None, overlap="merged", split_phases=None,
                t0_um=None):

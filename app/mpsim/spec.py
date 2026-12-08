@@ -970,7 +970,9 @@ def normalize(form):
         # it came 2-3x closer to converged references than PuMA's finite
         # elements, guide 7.2), "fe" with PuMA's periodic finite elements
         # "tet" (5.9.0): linear finite elements on a tetrahedral mesh that follows the particles' exact surfaces
-        "cond_method": opts.get("cond_method") if opts.get("cond_method") in ("fe", "tet", "fv") else "tet",
+        # the voxel solvers are the default again since 5.15.0 (the FEM from 5.12.0 / 5.13.0 to 5.14.0): the FEM took
+        # several times the time and memory, more than real cases could wait for; it stays one choice away
+        "cond_method": opts.get("cond_method") if opts.get("cond_method") in ("fe", "tet", "fv") else "fv",
         # the contacts between particles on the tetrahedral FEM (5.13.0, solvers/contacts.py) - one network of the
         # structure for every property solved there: "auto" the contacts of a cured composite, Z = Z_max phi / phi_m
         # per particle (Bueche 1972, Janzen 1975; the network at Gurland's 1.5); "touching" the pairs the structure
@@ -981,25 +983,31 @@ def normalize(form):
         # uncured resin - the case the model was derived and measured for; the others as drawn (default); "all" every
         # filler (a pressed or sintered powder)
         "contact_set": "all" if opts.get("contact_set") == "all" else "conductive",
-        # the thermal conductivity (5.12.0): "tet" the body-fitted tetrahedral FEM at every content (default) - the
+        # the thermal conductivity (5.12.0): "tet" the body-fitted tetrahedral FEM at every content (default 5.12.0-5.14.0) - the
         # particles' true surfaces, the resin films between touching particles, the interface and contact
         # resistances on the true surfaces; "fv" / "fe" the voxel solvers (cond_method sets the other conduction
         # properties only). What the mesh cannot carry (an image, a network, coated particles, anisotropic
         # particles) is solved on the voxels, and the log says why.
-        "thermal_method": opts.get("thermal_method") if opts.get("thermal_method") in ("tet", "fv", "fe") else "tet",
+        "thermal_method": opts.get("thermal_method") if opts.get("thermal_method") in ("tet", "fv", "fe") else "fv",
         # elasticity and thermal expansion: "fans" voxel finite elements with an
         # FFT-preconditioned CG (default: PuMA's elements, iterations independent
         # of the grid), "puma" PuMA's own solve (MINRES; its isotropic material
         # doubles the shear modulus inside the solve, see solvers/fans.py),
         # "fft" the Moulinec-Suquet spectral scheme
         # "tet" (5.10.0): linear elements on the body-fitted tetrahedral mesh (solvers/tetelast.py)
-        "elastic_method": opts.get("elastic_method") if opts.get("elastic_method") in ("fans", "puma", "fft", "tet") else "tet",
+        "elastic_method": opts.get("elastic_method") if opts.get("elastic_method") in ("fans", "puma", "fft", "tet") else "fans",
         # the body-fitted mesh of the "tet" methods: "lattice" one node per voxel corner everywhere; "graded" an
         # octree whose cells follow the particles' sizes (solvers/tetmesh.py) - cells across the smallest dimension
         # of a particle (tet_res), halvings of the voxel for the finest cell ("auto": as many as the finest
         # particle needs, three at most), further levels where two particles meet (tet_contact)
-        "tet_mesh": "graded" if opts.get("tet_mesh") == "graded" else "lattice",
-        "tet_res": _num(opts.get("tet_res", 4), "cells across a particle (graded mesh)", 2, 16),
+        # "auto" (default, 5.15.0): the graded octree where it has a quarter fewer tetrahedra than the lattice or
+        # better (counted before the mesh is made), the lattice otherwise - with the finest cell the voxel, so it is
+        # never finer than the lattice; tet_res "auto": the cells across a particle of the accuracy level
+        # (Fast 6, Standard 10, Accurate 14 - the voxels the level puts across the smallest particle)
+        "fv_solver": opts.get("fv_solver") if opts.get("fv_solver") in ("auto", "builtin", "amrex") else "auto",
+        "tet_mesh": opts.get("tet_mesh") if opts.get("tet_mesh") in ("graded", "lattice") else "auto",
+        "tet_res": ("auto" if str(opts.get("tet_res", "auto")).strip() in ("", "auto") else
+                    _num(opts.get("tet_res"), "cells across a particle (graded mesh)", 2, 16)),
         "tet_refine": (int(opts["tet_refine"]) if str(opts.get("tet_refine", "auto")).strip() in ("0", "1", "2", "3", "4")
                        else "auto"),
         "tet_contact": int(_num(opts.get("tet_contact", 0), "levels at a contact (graded mesh)", 0, 3)),

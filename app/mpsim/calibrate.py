@@ -586,7 +586,7 @@ def _prepare(job, base, unknowns, out_dir, limits, log, should_stop):
         need = {PROPERTIES[m["property"]].get("key") or "cte"}
         if PROPERTIES[m["property"]]["solver"] == "elastic":
             need = {"cte"}
-        plan = R.plan(PL._plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), elastic_method=spec["options"]["elastic_method"], thermal_method=spec["options"].get("thermal_method", "tet"), cond_method=spec["options"].get("cond_method", "tet")), need,
+        plan = R.plan(PL._plan_phases(spec), dict(spec["rve"], contacts=spec["options"]["contacts"], particle_gap_vox=spec["options"].get("particle_gap_vox"), **PL.methods_used(spec)), need,
                       limits or {})
         film = bool(plan.get("film"))
         plan["skin"] = PL.film_skin(spec, plan) if film else None

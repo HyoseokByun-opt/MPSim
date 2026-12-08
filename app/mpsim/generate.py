@@ -2057,6 +2057,343 @@ def _mc_sweeps(pos, rad, L, n_sweeps, disp0, seed, Lz=0.0, Wt=0.0, rho=None, rho
     return acc_total / max(1, loc_total)
 
 
+# ---- the Monte-Carlo moves of a large packing on every core (5.15.0) -------------------------------------------
+# A class of spheres of 2,000 and more is moved in blocks of the box: the blocks are coloured like a 3D chess board
+# (2 colours along every axis that is split), and the blocks of one colour take their moves at the same time, one
+# thread each. A block is at least 2 r + 3 cells wide (r the class's largest radius, a cell of its grid), so two
+# spheres moving at once in blocks of one colour are never within reach of each other, nor of each other's cells;
+# a move stays in its block (one that would leave it is refused, a symmetric proposal), and the blocks are shifted
+# by a random offset every sweep, so no boundary stays put. The other classes stand still meanwhile. Every block
+# draws its own random numbers from the seed, the sweep and its index, so the result does not depend on the number
+# of threads. The moves are those of _mc_sweeps; their order differs, so a packing is another (equivalent) sample.
+MC_PAR_MIN = 2000           # spheres of one class, at least, for the blocks (below: the serial moves, as before)
+MC_PAR_BLOCKS = 4           # blocks of one colour, at least
+
+
+@njit(cache=True)
+def _mix64(z):
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return z ^ (z >> np.uint64(31))
+
+
+@njit(cache=True)
+def _urand(st):
+    """A uniform number in [0, 1) from the xorshift64* state st[0]."""
+    x = st[0]
+    x ^= x >> np.uint64(12)
+    x ^= x << np.uint64(25)
+    x ^= x >> np.uint64(27)
+    st[0] = x
+    return float((x * np.uint64(0x2545F4914F6CDD1D)) >> np.uint64(11)) * (1.0 / 9007199254740992.0)
+
+
+@njit(cache=True, fastmath=True)
+def _mc_overlaps(i, x, y, z, pos, rad, L, Lz, ng, ncg, nczg, csg, cszg, off, rg, head, nxt):
+    """Whether sphere i at (x, y, z) overlaps another (the cell search of _mc_sweeps)."""
+    half = 0.5 * L
+    halfz = 0.5 * Lz
+    for g in range(ng):
+        nc = ncg[g]
+        ncz = nczg[g]
+        cs = csg[g]
+        csz = cszg[g]
+        cx = int(x / cs) % nc
+        cy = int(y / cs) % nc
+        cz = int(z / csz) % ncz
+        reach = int(math.ceil((rad[i] + rg[g]) / cs))
+        reachz = int(math.ceil((rad[i] + rg[g]) / csz))
+        lx, hx, bx = -reach, reach, cx
+        ly, hy, by = -reach, reach, cy
+        lz, hz, bz = -reachz, reachz, cz
+        if 2 * reach + 1 >= nc:
+            lx, hx, bx = 0, nc - 1, 0
+            ly, hy, by = 0, nc - 1, 0
+        if 2 * reachz + 1 >= ncz:
+            lz, hz, bz = 0, ncz - 1, 0
+        for ox in range(lx, hx + 1):
+            ax = (bx + ox) % nc
+            for oy in range(ly, hy + 1):
+                ay = (by + oy) % nc
+                for oz in range(lz, hz + 1):
+                    az = (bz + oz) % ncz
+                    j = head[off[g] + (ax * nc + ay) * ncz + az]
+                    while j != -1:
+                        if j != i:
+                            dx = pos[j, 0] - x
+                            dy = pos[j, 1] - y
+                            dz = pos[j, 2] - z
+                            if dx > half:
+                                dx -= L
+                            elif dx < -half:
+                                dx += L
+                            if dy > half:
+                                dy -= L
+                            elif dy < -half:
+                                dy += L
+                            if dz > halfz:
+                                dz -= Lz
+                            elif dz < -halfz:
+                                dz += Lz
+                            sr = rad[i] + rad[j]
+                            if dx * dx + dy * dy + dz * dz < sr * sr:
+                                return True
+                        j = nxt[j]
+    return False
+
+
+@njit(cache=True, fastmath=True)
+def _mc_relink(i, x, y, z, pos, grp, ncg, nczg, csg, cszg, off, head, nxt):
+    """Sphere i moved to (x, y, z): its position and its place in its grid's cell lists."""
+    g = grp[i]
+    c_old = off[g] + _cell3(pos[i, 0], pos[i, 1], pos[i, 2], csg[g], ncg[g], cszg[g], nczg[g])
+    c_new = off[g] + _cell3(x, y, z, csg[g], ncg[g], cszg[g], nczg[g])
+    pos[i, 0] = x
+    pos[i, 1] = y
+    pos[i, 2] = z
+    if c_new != c_old:
+        j = head[c_old]
+        if j == i:
+            head[c_old] = nxt[i]
+        else:
+            while j != -1:
+                if nxt[j] == i:
+                    nxt[j] = nxt[i]
+                    break
+                j = nxt[j]
+        nxt[i] = head[c_new]
+        head[c_new] = i
+
+
+@njit(cache=True, fastmath=True)
+def _mc_block_of(x, y, z, sh, B, nb, L, Lz):
+    bx = int(((x - sh[0]) % L) / B[0])
+    by = int(((y - sh[1]) % L) / B[1])
+    bz = int(((z - sh[2]) % Lz) / B[2])
+    if bx >= nb[0]:
+        bx = nb[0] - 1
+    if by >= nb[1]:
+        by = nb[1] - 1
+    if bz >= nb[2]:
+        bz = nb[2] - 1
+    return (bx * nb[1] + by) * nb[2] + bz
+
+
+@njit(cache=True, fastmath=True, parallel=True)
+def _mc_colour(blocks, bstart, blist, pos, rad, grp, L, Lz, Wt, disp, sh, B, nb, seed64, ng, ncg, nczg, csg, cszg,
+               off, rg, head, nxt, rho, rho_max, zr, acc_b, try_b):
+    """One colour of blocks: in each block as many local moves as it holds spheres of the class, at once."""
+    for t in prange(blocks.size):
+        b = blocks[t]
+        st = np.empty(1, np.uint64)
+        st[0] = _mix64(seed64 ^ (np.uint64(b) * np.uint64(0x9E3779B97F4A7C15))) | np.uint64(1)
+        m = bstart[b + 1] - bstart[b]
+        acc = 0
+        for _ in range(m):
+            i = blist[bstart[b] + int(_urand(st) * m)]
+            x = (pos[i, 0] + (_urand(st) - 0.5) * 2.0 * disp) % L
+            y = (pos[i, 1] + (_urand(st) - 0.5) * 2.0 * disp) % L
+            z = pos[i, 2] + (_urand(st) - 0.5) * 2.0 * disp
+            u_rho = _urand(st)
+            if Wt > 0.0:
+                if z - rad[i] < 0.0 or z + rad[i] > Wt:
+                    continue
+            else:
+                z = z % Lz
+            if _mc_block_of(x, y, z, sh, B, nb, L, Lz) != b:
+                continue
+            if _mc_overlaps(i, x, y, z, pos, rad, L, Lz, ng, ncg, nczg, csg, cszg, off, rg, head, nxt):
+                continue
+            if rho_max > 0.0:
+                r_old = _rho_at(rho, pos[i, 0], pos[i, 1], pos[i, 2], L, zr)
+                r_new = _rho_at(rho, x, y, z, L, zr)
+                if r_new < r_old and u_rho * r_old > r_new:
+                    continue
+            _mc_relink(i, x, y, z, pos, grp, ncg, nczg, csg, cszg, off, head, nxt)
+            acc += 1
+        acc_b[t] = acc
+        try_b[t] = m
+
+
+@njit(cache=True, fastmath=True)
+def _mc_setup(pos, rad, L, Lz, n):
+    """The two cell grids of _mc_sweeps: (grp, rg, ncg, nczg, csg, cszg, off, head, nxt, ng)."""
+    rmax = rad.max()
+    r_s = 0.0
+    for i in range(n):
+        if rad[i] * MC_GRID_SPLIT < rmax and rad[i] > r_s:
+            r_s = rad[i]
+    ng = 2 if r_s > 0.0 else 1
+    if ng == 1:
+        r_s = rmax
+    grp = np.zeros(n, np.int64)
+    for i in range(n):
+        if rad[i] > r_s:
+            grp[i] = 1
+    rg = np.array([r_s, rmax])
+    ncg = np.zeros(2, np.int64)
+    nczg = np.zeros(2, np.int64)
+    csg = np.zeros(2)
+    cszg = np.zeros(2)
+    off = np.zeros(3, np.int64)
+    for g in range(ng):
+        c0 = 2.0 * rg[g]
+        if g == 0 and ng == 2:
+            c0 = max(c0, (L * L * Lz / (8.0 * n)) ** (1.0 / 3.0))
+        ncg[g] = max(int(L / c0), 3)
+        csg[g] = L / ncg[g]
+        nczg[g] = max(int(Lz / c0), 3)
+        cszg[g] = Lz / nczg[g]
+        off[g + 1] = off[g] + ncg[g] * ncg[g] * nczg[g]
+    head = -np.ones(off[ng], np.int64)
+    nxt = -np.ones(n, np.int64)
+    for i in range(n):
+        g = grp[i]
+        c = off[g] + _cell3(pos[i, 0], pos[i, 1], pos[i, 2], csg[g], ncg[g], cszg[g], nczg[g])
+        nxt[i] = head[c]
+        head[c] = i
+    return grp, rg, ncg, nczg, csg, cszg, off, head, nxt, ng
+
+
+def _mc_blocks(L, Lz, Wt, rg, cs, csz):
+    """Blocks of a class along x, y, z (even counts, or 1 where an axis is not split) and their sides."""
+    nb = np.ones(3, np.int64)
+    for a, (ext, c) in enumerate(((L, cs), (L, cs), (Lz, csz))):
+        if a == 2 and Wt > 0.0:
+            continue                                     # a film is not split through its thickness
+        n = int(ext / (2.0 * rg + 3.0 * c) * (1.0 - 1e-9))
+        n -= n % 2
+        if n >= 4:
+            nb[a] = n
+    B = np.array([L / nb[0], L / nb[1], Lz / nb[2]])
+    return nb, B
+
+
+def mc_sweeps(pos, rad, L, n_sweeps, disp0, seed, Lz=0.0, Wt=0.0, rho=None, rho_max=0.0, p_jump=0.0):
+    """The Monte-Carlo equilibration of a sphere packing (_mc_sweeps): a class of MC_PAR_MIN spheres or more in
+    blocks on every core, the rest - and every packing with fewer spheres, so its result is unchanged - one move
+    after the other. Returns the acceptance of the local moves."""
+    pos = np.asarray(pos)
+    rad = np.ascontiguousarray(rad, dtype=np.float64)
+    n = pos.shape[0]
+    Lz_ = float(Lz) if Lz > 0.0 else float(L)
+    if rho is None:
+        rho = _RHO1
+    grp, rg, ncg, nczg, csg, cszg, off, head, nxt, ng = _mc_setup(pos, rad, float(L), Lz_, n)
+    par = []
+    for g in range(ng):
+        m = int((grp == g).sum())
+        nb, B = _mc_blocks(float(L), Lz_, float(Wt), float(rg[g]), float(csg[g]), float(cszg[g]))
+        ncol = 2 ** int((nb > 1).sum())
+        if m >= MC_PAR_MIN and int(np.prod(nb)) // max(ncol, 1) >= MC_PAR_BLOCKS:
+            par.append((g, nb, B))
+    if not par:
+        return _mc_sweeps(pos, rad, float(L), n_sweeps, disp0, seed, Lz, Wt, rho, rho_max, p_jump)
+    rng = np.random.default_rng(seed)
+    zr = float(Wt) if Wt > 0.0 else Lz_
+    par_g = {g for g, _, _ in par}
+    serial_idx = np.nonzero(~np.isin(grp, list(par_g)))[0]
+    disp = float(disp0)
+    acc_total = loc_total = 0
+    base = np.uint64(_mix64(np.uint64(seed & 0xFFFFFFFFFFFF)))
+    for s in range(n_sweeps):
+        acc = loc = 0
+        for g, nb, B in par:
+            members = np.nonzero(grp == g)[0]
+            sh = np.where(nb > 1, rng.random(3) * B, 0.0)
+            bid = _mc_block_ids(pos, members, sh, B, nb, float(L), Lz_)
+            order = np.argsort(bid, kind="stable")
+            blist = members[order]
+            nblk = int(np.prod(nb))
+            bstart = np.zeros(nblk + 1, np.int64)
+            np.add.at(bstart, bid + 1, 1)
+            bstart = np.cumsum(bstart)
+            bx, by, bz = np.unravel_index(np.arange(nblk), tuple(nb))
+            colour = (bx % 2) * 4 + (by % 2) * 2 + (bz % 2)
+            for c in range(8):
+                blocks = np.nonzero(colour == c)[0].astype(np.int64)
+                if blocks.size == 0:
+                    continue
+                acc_b = np.zeros(blocks.size, np.int64)
+                try_b = np.zeros(blocks.size, np.int64)
+                seed64 = np.uint64(_mix64(base ^ np.uint64((s * 16 + g * 8 + c) * 0x632BE59BD9B4E019 & 0xFFFFFFFFFFFFFFFF)))
+                _mc_colour(blocks, bstart, blist, pos, rad, grp, float(L), Lz_, float(Wt), disp, sh, B, nb, seed64,
+                           ng, ncg, nczg, csg, cszg, off, rg, head, nxt, rho, float(rho_max), zr, acc_b, try_b)
+                acc += int(acc_b.sum())
+                loc += int(try_b.sum())
+        if serial_idx.size or p_jump > 0.0:
+            a2, l2 = _mc_serial_moves(pos, rad, grp, serial_idx, float(L), Lz_, float(Wt), disp,
+                                      int(rng.integers(1 << 62)), float(p_jump), n, ng, ncg, nczg, csg, cszg, off,
+                                      rg, head, nxt, rho, float(rho_max), zr)
+            acc += a2
+            loc += l2
+        acc_total += acc
+        loc_total += loc
+        if s < n_sweeps // 2 and s % 20 == 19:
+            rate = acc / max(loc, 1)
+            if rate > 0.40:
+                disp *= 1.08
+            elif rate < 0.30:
+                disp *= 0.93
+            disp = min(disp, 0.25 * L)
+            disp = max(disp, 1e-6 * L)
+    return acc_total / max(1, loc_total)
+
+
+@njit(cache=True, parallel=True)
+def _mc_block_ids(pos, members, sh, B, nb, L, Lz):
+    out = np.empty(members.size, np.int64)
+    for t in prange(members.size):
+        i = members[t]
+        out[t] = _mc_block_of(pos[i, 0], pos[i, 1], pos[i, 2], sh, B, nb, L, Lz)
+    return out
+
+
+@njit(cache=True, fastmath=True)
+def _mc_serial_moves(pos, rad, grp, idx, L, Lz, Wt, disp, seed, p_jump, n, ng, ncg, nczg, csg, cszg, off, rg, head,
+                     nxt, rho, rho_max, zr):
+    """The moves of the classes not in blocks (one after the other), then the jumps across the box (p_jump of
+    every sphere's moves): (accepted local moves, local moves)."""
+    st = np.empty(1, np.uint64)
+    st[0] = _mix64(np.uint64(seed)) | np.uint64(1)
+    acc = 0
+    loc = 0
+    n_jump = int(p_jump * n + _urand(st))
+    for t in range(idx.size + n_jump):
+        jump = t >= idx.size
+        if jump:
+            i = int(_urand(st) * n)
+            x = _urand(st) * L
+            y = _urand(st) * L
+            if Wt > 0.0:
+                z = rad[i] + _urand(st) * max(Wt - 2.0 * rad[i], 0.0)
+            else:
+                z = _urand(st) * Lz
+        else:
+            i = idx[int(_urand(st) * idx.size)]
+            loc += 1
+            x = (pos[i, 0] + (_urand(st) - 0.5) * 2.0 * disp) % L
+            y = (pos[i, 1] + (_urand(st) - 0.5) * 2.0 * disp) % L
+            z = pos[i, 2] + (_urand(st) - 0.5) * 2.0 * disp
+        u_rho = _urand(st)
+        if Wt > 0.0:
+            if z - rad[i] < 0.0 or z + rad[i] > Wt:
+                continue
+        else:
+            z = z % Lz
+        if _mc_overlaps(i, x, y, z, pos, rad, L, Lz, ng, ncg, nczg, csg, cszg, off, rg, head, nxt):
+            continue
+        if rho_max > 0.0:
+            r_old = _rho_at(rho, pos[i, 0], pos[i, 1], pos[i, 2], L, zr)
+            r_new = _rho_at(rho, x, y, z, L, zr)
+            if r_new < r_old and u_rho * r_old > r_new:
+                continue
+        _mc_relink(i, x, y, z, pos, grp, ncg, nczg, csg, cszg, off, head, nxt)
+        if not jump:
+            acc += 1
+    return acc, loc
+
+
 def _wrap(pos, L):
     pos = np.mod(pos, L)
     pos[pos >= L] = 0.0
@@ -2699,7 +3036,7 @@ def mc_compress(pos, d_excl, L, scale, rng, max_iter=MAX_COMPRESS_ITER, log=None
         if rho is not None:
             rho_arr, rho_max = _rho_args(density_weight(rho, phi * scale ** 3, float(np.mean(r)) if rho_blur else 0.0,
                                                         (L, L, Wt if Wt > 0 else Lz), Wt > 0))
-        _mc_sweeps(pos, r, float(L), 20, 0.02 * float(r.min()), int(rng.integers(1 << 30)), Lz, float(Wt),
+        mc_sweeps(pos, r, float(L), 20, 0.02 * float(r.min()), int(rng.integers(1 << 30)), Lz, float(Wt),
                    rho_arr, rho_max, 0.1 if rho is not None else 0.0)
         box = np.array([L, L, Lz])
         # every pair that would touch before full size limits the inflation:
@@ -4745,7 +5082,7 @@ def pack_affine(Ps, ax, cr, L, T, film, rng, log=None, should_stop=None):
     sweeps = int(min(MC_SWEEPS_MAX, max(200, MC_SWEEP_MOVES / n)))
     rho_arr, rho_max = _rho_args(None)
     x = np.ascontiguousarray(x)
-    rate = _mc_sweeps(x, r, float(L), sweeps, 0.05 * float(r.min()), int(rng.integers(1 << 30)), float(Lz_pack),
+    rate = mc_sweeps(x, r, float(L), sweeps, 0.05 * float(r.min()), int(rng.integers(1 << 30)), float(Lz_pack),
                       float(Wt), rho_arr, rho_max, 0.0)
     C = np.empty_like(x)
     other = [k for k in range(3) if k != ax]
@@ -6184,7 +6521,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             if rho is not None:
                 phi_x = float(np.sum(math.pi / 6.0 * d_excl ** 3)) / V
                 rho_arr, rho_max = _rho_args(density_weight(rho, phi_x, 0.5 * float(np.mean(d_excl)), box, film))
-            rate = _mc_sweeps(pos, 0.5 * d_excl, float(L), sweeps, 0.05 * float(d_excl.min()),
+            rate = mc_sweeps(pos, 0.5 * d_excl, float(L), sweeps, 0.05 * float(d_excl.min()),
                               int(rng.integers(1 << 30)), float(Lz_pack), float(Wt), rho_arr, rho_max,
                               0.1 if rho is not None else 0.0)
             log(f"  Monte-Carlo equilibration: {sweeps} sweeps (acceptance {100*rate:.0f} %)")
