@@ -29,7 +29,7 @@
   "description": "Open-source simulator for the effective properties of semiconductor materials computed from their 3D microstructure on voxel representative volume elements (RVEs).",
   "applicationCategory": "ScientificApplication",
   "operatingSystem": "Windows 10, Windows 11",
-  "softwareVersion": "5.14.0",
+  "softwareVersion": "5.15.0",
   "license": "https://opensource.org/licenses/MIT",
   "url": "https://hyoseokbyun-opt.github.io/MPSim/",
   "downloadUrl": "https://github.com/HyoseokByun-opt/MPSim/releases/latest",
@@ -182,7 +182,7 @@
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf">User guide (PDF)</a>
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim">Source code</a>
     </div>
-    <div class="meta"><b>Version 5.14.0</b> · MIT License · Windows 10 / 11 ·
+    <div class="meta"><b>Version 5.15.0</b> · MIT License · Windows 10 / 11 ·
       <a href="https://doi.org/10.5281/zenodo.23120194">DOI 10.5281/zenodo.23120194</a></div>
     <figure class="banner">
       <img src="assets/banner.webp" width="1800" height="1051" fetchpriority="high"
@@ -207,7 +207,8 @@
           as crushed silica by separating axes - none shrunk to clear an overlap (5.14.0). A structure can also be read from a TIFF image (CT, FIB-SEM, segmented labels); its touching particles are separated, and its viscosity is computed from them. A particle list (particles.csv of an earlier run, or a table of spheres) draws a structure again without generating it.</p></div>
         <div class="step"><span class="n">2</span><h3>Solve the physics</h3>
           <p>Validated open-source solvers (periodic finite volumes, FFT-accelerated voxel finite elements, NASA PuMA, PoreSpy and
-          openEMS) compute the effective tensors, which are compared with rigorous bounds.</p></div>
+          openEMS) compute the effective tensors, which are compared with rigorous bounds - on every core, and on any NVIDIA GPU
+          of compute capability 6.0 or newer through AMReX (5.15.0), checked against MPSim's own solvers before it is used.</p></div>
         <div class="step"><span class="n">3</span><h3>Evaluate the fields</h3>
           <p>Interactive 3D and 2D views of every field, animated field lines, publication figures and a single-file HTML report;
           every number states the method that produced it.</p></div>
@@ -222,11 +223,11 @@
         underfills, thermal interface materials, conductive adhesives, dielectrics, EMI absorbers, porous ceramics and filters.</p>
       <div class="grid">
         <div class="card"><span class="tag">Conduction</span><h3>Thermal and electrical</h3>
-          <ul><li>Conductivity tensors, interfacial and contact resistance, electrical contact resistance of pastes</li><li>Finite volume on voxels, or finite elements on a tetrahedral mesh fitted to the particles (the same values as FEniCSx on the same mesh)</li><li>Percolation of conductive fillers</li></ul></div>
+          <ul><li>Conductivity tensors, interfacial and contact resistance, electrical contact resistance of pastes</li><li>Finite volume on voxels (on an NVIDIA GPU through AMReX, with an adaptive grid when a structure exceeds the memory), or finite elements on a tetrahedral mesh fitted to the particles (the same values as FEniCSx on the same mesh)</li><li>Percolation of conductive fillers</li></ul></div>
         <div class="card"><span class="tag">Electromagnetics</span><h3>Dielectric, magnetic, EMI</h3>
           <ul><li>Dk, Df, field enhancement, permeability</li><li>Shielding effectiveness with a full-wave check</li></ul></div>
         <div class="card"><span class="tag">Mechanics</span><h3>Elasticity, CTE and testing</h3>
-          <ul><li>Stiffness, engineering constants, CTE tensor</li><li>Thermal stress; α1 / α2 above Tg</li><li>Tension or compression test by displacement, force or pressure: force-displacement line, stress fields, load at the matrix strength</li></ul></div>
+          <ul><li>Stiffness, engineering constants, CTE tensor (FFT-preconditioned voxel elements, on an NVIDIA GPU through AMReX and cuFFT)</li><li>Thermal stress; α1 / α2 above Tg</li><li>Tension or compression test by displacement, force or pressure: force-displacement line, stress fields, load at the matrix strength</li></ul></div>
         <div class="card"><span class="tag">Rheology</span><h3>Viscosity and flowability</h3>
           <ul><li>Viscosity of uncured compounds, flow curves</li><li>Particle dynamics of the fillers: particle-size effect and shear thinning, on CPU or GPU</li><li>Maximum packing, underfill filling time, settling</li><li>Compression of the RVE in 3D while its resins flow: the strain and von Mises stress of each region, pores that close</li></ul></div>
         <div class="card"><span class="tag">Multiphysics</span><h3>Coupled analyses</h3>
@@ -255,7 +256,8 @@
         same particle dynamics shears a random packing in the resin, and the resulting arrangement is taken as the cured
         microstructure, on which heat conduction, thermal expansion, stiffness, permittivity and moisture uptake are solved
         (60 µm RVE, 240³ voxels). The presets <i>MUF · epoxy + silica 15 + 3 µm 55 vol%</i> and <i>MUF · from flow to the cured
-        part</i> reproduce all results.</p>
+        part</i> reproduce all results (computed with 5.10.2; from 5.15.0 the large packing is equilibrated on every core
+        and drawn as another realisation, within the scatter of one: through the gap 0.595 W/m·K, close pairs 1.8 → 3.9).</p>
       <div class="sheet wide" aria-label="Summary of the properties of the cured compound">
           <div class="tile" style="--c:#1c7ed6"><span class="lab">Flow<i> · before cure</i></span><b>33 Pa·s</b><span class="l">at 10 1/s; relative viscosity 24 ± 3</span><span class="l">filling of a 50 µm × 10 mm gap: 108 min</span><span class="l">maximum packing φm 0.77</span></div>
           <div class="tile" style="--c:#4263eb"><span class="lab">Settling<i> · before gel</i></span><b>2.9 µm</b><span class="l">15 µm silica, 30 min before gelation</span><span class="l">hindered settling at 55 vol%</span><span class="l">41 times slower than an isolated particle</span></div>
@@ -304,8 +306,8 @@
 
       <div class="ex">
         <h3>Thermal conductivity</h3>
-        <p>Steady heat conduction is solved with periodic finite volumes along x, y and z (as computed with 5.10.2; since 5.12.0
-          the thermal conductivity is solved on the tetrahedral FEM by default). The conductivity through the gap,
+        <p>Steady heat conduction is solved with periodic finite volumes along x, y and z (the default; computed with 5.10.2 - the
+          tetrahedral FEM was the default from 5.12.0 to 5.14.0). The conductivity through the gap,
           0.596 W/m·K, is 3.0 times that of the resin, 9.5 % above the Maxwell–Garnett estimate (the lower Hashin–Shtrikman
           bound, 0.544) and well below the Bruggeman estimate (0.685): at a conductivity ratio of 7 the points where particles
           touch carry little of the heat. The shear brings particles into contact and raises the conductivity by 3.5 % through
@@ -382,9 +384,9 @@
       <h2>Finite elements on a mesh fitted to the particles</h2>
       <p class="sub">A voxel solver sees a particle as the voxels it holds: a staircase surface, and a contact wherever two voxels touch.
         The conduction-type properties (5.9.0) and the stiffness and thermal expansion (5.10.0) are solved by finite elements on a
-        tetrahedral mesh that follows the particles' exact surfaces - the default for the thermal conductivity since 5.12.0 and for every
-        other conduction property and the elasticity since 5.13.0, with the contacts between particles taken from their exact shapes.
-        The voxel solvers stay on request and for what the mesh cannot carry.</p>
+        tetrahedral mesh that follows the particles' exact surfaces, with the contacts between particles taken from their exact shapes
+        - the default from 5.12.0 / 5.13.0 to 5.14.0. Since 5.15.0 the voxel solvers are the default again, the mesh taking real
+        cases on fine grids several times the time and memory; it is one choice away, and the presets measured on it choose it.</p>
       <div class="ex">
         <h3>The same compound, on voxels and on the fitted mesh</h3>
         <ul>
@@ -399,7 +401,7 @@
             cured composite - the closest pairs, Z = Z<sub>max</sub> φ / φ<sub>m</sub> per particle (Bueche 1972, Janzen 1975; the network at
             Gurland's 1.5 contacts per particle) - each a spot with Holm's constriction, and the same network carries the heat, the flux
             and the load: silver flakes in an ECA conduct 1.80·10<sup>6</sup> S/m and 13.5 W/m·K in the plane, as Wiedemann–Franz gives
-            for the network; the carbonyl-iron inductor reaches μr 8.52 against the measured 7.5. Non-conductive fillers keep the
+            for the network; the carbonyl-iron inductor reaches μr 8.65 against the measured 7.5. Non-conductive fillers keep the
             arrangement as drawn, as Smith's measured modulus of glass-filled epoxy requires.</li>
           <li>A filler five times finer than another needs no finer grid: with the small spheres 3 voxels across the FEM is within 9 % of
             its value on the finest grid.</li>
@@ -411,7 +413,7 @@
              alt="Heat flux of an alumina and BN compound in 3D: finite volume on the voxels beside finite elements on the tetrahedral mesh fitted to the particles"></figure>
       </div>
       <div class="ex">
-        <h3>Stiffness and thermal expansion on the fitted mesh (5.10.0; the default since 5.13.0)</h3>
+        <h3>Stiffness and thermal expansion on the fitted mesh (5.10.0; a choice beside FANS)</h3>
         <ul>
           <li>The same mesh with displacement elements: the six strains and the thermal load are solved together on all cores; a film
             of resin between two particles is an interface element with the stiffness of a thin layer held between two stiff faces.</li>
@@ -526,7 +528,7 @@
           <a href="https://doi.org/10.3390/polym13111734">doi:10.3390/polym13111734</a>; the Castro–Macosko viscosity rise of a
           neat epoxy from S. K. Romberg et al., <i>ACS Appl. Polym. Mater.</i> <b>6</b>, 4874 (2024),
           <a href="https://doi.org/10.1021/acsapm.4c00607">doi:10.1021/acsapm.4c00607</a>). The axial stress rises from 1 Pa to
-          2.8 kPa as the conversion approaches the gel point; the compound gels at 69 s with the mould closed by 49.9 %
+          2.6 kPa as the conversion approaches the gel point; the compound gels at 69 s with the mould closed by 49.9 %
           (70³ voxels, 230 s).</p>
         <figure class="shot plots"><img src="assets/cure_charts.webp" width="1482" height="885" loading="lazy"
              alt="Conversion, viscosity, compression and temperature against time"></figure>
@@ -598,8 +600,8 @@
         <tr><td>Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy<span class="src">Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% <a href=#bref1>[1]</a></span></td><td>5.08 / 6.01 / 7.94 / 12.09 GPa</td><td>FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.83 / 7.62 / 10.68 / 16.16 (+14.7 %, +26.7 %, +34.6 %, +33.7 %); 48³</td></tr>
         <tr><td>Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%)<span class="src">Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% <a href=#bref2>[2]</a></span></td><td>7.4 / 31.9 / 145.0</td><td>friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9</td></tr>
         <tr><td>Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC)<span class="src">Conductivity and expansion of SiC 63 vol% in Al-Si7Mg <a href=#bref3>[3]</a></span></td><td>178 W/m·K, 8.21 ppm/K</td><td>195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), 8.85 ppm/K (+8 %, voxel elements); FEM 9.23 ppm/K (+12 %)</td></tr>
-        <tr><td>mmWave substrate · PTFE + fused silica 60 wt%<span class="src">Permittivity of PTFE with 60 wt% silica <a href=#bref5>[5]</a></span></td><td>Dk 2.9</td><td>Dk 3.01 (+3.8 %)</td></tr>
-        <tr><td>Package-level power inductor · epoxy + carbonyl iron 54 vol%<span class="src">Permeability of a printed carbonyl-iron core <a href=#bref6>[6]</a></span></td><td>μr 7.5</td><td>μr 8.52 (+14 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.12, −32 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset)</td></tr>
+        <tr><td>mmWave substrate · PTFE + fused silica 60 wt%<span class="src">Permittivity of PTFE with 60 wt% silica <a href=#bref5>[5]</a></span></td><td>Dk 2.9</td><td>Dk 3.02 (+4.3 %)</td></tr>
+        <tr><td>Package-level power inductor · epoxy + carbonyl iron 54 vol%<span class="src">Permeability of a printed carbonyl-iron core <a href=#bref6>[6]</a></span></td><td>μr 7.5</td><td>μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset)</td></tr>
       </table>
       <p class="note">Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the default friction 0.25 with it - an evaluation that kept only μ<sub>1</sub> of the contact term of their eq. (8). Against the law as printed no single friction coefficient follows it over the three loadings; the default is still 0.25.</p>
       <h4>A parameter fitted to a published measurement</h4>
@@ -620,8 +622,8 @@
         <tr><td>Benchmark · two layers: series and parallel (exact)<span class="src">Two equal layers, across and along (k, ε_r) · exact solution</span></td><td>k 0.39735 / 15.1; ε 5.57956 / 6.85</td><td>k 0.39735 / 15.1; ε 5.57956 / 6.85 (exact)</td></tr>
         <tr><td>Benchmark · Poiseuille: a straight cylindrical pore (flow, tortuosity, acoustic lengths)<span class="src">Straight cylindrical pore, r 16 µm: permeability, tortuosity, Λ, Λ′ <a href=#bref13>[13]</a></span></td><td>K φr²/8 = 4.060e-12 m²; τ 1; Λ = Λ′ = 16 µm</td><td>K 3.914e-12 (-3.60 %); τ 1.0000; Λ 15.85, Λ′ 15.85 µm</td></tr>
         <tr><td>Benchmark · Maxwell: moisture diffusion around impermeable spheres<span class="src">Moisture diffusivity around impermeable spheres (5 vol%) <a href=#bref14>[14]</a></span></td><td>D*/D_m = 2/(2+φ) = 0.9756</td><td>0.9726 (-0.31 %)</td></tr>
-        <tr><td>PCB thermal vias · FR-4 with Cu-plated vias<span class="src">Conductivity through and along a laminate with straight Cu vias · exact solution</span></td><td>parallel paths 8.9518 W/m·K; in the plane 0.8456 (Maxwell, parallel cylinders)</td><td>8.9517 (−0.001 %); 0.8452 (−0.05 %)</td></tr>
-        <tr><td>Die-attach solder · SAC305 with 15 % voids<span class="src">Conductivity of solder with 15 % insulating voids <a href=#bref14>[14]</a></span></td><td>below 2(1 − φ)/(2 + φ) = 79.1 % of the dense value (Maxwell's bound for insulating spheres)</td><td>76.9 %</td></tr>
+        <tr><td>PCB thermal vias · FR-4 with Cu-plated vias<span class="src">Conductivity through and along a laminate with straight Cu vias · exact solution</span></td><td>parallel paths 9.0555 W/m·K; in the plane 0.8461 (Maxwell, parallel cylinders)</td><td>9.0554 (−0.002 %); 0.8461 (+0.007 %)</td></tr>
+        <tr><td>Die-attach solder · SAC305 with 15 % voids<span class="src">Conductivity of solder with 15 % insulating voids <a href=#bref14>[14]</a></span></td><td>2(1 − φ)/(2 + φ) = 79.1 % of the dense value (Maxwell's bound for insulating spheres)</td><td>79.1 % (FEM; +0.03 %)</td></tr>
       </table>
       <ol class="refs">
         <li id="bref1">J. C. Smith, “Experimental values for the elastic constants of a particulate-filled glassy polymer”, <i>J. Res. Natl. Bur. Stand. A</i> <b>80A</b> (1), 45 (1976). <a href="https://doi.org/10.6028/jres.080A.008">doi:10.6028/jres.080A.008</a> — table 2.</li>
@@ -652,8 +654,9 @@
         <div class="card"><h3>PC without internet</h3>
           <p>Download <code>MPSim-…-offline-win64.zip</code> from the
           <a href="https://github.com/HyoseokByun-opt/MPSim/releases/latest">latest release</a>. It contains the official Python
-          runtime, every wheel including NASA PuMA, and openEMS. Unzip to a short path such as <code>C:\MPSim</code>, run
-          <code>1_INSTALL_OFFLINE.bat</code>, then <code>2_RUN_LOCAL.bat</code>.</p></div>
+          runtime, every wheel including NASA PuMA, openEMS, and the AMReX workers for an NVIDIA GPU and the CPU. Unzip to a short
+          path such as <code>C:\MPSim</code>, run <code>1_INSTALL_OFFLINE.bat</code>, then <code>2_RUN_LOCAL.bat</code>. A GPU needs
+          only its driver.</p></div>
         <div class="card"><h3>PC with internet and conda</h3>
           <pre><code>git clone https://github.com/HyoseokByun-opt/MPSim.git C:\MPSim
 cd C:\MPSim
