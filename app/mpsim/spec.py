@@ -954,9 +954,10 @@ def normalize(form):
         # a run with the same geometry reuses the structure an earlier run
         # generated, and more analyses on the same inputs continue that run
         "reuse_runs": bool(opts.get("reuse_runs", True)),
-        # a structure whose particle phases miss their loadings (the volume-fraction check fails) is not solved:
-        # the run stops with what was reached (5.9.0); "continue" solves it as built, as up to 5.8.0
-        "loading_short": "continue" if opts.get("loading_short") == "continue" else "stop",
+        # a structure whose particle phases miss their loadings (the volume-fraction check fails): "continue"
+        # (the default from 5.16.0) solves it as built and states the loading reached with every result; "stop"
+        # ends the run before the solves with what was reached (the default from 5.9.0 to 5.15.0)
+        "loading_short": "stop" if opts.get("loading_short") == "stop" else "continue",
         # every field also kept on the solver's grid (2 bytes per voxel), so
         # the viewer's sections and voxel volume show its full resolution
         "view_full_fields": bool(opts.get("view_full_fields", True)),
@@ -1062,6 +1063,9 @@ def normalize(form):
         # independent solves (properties x directions, elastic load cases) side
         # by side on the run's cores; "off" solves them one after another
         "parallel_solves": "off" if opts.get("parallel_solves") == "off" else "auto",
+        # the clump relaxation of the structure generation on an NVIDIA GPU where one answers and passes its
+        # check (5.16.0, gpu_pack); "off" keeps it on the CPU
+        "gen_gpu": "off" if opts.get("gen_gpu") == "off" else "auto",
         "thickness_mm": thickness,
         "temperature_K": _num(opts.get("temperature_K", 298.15), "temperature", 1.0, 5000.0),
         "knudsen": bool(opts.get("knudsen", False)),

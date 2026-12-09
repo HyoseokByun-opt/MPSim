@@ -1733,6 +1733,11 @@ MAX_RELAX_STEPS = 150_000
 # most this share (relative) short of a phase's loading; a placement further
 # off is packed again by clump relaxation
 RSA_OVERLAP_SHORT = 0.05
+# A loading of non-spherical particles at or above this (their non-overlapping phases together) goes straight to the
+# dense packing (5.16.0): the random placement jams well below it - irregular grains of a log-normal size at 46 vol%
+# when asked for 60 - and its particles were then all packed again from the start, so its rounds (197 of 243 s on
+# 250^3) changed nothing in the structure. The dense packing draws the same particles to the same content.
+DENSE_FIRST_PHI = 0.45
 # flat or long particles (platelets, fibres): a random placement that the
 # overlap steps brought this close (relative) to the loading is kept. Their
 # clump relaxation reaches less, and slowly: random h-BN discs of aspect 10 at
@@ -2277,6 +2282,14 @@ def mc_sweeps(pos, rad, L, n_sweeps, disp0, seed, Lz=0.0, Wt=0.0, rho=None, rho_
     rad = np.ascontiguousarray(rad, dtype=np.float64)
     n = pos.shape[0]
     Lz_ = float(Lz) if Lz > 0.0 else float(L)
+    if rho_max <= 0.0 and p_jump <= 0.0:
+        # a large packing on the GPU: the cells of a chess board, as HPMC moves them (gpu_pack.McEngine)
+        from . import gpu_pack as GP
+        eng = GP.mc_engine_for(n, float(L), Lz_, float(Wt))
+        if eng is not None and eng.load(pos, rad):
+            rate = eng.sweeps(n_sweeps, disp0, seed)
+            pos[:] = eng.read()
+            return rate
     if rho is None:
         rho = _RHO1
     grp, rg, ncg, nczg, csg, cszg, off, head, nxt, ng = _mc_setup(pos, rad, float(L), Lz_, n)
@@ -2539,11 +2552,17 @@ JAM_FIRE_UTOL = 1e-20         # cleared below this overlap energy per particle (
                               # no longer moved as jammed)
 JAM_FIRE_STEP = 0.005         # the size steps down from a jammed state before the bisection
 JAM_FIRST = 0.97              # spheres at this share of their random close packing (Farr-Groot) and above: packed by
-                              # the jamming protocol at once (the growth stops at about 0.97 of it)
+                              # the jamming protocol at once (the growth stops at about 0.97 of it). Below the jamming
+                              # the protocol leaves every overlap it clears at exact contact (equal spheres at 60 vol%:
+                              # 3.4 neighbours a sphere within 0.01 % of contact, none from the growth); the conductivity
+                              # with resin films is the same (1.754 / 1.755 W/m.K, 3 x 2,238 spheres, FV) - a film is
+                              # t0 thick at its thinnest either way. Packed 1 % larger and drawn at their size (tried in
+                              # 5.16.0), the contacts became gaps and the conductivity fell 16 % (1.480)
 JAM_FIRST_FILM = 0.90         # the same between walls (a film, a section, a region): the growth crept there to its step
                               # limit (60 vol% in a 5-diameter section: 150,000 steps, 7 min; the protocol 3 s)
-JAM_FIRST_N = 20_000          # and this many spheres at JAM_FIRST_N_SHARE of it: 150,000 at 60 vol% took the growth more
-JAM_FIRST_N_SHARE = 0.80      # than 20 minutes, the protocol 70 s
+# (5.14.0-5.15.0: also 20,000 spheres and more from 80 % of it - 150,000 at 60 vol% took the growth more than 20
+# minutes, the protocol 70 s. 5.16.0: one route at every size, the growth - on a GPU where one answers; 143,239 spheres
+# at 60 vol% took it 17 min on a 14-core CPU)
 
 
 @njit(cache=True)
@@ -2769,6 +2788,23 @@ def _jam_minimise(x, r, L, Lz, Wt, max_steps=JAM_FIRE_STEPS, should_stop=None, p
             return code == 0, steps
 
 
+def _jam_min(x, r, L, Lz, Wt, eng, should_stop=None, progress=None, log=None):
+    """_jam_minimise, on the GPU when eng (gpu_pack.JamEngine, a one-element list) holds one: a failure there hands
+    the rest to the CPU from where it stopped."""
+    if eng and eng[0] is not None:
+        try:
+            return eng[0].minimise(x, r, JAM_FIRE_STEPS, JAM_FIRE_UTOL, JAM_FIRE_SKIN, should_stop=should_stop,
+                                   progress=progress)
+        except InterruptedError:
+            raise
+        except Exception as e:                                       # noqa: BLE001
+            if log is not None:
+                log(f"    (the GPU jamming failed: {type(e).__name__}: {str(e).splitlines()[0][:160] if str(e) else ''}"
+                    f" - the CPU from here)")
+            eng[0] = None
+    return _jam_minimise(x, r, L, Lz, Wt, should_stop=should_stop, progress=progress)
+
+
 def jam_spheres(d, L, Lz, Wt, rng, g_floor=0.0, log=None, should_stop=None):
     """Spheres of diameters d (exclusion diameters, gaps included) at random positions in the box L x L x Lz
     (Wt > 0: a film, walls at z = 0 and z = Wt), their overlap energy minimised; where it does not vanish at full
@@ -2784,12 +2820,19 @@ def jam_spheres(d, L, Lz, Wt, rng, g_floor=0.0, log=None, should_stop=None):
     x = np.ascontiguousarray(x)
     t_log = [time.time()]
     cur = {"g": 1.0}
+    # the same minimisation on an NVIDIA GPU where one answers and passes its check (gpu_pack, 5.16.0)
+    eng = [None]
+    try:
+        from . import gpu_pack as GP
+        eng[0] = GP.jam_engine_for(n, float(L), float(Lz), float(Wt), r, log=log)
+    except Exception:                                                # noqa: BLE001
+        eng[0] = None
 
     def progress(st, e):
         if log is not None and time.time() - t_log[0] > 10.0:
             log(f"    jamming: size scale {cur['g']:.4f}, {st:,} steps, overlap energy {e:.3g}")
             t_log[0] = time.time()
-    ok, steps = _jam_minimise(x, r, L, Lz, Wt, should_stop=should_stop, progress=progress)
+    ok, steps = _jam_min(x, r, L, Lz, Wt, eng, should_stop=should_stop, progress=progress, log=log)
     rounds = 1
     if ok:
         out = (x, 1.0)
@@ -2806,7 +2849,7 @@ def jam_spheres(d, L, Lz, Wt, rng, g_floor=0.0, log=None, should_stop=None):
             # of a clear arrangement clears whenever the size is below its jamming)
             xt = (x_lo if x_lo is not None else x_hi).copy()
             cur["g"] = g
-            ok, it = _jam_minimise(xt, g * r, L, Lz, Wt, should_stop=should_stop, progress=progress)
+            ok, it = _jam_min(xt, g * r, L, Lz, Wt, eng, should_stop=should_stop, progress=progress, log=log)
             steps += it
             rounds += 1
             if ok:
@@ -2829,7 +2872,9 @@ def jam_spheres(d, L, Lz, Wt, rng, g_floor=0.0, log=None, should_stop=None):
             + ("clear at their full size" if out[1] >= 1.0 else
                f"clear down to size scale {out[1]:.4f}" if out[0] is not None else
                f"do not clear above size scale {g_floor:.4f}")
-            + f" ({rounds} minimisation(s), {steps:,} steps, {time.time() - t0:.1f} s)")
+            + f" ({rounds} minimisation(s), {steps:,} steps, {time.time() - t0:.1f} s"
+            + (f"; on {'the NVIDIA GPU' if getattr(eng[0], 'arch', '') == 'cuda' else 'the CPU (Taichi kernels)'}"
+               if eng[0] is not None else "") + ")")
     return out
 
 
@@ -3028,30 +3073,44 @@ def mc_compress(pos, d_excl, L, scale, rng, max_iter=MAX_COMPRESS_ITER, log=None
     t_log = time.time()
     stall = 0
     it = 0
+    eng = None
+    if rho is None and scale < 1.0:
+        # a large packing on the GPU: the spheres stay on the device between the rounds (gpu_pack.McEngine)
+        from . import gpu_pack as GP
+        eng = GP.mc_engine_for(len(d_excl), float(L), Lz, float(Wt), log=log)
+        if eng is not None and not eng.load(pos, 0.5 * scale * np.asarray(d_excl, float)):
+            eng = None
     while scale < 1.0 and it < max_iter:
         it += 1
         if should_stop is not None and should_stop():
             raise InterruptedError
         r = 0.5 * scale * d_excl
-        if rho is not None:
-            rho_arr, rho_max = _rho_args(density_weight(rho, phi * scale ** 3, float(np.mean(r)) if rho_blur else 0.0,
-                                                        (L, L, Wt if Wt > 0 else Lz), Wt > 0))
-        mc_sweeps(pos, r, float(L), 20, 0.02 * float(r.min()), int(rng.integers(1 << 30)), Lz, float(Wt),
-                   rho_arr, rho_max, 0.1 if rho is not None else 0.0)
-        box = np.array([L, L, Lz])
-        # every pair that would touch before full size limits the inflation:
-        # search to the full-size contact distance. Searching only to the
-        # current one found no pair whenever the sweeps had left a little room
-        # everywhere, and the size then jumped to full in one step with the
-        # spheres overlapping (equal spheres "reached" 82 vol%; v4 and earlier)
-        ci, cj, cd = _sphere_pairs(pos, 0.5 * np.asarray(d_excl, float), box, factor=1.0 + 1e-9)
-        if cd.size == 0:
-            ratio = 1.0 / scale
+        if eng is not None and not eng.set_radii(r):
+            pos[:] = eng.read()
+            eng = None
+        if eng is not None:
+            eng.sweeps(20, 0.02 * float(r.min()), int(rng.integers(1 << 30)))
+            ratio = eng.ratio(scale)
         else:
-            ratio = float(np.min(cd / (r[ci] + r[cj])))
-        if Wt > 0.0:
-            # a sphere may grow until it touches a face as well
-            ratio = min(ratio, float(np.min(np.minimum(pos[:, 2], Wt - pos[:, 2]) / r)))
+            if rho is not None:
+                rho_arr, rho_max = _rho_args(density_weight(rho, phi * scale ** 3, float(np.mean(r)) if rho_blur
+                                                            else 0.0, (L, L, Wt if Wt > 0 else Lz), Wt > 0))
+            mc_sweeps(pos, r, float(L), 20, 0.02 * float(r.min()), int(rng.integers(1 << 30)), Lz, float(Wt),
+                       rho_arr, rho_max, 0.1 if rho is not None else 0.0)
+            box = np.array([L, L, Lz])
+            # every pair that would touch before full size limits the inflation:
+            # search to the full-size contact distance. Searching only to the
+            # current one found no pair whenever the sweeps had left a little room
+            # everywhere, and the size then jumped to full in one step with the
+            # spheres overlapping (equal spheres "reached" 82 vol%; v4 and earlier)
+            ci, cj, cd = _sphere_pairs(pos, 0.5 * np.asarray(d_excl, float), box, factor=1.0 + 1e-9)
+            if cd.size == 0:
+                ratio = 1.0 / scale
+            else:
+                ratio = float(np.min(cd / (r[ci] + r[cj])))
+            if Wt > 0.0:
+                # a sphere may grow until it touches a face as well
+                ratio = min(ratio, float(np.min(np.minimum(pos[:, 2], Wt - pos[:, 2]) / r)))
         new = min(1.0, scale * ratio * (1.0 - 1e-9))
         stall = stall + 1 if new - scale < 1e-5 * scale else 0
         scale = max(scale, new)
@@ -3060,6 +3119,8 @@ def mc_compress(pos, d_excl, L, scale, rng, max_iter=MAX_COMPRESS_ITER, log=None
         if log is not None and time.time() - t_log > 5.0:
             log(f"    Monte-Carlo compression: size scale {scale:.4f}")
             t_log = time.time()
+    if eng is not None:
+        pos[:] = eng.read()
     return pos, float(scale)
 
 
@@ -3735,8 +3796,22 @@ def _ell_fire(x, Q, ax2, Rb, rg, rotmode, L, Lz, Wt, start, lst, s0, M, F, T, Ui
 
 def _ell_minimise(x, Q, semi, rotmode, L, Lz, Wt, z0, cosmax, max_steps=JAM_FIRE_STEPS, should_stop=None,
                   progress=None):
-    """Minimises the overlap energy of ellipsoids (semi-axes along their own x, y, z) in place: (cleared, steps)."""
+    """Minimises the overlap energy of ellipsoids (semi-axes along their own x, y, z) in place: (cleared, steps). On
+    an NVIDIA GPU where one answers and passes its check: the same steps there (gpu_pack.EllJamEngine, 5.16.0)."""
     n = len(x)
+    try:
+        from . import gpu_pack as GP
+        eng = GP.ell_engine_for(n)
+    except Exception:                                                # noqa: BLE001
+        eng = None
+    if eng is not None:
+        try:
+            return eng.minimise(x, Q, semi, rotmode, float(L), float(Lz), float(Wt), z0, cosmax, max_steps,
+                                JAM_FIRE_UTOL, JAM_FIRE_SKIN, should_stop=should_stop, progress=progress)
+        except InterruptedError:
+            raise
+        except Exception:                                            # noqa: BLE001
+            pass
     ax2 = np.ascontiguousarray(semi ** 2)
     Rb = np.ascontiguousarray(semi.max(axis=1))
     rg = np.sqrt(np.mean(semi ** 2, axis=1))
@@ -3991,6 +4066,20 @@ def _cyl_fire(x, v, F, rad, hl, L, Lz, Wt, wall_h, start, lst, Ui, x_ref, half_s
 
 def _cyl_minimise(x, rad, hl, L, Lz, Wt, wall_h, max_steps=JAM_FIRE_STEPS, should_stop=None, progress=None):
     n = len(x)
+    # the same steps on an NVIDIA GPU where one answers and passes its check (gpu_pack.CylJamEngine, 5.16.0)
+    try:
+        from . import gpu_pack as GP
+        eng = GP.cyl_engine_for(n)
+    except Exception:                                                # noqa: BLE001
+        eng = None
+    if eng is not None:
+        try:
+            return eng.minimise(x, rad, hl, float(L), float(Lz), float(Wt), wall_h, max_steps, JAM_FIRE_UTOL,
+                                JAM_FIRE_SKIN, should_stop=should_stop, progress=progress)
+        except InterruptedError:
+            raise
+        except Exception:                                            # noqa: BLE001
+            pass
     rb = np.ascontiguousarray(np.sqrt(rad * rad + hl * hl))      # bounding spheres for the neighbour list
     rm = float(np.mean(rad))
     rmax = float(rb.max())
@@ -4629,6 +4718,192 @@ def _poly_mc(x, Q, lv, nv, ln, nf, le, ne, ef, Rb, g, L, Lz, Wt, rotmode, cone_o
 
 
 @njit(cache=True)
+def _poly_trial(i, m, x, Q, lv, nv, ln, nf, le, ne, ef, Rb, g, L, Lz, Wt, rotmode, cone_on, z0, cosmax, start, lst,
+                wv, wn, we, x_ref, half_skin, step_t, step_r, u, sh, B, nb, b):
+    """One move of polyhedron i as _poly_mc makes it, from the twelve numbers u of the board's draws (5.16.0); row m
+    holds the trial, and a move must stay in board cell b. Returns 1 when the move is taken."""
+    e_old = 0.0
+    for q in range(start[i], start[i + 1]):
+        j = lst[q]
+        rx = x[j, 0] - x[i, 0]
+        ry = x[j, 1] - x[i, 1]
+        rz = x[j, 2] - x[i, 2]
+        rx -= L * math.floor(rx / L + 0.5)
+        ry -= L * math.floor(ry / L + 0.5)
+        rz -= Lz * math.floor(rz / Lz + 0.5)
+        sb = g * (Rb[i] + Rb[j])
+        if rx * rx + ry * ry + rz * rz >= sb * sb:
+            continue
+        d = _poly_sat(np.int64(i), np.int64(j), rx, ry, rz, wv, nv, wn, nf, we, ne, ef)[0]
+        if d > 0.0:
+            e_old += d * d
+    px = x[i, 0]
+    py = x[i, 1]
+    pz = x[i, 2]
+    if u[1] < 0.5:
+        k = min(int(u[2] * 3.0), 2)
+        dd = (2.0 * u[3] - 1.0) * step_t
+        if k == 0:
+            px += dd
+        elif k == 1:
+            py += dd
+        else:
+            pz += dd
+    else:
+        px += (2.0 * u[3] - 1.0) * step_t
+        py += (2.0 * u[4] - 1.0) * step_t
+        pz += (2.0 * u[5] - 1.0) * step_t
+    ex = px - x_ref[i, 0]
+    ey = py - x_ref[i, 1]
+    ez = pz - x_ref[i, 2]
+    if ex * ex + ey * ey + ez * ez > half_skin * half_skin:
+        return 0
+    if b >= 0 and _mc_block_of(px, py, pz, sh, B, nb, L, Lz) != b:
+        return 0
+    for r in range(3):
+        for c in range(3):
+            Q[m, r, c] = Q[i, r, c]
+    md = rotmode[i]
+    if md >= 0 and step_r > 0.0:
+        ang = (2.0 * u[6] - 1.0) * step_r
+        if md == 0:
+            a1 = math.sqrt(-2.0 * math.log(1.0 - u[8]))
+            ux = a1 * math.cos(2.0 * math.pi * u[9])
+            uy = a1 * math.sin(2.0 * math.pi * u[9])
+            uz = math.sqrt(-2.0 * math.log(1.0 - u[10])) * math.cos(2.0 * math.pi * u[11])
+            un = math.sqrt(ux * ux + uy * uy + uz * uz) + 1e-300
+            _ell_rotate(Q, m, ux / un * ang, uy / un * ang, uz / un * ang)
+        elif md == 2 and u[7] < 0.5:
+            _ell_rotate(Q, m, 0.0, 0.0, ang)
+        else:
+            _ell_rotate(Q, m, Q[i, 2, 0] * ang, Q[i, 2, 1] * ang, Q[i, 2, 2] * ang)
+        if cone_on[i] and cosmax > -1.0:
+            if Q[m, 2, 0] * z0[i, 0] + Q[m, 2, 1] * z0[i, 1] + Q[m, 2, 2] * z0[i, 2] < cosmax:
+                return 0
+    nv[m] = nv[i]
+    nf[m] = nf[i]
+    ne[m] = ne[i]
+    for k in range(nv[i]):
+        for c in range(3):
+            wv[m, k, c] = g * (lv[i, k, 0] * Q[m, 0, c] + lv[i, k, 1] * Q[m, 1, c] + lv[i, k, 2] * Q[m, 2, c])
+    for k in range(nf[i]):
+        for c in range(3):
+            wn[m, k, c] = ln[i, k, 0] * Q[m, 0, c] + ln[i, k, 1] * Q[m, 1, c] + ln[i, k, 2] * Q[m, 2, c]
+    for k in range(ne[i]):
+        ef[m, k, 0] = ef[i, k, 0]
+        ef[m, k, 1] = ef[i, k, 1]
+        for c in range(3):
+            we[m, k, c] = le[i, k, 0] * Q[m, 0, c] + le[i, k, 1] * Q[m, 1, c] + le[i, k, 2] * Q[m, 2, c]
+    if Wt > 0.0:
+        lo, hi, klo, khi = _poly_proj(wv, m, nv[m], 0.0, 0.0, 1.0)
+        if pz + lo < 0.0 or pz + hi > Wt:
+            return 0
+    e_new = 0.0
+    for q in range(start[i], start[i + 1]):
+        j = lst[q]
+        rx = x[j, 0] - px
+        ry = x[j, 1] - py
+        rz = x[j, 2] - pz
+        rx -= L * math.floor(rx / L + 0.5)
+        ry -= L * math.floor(ry / L + 0.5)
+        rz -= Lz * math.floor(rz / Lz + 0.5)
+        sb = g * (Rb[i] + Rb[j])
+        if rx * rx + ry * ry + rz * rz >= sb * sb:
+            continue
+        d = _poly_sat(np.int64(m), np.int64(j), rx, ry, rz, wv, nv, wn, nf, we, ne, ef)[0]
+        if d > 0.0:
+            e_new += d * d
+            if e_new > e_old * (1.0 + 1e-12):
+                return 0
+    x[i, 0] = px
+    x[i, 1] = py
+    x[i, 2] = pz
+    for r in range(3):
+        for c in range(3):
+            Q[i, r, c] = Q[m, r, c]
+    for k in range(nv[i]):
+        for c in range(3):
+            wv[i, k, c] = wv[m, k, c]
+    for k in range(nf[i]):
+        for c in range(3):
+            wn[i, k, c] = wn[m, k, c]
+    for k in range(ne[i]):
+        for c in range(3):
+            we[i, k, c] = we[m, k, c]
+    return 1
+
+
+# ---- the Monte-Carlo moves of polyhedra on the cells of a chess board (5.16.0) -----------------------------------
+# As the spheres' (gpu_pack.McEngine, after HPMC): cells at least as wide as the largest pair distance g (Rb_i + Rb_j)
+# - two particles moving at once in cells of one colour never meet - each cell's moves one thread, a move staying in
+# its cell, the board shifted every sweep, a cell's draws from the sweep's seed and the cell's number (xorshift64*).
+# The same moves on the CPU (every core) and on the GPU (gpu_pack.PolyJamEngine.mc_sweeps): one result. Up to 5.15.0
+# the moves ran one after the other on one core - 350 sweeps of 100,000 polyhedra, some ten minutes.
+POLY_BOARD_SALT = 0x632BE59BD9B4E019
+
+
+def poly_board(L, Lz, Wt, reach):
+    """(cells along x, y, z; their sides) of the board for pair distances up to reach, or None for a box under
+    four cells along x or y (or z, outside a film)."""
+    nb = np.ones(3, np.int64)
+    for a, ext in enumerate((L, L, Lz)):
+        if a == 2 and Wt > 0.0:
+            continue
+        k = int(ext / reach * (1.0 - 1e-9))
+        k -= k % 2
+        if k < 4:
+            return None
+        nb[a] = k
+    return nb, np.array([L / nb[0], L / nb[1], Lz / nb[2]])
+
+
+def poly_board_draws(rng, nb, B):
+    """The board's shift and the colours' seeds of one sweep (the CPU and the GPU take them alike)."""
+    sh = np.where(nb > 1, rng.random(3) * B, 0.0)
+    base = int(rng.integers(1 << 62))
+    seeds = [int(_mix64(np.uint64((base ^ ((c + 1) * POLY_BOARD_SALT)) & 0xFFFFFFFFFFFFFFFF))) for c in range(8)]
+    return sh, seeds
+
+
+@njit(cache=True, parallel=True)
+def _poly_mc_colour(blocks, bstart, blist, x, Q, lv, nv, ln, nf, le, ne, ef, Rb, g, L, Lz, Wt, rotmode, cone_on, z0,
+                    cosmax, start, lst, wv, wn, we, x_ref, half_skin, step_t, step_r, sh, B, nb, seed64, n, acc_b):
+    """One colour of board cells: in each as many moves as it holds particles of the pick, at the same time; row
+    n + t holds thread t's trial."""
+    for t in prange(blocks.size):
+        b = blocks[t]
+        st = np.empty(1, np.uint64)
+        st[0] = _mix64(seed64 ^ (np.uint64(b) * np.uint64(0x9E3779B97F4A7C15))) | np.uint64(1)
+        lo = bstart[b]
+        cnt = bstart[b + 1] - lo
+        u = np.empty(12)
+        a = 0
+        for _ in range(cnt):
+            for q in range(12):
+                u[q] = _urand(st)
+            i = blist[lo + int(u[0] * cnt)]
+            a += _poly_trial(i, n + t, x, Q, lv, nv, ln, nf, le, ne, ef, Rb, g, L, Lz, Wt, rotmode, cone_on, z0,
+                             cosmax, start, lst, wv, wn, we, x_ref, half_skin, step_t, step_r, u, sh, B, nb, b)
+        acc_b[t] = a
+
+
+def poly_board_sweep(pick, x, nb, B, sh, L, Lz):
+    """The cells of the pick's particles (ascending numbers in each) and the cells of each colour."""
+    bid = np.empty(len(pick), np.int64)
+    for t, i in enumerate(pick):
+        bid[t] = _mc_block_of(x[i, 0], x[i, 1], x[i, 2], sh, B, nb, L, Lz)
+    order = np.argsort(bid, kind="stable")
+    blist = np.ascontiguousarray(pick[order])
+    nblk = int(np.prod(nb))
+    bstart = np.zeros(nblk + 1, np.int64)
+    np.add.at(bstart, bid + 1, 1)
+    bstart = np.cumsum(bstart)
+    bx, by, bz = np.unravel_index(np.arange(nblk), tuple(nb))
+    colour = (bx % 2) * 4 + (by % 2) * 2 + (bz % 2)
+    return blist, bstart, [np.nonzero(colour == c)[0].astype(np.int64) for c in range(8)]
+
+
+@njit(cache=True)
 def _poly_relocate(x, Q, lv, nv, ln, nf, le, ne, ef, Rb, g, L, Lz, Wt, rotmode, nc, ncz, head, nxt, wv, wn, we, pick,
                    tries, seed):
     """Each particle of pick moved to a random free place in the box - the first of tries places where it overlaps
@@ -4793,6 +5068,7 @@ def _poly_relocate_run(x, Q, geo, g, rotmode, L, Lz, Wt, pick, rng):
     return nm
 
 
+POLY_BOARD = True           # the moves on the cells of a chess board, on every core or the GPU (5.16.0)
 POLY_MC_SWEEPS = 100        # Monte-Carlo sweeps after a growth step that does not clear
 POLY_MC_STEP = 10           # and after each that does
 POLY_SOFT_TRIES = 4         # rounds of soft moves of the particles a growth step leaves overlapping
@@ -4835,9 +5111,29 @@ def _poly_mc_run(x, Q, geo, g, rotmode, cone_on, L, Lz, Wt, z0, cosmax, sweeps, 
     step_t = 0.1 * s0
     step_r = 0.1
     taken = 0
-    pick = np.arange(n, dtype=np.int64) if pick is None else np.ascontiguousarray(pick, np.int64)
+    pick = np.arange(n, dtype=np.int64) if pick is None else np.ascontiguousarray(np.sort(pick), np.int64)
     if len(pick) == 0:
         return 0
+    bd = poly_board(float(L), float(Lz), float(Wt), 2.0 * rmax) if POLY_BOARD else None
+    if bd is not None:
+        nb_, B_ = bd
+        try:
+            from . import gpu_pack as GP
+            eng = GP.poly_engine_for(n)
+        except Exception:                                            # noqa: BLE001
+            eng = None
+        if eng is not None:
+            return eng.mc_sweeps(x, Q, geo, g, rotmode, cone_on, float(L), float(Lz), float(Wt), z0, cosmax, sweeps,
+                                 rng, pick, nb_, B_, JAM_FIRE_SKIN, should_stop=should_stop)
+        # a trial row for every thread of a colour
+        more = int(np.prod(nb_))
+        Qe = np.ascontiguousarray(np.concatenate([Q, np.repeat(Q[:1], more, axis=0)], axis=0))
+        nv, nf, ne = (np.concatenate([geo[k], np.repeat(geo[k][:1], more)]) for k in ("nv", "nf", "ne"))
+        ef = np.ascontiguousarray(np.concatenate([geo["lef"], np.repeat(geo["lef"][:1], more, axis=0)], axis=0))
+        wv = np.zeros((n + more,) + lv.shape[1:])
+        wn = np.zeros((n + more,) + ln.shape[1:])
+        we = np.zeros((n + more,) + le.shape[1:])
+        _poly_world(Qe[:n], lv, nv, ln, nf, le, ne, g, wv, wn, we)
     for _s in range(sweeps):
         if should_stop is not None and should_stop():
             raise InterruptedError
@@ -4849,9 +5145,24 @@ def _poly_mc_run(x, Q, geo, g, rotmode, cone_on, L, Lz, Wt, z0, cosmax, sweeps, 
         start[1:] = np.cumsum(cnt)
         lst = np.empty(int(start[-1]), np.int64)
         _jam_neighbours(x, rb_g, float(L), float(Lz), nc, ncz, rmax, skin, head, nxt, cnt, False, start, lst)
-        acc = _poly_mc(x, Qe, lv, nv, ln, nf, le, ne, ef, Rb, g, float(L), float(Lz), float(Wt), rotmode, cone_on,
-                       z0, cosmax, start, lst, wv, wn, we, x.copy(), 0.5 * skin, step_t, step_r, len(pick),
-                       int(rng.integers(2 ** 31)), pick)
+        if bd is not None:
+            sh, seeds = poly_board_draws(rng, nb_, B_)
+            blist, bstart, cols = poly_board_sweep(pick, x, nb_, B_, sh, float(L), float(Lz))
+            x_ref = x.copy()
+            acc = 0
+            for c in range(8):
+                blocks = cols[c]
+                if blocks.size == 0:
+                    continue
+                acc_b = np.zeros(blocks.size, np.int64)
+                _poly_mc_colour(blocks, bstart, blist, x, Qe, lv, nv, ln, nf, le, ne, ef, Rb, g, float(L), float(Lz),
+                                float(Wt), rotmode, cone_on, z0, cosmax, start, lst, wv, wn, we, x_ref, 0.5 * skin,
+                                step_t, step_r, sh, B_, nb_, np.uint64(seeds[c]), n, acc_b)
+                acc += int(acc_b.sum())
+        else:
+            acc = _poly_mc(x, Qe, lv, nv, ln, nf, le, ne, ef, Rb, g, float(L), float(Lz), float(Wt), rotmode, cone_on,
+                           z0, cosmax, start, lst, wv, wn, we, x.copy(), 0.5 * skin, step_t, step_r, len(pick),
+                           int(rng.integers(2 ** 31)), pick)
         taken += acc
         rate = acc / max(len(pick), 1)
         if rate > 0.5:
@@ -4865,8 +5176,23 @@ def _poly_mc_run(x, Q, geo, g, rotmode, cone_on, L, Lz, Wt, z0, cosmax, sweeps, 
 def _poly_minimise(x, Q, geo, g, rotmode, cone_on, L, Lz, Wt, z0, cosmax, max_steps=JAM_FIRE_STEPS,
                    should_stop=None, progress=None, ui_out=None):
     """Minimises the overlap energy of the polyhedra at size scale g in place: (cleared, steps); each particle's
-    energy left into ui_out."""
+    energy left into ui_out. On an NVIDIA GPU where one answers and passes its check: the same steps there
+    (gpu_pack.PolyJamEngine, 5.16.0); a failure there leaves the rest to the CPU from where it stopped."""
     n = len(x)
+    try:
+        from . import gpu_pack as GP
+        eng = GP.poly_engine_for(n)
+    except Exception:                                                # noqa: BLE001
+        eng = None
+    if eng is not None:
+        try:
+            return eng.minimise(x, Q, geo, g, rotmode, cone_on, float(L), float(Lz), float(Wt), z0, cosmax,
+                                max_steps, JAM_FIRE_UTOL, JAM_FIRE_SKIN, should_stop=should_stop, progress=progress,
+                                ui_out=ui_out)
+        except InterruptedError:
+            raise
+        except Exception:                                            # noqa: BLE001
+            pass
     Rb = geo["Rb"]
     rg = geo["rg"]
     rmax = float(Rb.max()) * g
@@ -4933,6 +5259,8 @@ POLY_DG = 0.02              # its step (relative), halved after a step that does
 POLY_DG_MIN = 2e-4          # the growth ends once the step is this small
 POLY_ROUND_STEPS = 4000     # FIRE steps a growth step may take to clear
 POLY_ROUNDS_MAX = 600       # growth steps at most (the step grows back by half after each that clears)
+POLY_EXTEND = 16            # more minimisations of POLY_ROUND_STEPS / 4 for a step whose energy still falls
+POLY_EXTEND_DROP = 2.0 / 3.0  # ... by a third or more in each
 
 
 def jam_polyhedra(C, Rs, geo, rotmode, L, Lz, Wt, g_floor=0.0, log=None, should_stop=None, rng=None):
@@ -4974,6 +5302,7 @@ def jam_polyhedra(C, Rs, geo, rotmode, L, Lz, Wt, g_floor=0.0, log=None, should_
     dg = POLY_DG
     mc_moves = 0
     mc_sweeps = 0
+    extended = 0
     soft_moves = 0
     soft_rounds = 0
     relocated = 0
@@ -4993,6 +5322,21 @@ def jam_polyhedra(C, Rs, geo, rotmode, L, Lz, Wt, g_floor=0.0, log=None, should_
                                 max_steps=POLY_ROUND_STEPS, should_stop=should_stop, progress=progress, ui_out=ui)
         steps += it
         rounds += 1
+        # 5.16.0: a step that ran out of minimisation steps is not a jam while its overlap energy still falls: more
+        # steps, POLY_ROUND_STEPS / 4 at a time, as long as each takes off a third of the energy or more
+        k_ext = 0
+        e_prev = float(ui.sum())
+        while not ok and k_ext < POLY_EXTEND:
+            ok, it = _poly_minimise(xt, Qt, geo, gn, rotmode, cone_on, L, Lz, Wt, z0, cosmax,
+                                    max_steps=POLY_ROUND_STEPS // 4, should_stop=should_stop, progress=progress,
+                                    ui_out=ui)
+            steps += it
+            k_ext += 1
+            e_now = float(ui.sum())
+            if ok or e_now > POLY_EXTEND_DROP * e_prev:
+                break
+            e_prev = e_now
+        extended += k_ext
         for _p in range(POLY_SOFT_TRIES if (aligned and not ok) else 0):
             # the overlaps left are held by flat faces in balance: let those particles wander sideways (soft
             # moves) and minimise again
@@ -5011,8 +5355,9 @@ def jam_polyhedra(C, Rs, geo, rotmode, L, Lz, Wt, g_floor=0.0, log=None, should_
                                          rng, should_stop=should_stop)
                 mc_sweeps += POLY_MC_STEP
             best = (xt, Qt, gn)
-            if aligned:
-                dg = min(POLY_DG, dg * 1.5)
+            # (5.16.0: every particle, not only those that keep an axis - the step only shrinking, some seven steps
+            # that did not clear anywhere in the growth ended it, however far from the particles' jamming)
+            dg = min(POLY_DG, dg * 1.5)
         else:
             # the step did not clear: halve it, move half the particles it left overlapping to free places of
             # the last clear packing, and let that packing move (hard-particle Monte-Carlo) so that columns and
@@ -5039,6 +5384,7 @@ def jam_polyhedra(C, Rs, geo, rotmode, L, Lz, Wt, g_floor=0.0, log=None, should_
             + (f", {mc_sweeps} Monte-Carlo sweeps ({mc_moves:,} moves)" if mc_sweeps else "")
             + (f", {soft_rounds} rounds of sideways moves ({soft_moves:,} taken)" if soft_rounds else "")
             + (f", {relocated:,} particles moved to free places" if relocated else "")
+            + (f", {extended} more minimisations of steps still clearing" if extended else "")
             + f", {time.time() - t0:.1f} s)")
     return out
 
@@ -5607,6 +5953,13 @@ def clump_pack(L, C, Rm, s, tpl, templates, gap, ph, same_ok, rotmode, circ,
         out = np.empty_like(a)
         out[perm] = a
         return out
+    # the same steps on an NVIDIA GPU where one answers and passes its check (gpu_pack, 5.16.0)
+    eng = None
+    try:
+        from . import gpu_pack as GP
+        eng = GP.engine_for(toff, tcnt, tq, tr, same_ok, CENTRE_PUSH, head.shape[0], msub, log=log)
+    except Exception:                                                # noqa: BLE001
+        eng = None
     while True:
         if should_stop is not None and should_stop():
             raise InterruptedError
@@ -5625,14 +5978,34 @@ def clump_pack(L, C, Rm, s, tpl, templates, gap, ph, same_ok, rotmode, circ,
         rgv = 0.5 * g * s * circ
         rcap = np.minimum(0.08, max_move / np.maximum(g * s * circ, 1e-300))
         clean = False
-        for _ in range(300):
-            w = _relax_step(C, Rm, s, tpl, toff, tcnt, tq, tr, gap, ph, same_ok, rotmode, float(L), g,
-                            wpos, wrad, wown, head, nxt, F, T, ncon, max_move, soff, wmax, rgv, rcap, Lz, float(Wt),
-                            split)
-            it_total += 1
-            if w < tol:
-                clean = True
-                break
+        done = False
+        if eng is not None:
+            it0 = it_total
+            try:
+                eng.round(C, Rm, s, tpl, gap, ph, rotmode, max_move, rgv, rcap, g, float(L), Lz, float(Wt), split)
+                for _ in range(300):
+                    w = eng.step()
+                    it_total += 1
+                    if w < tol:
+                        clean = True
+                        break
+                C, Rm = eng.read()
+                done = True
+            except Exception as e:                                   # noqa: BLE001
+                # the round again on the CPU from where it started (C, Rm on the host are its start)
+                if log is not None:
+                    log(f"    (the GPU relaxation failed: {type(e).__name__}: {str(e).splitlines()[0][:160] if str(e) else ''}"
+                        f" - the CPU from here)")
+                it_total, clean, eng = it0, False, None
+        if not done:
+            for _ in range(300):
+                w = _relax_step(C, Rm, s, tpl, toff, tcnt, tq, tr, gap, ph, same_ok, rotmode, float(L), g,
+                                wpos, wrad, wown, head, nxt, F, T, ncon, max_move, soff, wmax, rgv, rcap, Lz,
+                                float(Wt), split)
+                it_total += 1
+                if w < tol:
+                    clean = True
+                    break
         if clean:
             # a clean state counts as progress only if it beats the best size;
             # near jamming the size otherwise oscillates just below the best
@@ -5684,6 +6057,9 @@ def clump_pack(L, C, Rm, s, tpl, templates, gap, ph, same_ok, rotmode, circ,
         if log is not None and time.time() - t_log > 5.0:
             log(f"    clump relaxation: size scale {g:.3f} (best {best_g:.3f}, {it_total} steps)")
             t_log = time.time()
+    if eng is not None and log is not None and eng.steps:
+        log(f"    clump relaxation on {'the NVIDIA GPU' if getattr(eng, 'arch', '') == 'cuda' else 'the CPU (Taichi kernels)'}"
+            f": {eng.steps:,} steps in {eng.seconds:.1f} s ({1000.0 * eng.seconds / eng.steps:.2f} ms a step)")
     return best[0], best[1], float(best_g)
 
 
@@ -5938,6 +6314,24 @@ def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None):
 
 
 REPACK_ROUNDS = 3          # packings again with less content before the particles are drawn smaller
+# 5.16.0: a packing that stops short of the full size is not given up on its first try. Up to RESTARTS fresh random
+# starts follow (drawn from the run's random numbers, so one seed still gives one structure), the densest kept; they
+# stop once a start gains less than RESTART_GAIN of the size - the particles are then at their jamming, and that
+# packing is the estimate of the loading they hold. Spheres start again only while the loading lies below their
+# random close packing (Farr-Groot, RCP_RESTART_TOL above it at most): beyond it no arrangement without overlap holds
+# it. Up to 5.15.0 one start decided (and from 5.9.0 a miss stopped the run).
+RESTARTS = 2
+RESTART_BELOW = 0.999      # size scales below this start again - below 1 - GROW_PCT where the overlap Auto grows a
+                           # packing within GROW_PCT in place (polyhedra at 68 vol% stopped at 0.996-0.997 of the size;
+                           # 2-3 starts gained 0.01-0.17 % at 2-3 times the time, and the growth in place finished it)
+
+
+def restart_below(overlap_steps):
+    """The size scale below which a packing starts again (RESTART_BELOW, or the reach of the growth in place)."""
+    gp = float((overlap_steps or {}).get("grow_pct") or 0.0)
+    return min(RESTART_BELOW, 1.0 - gp / 100.0) if gp > 0.0 else RESTART_BELOW
+RESTART_GAIN = 1e-3        # a start that gains less than this (relative size) ends the starts
+RCP_RESTART_TOL = 0.005
 REPACK_MARGIN = 0.995      # the content of the next packing: what the last reached (scale^3) times this
 
 
@@ -5962,15 +6356,18 @@ def _generate_kept(N, h, phases, **kw):
     f, first, r = 1.0, None, 0
     t0 = time.time()
     jam = False
+    est = {}
     for r in range(REPACK_ROUNDS + 1):
         last = r == REPACK_ROUNDS
         # a packing the jamming protocol had to finish: the later ones start with it (jam_spheres)
-        ph_r = [dict(ph, vf=v * f, **({"_jam_first": True} if jam else {})) if pk else ph
-                for ph, v, pk in zip(phases, vf0, packed)]
+        ph_r = [dict(ph, vf=v * f, **({"_jam_first": True} if jam else {}), **({"_no_restarts": True} if r > 0 else {}))
+                if pk else ph for ph, v, pk in zip(phases, vf0, packed)]
         lab, info = generate(N, h, ph_r, keep_sizes=False if last else "core", **kw)
         if lab is not None:
             break
         jam = jam or bool(info.get("jam_used"))
+        if r == 0:
+            est = {k_: info[k_] for k_ in ("rcp", "starts") if info.get(k_) is not None}
         o = kw.get("overlap_steps")
         if o and o.get("max_pct") is not None:
             kw = dict(kw, overlap_steps=None)
@@ -5988,7 +6385,7 @@ def _generate_kept(N, h, phases, **kw):
     if r > 0:
         info["seconds"] = time.time() - t0            # every packing, not the last one only
     if f < 1.0:
-        info["left_out"] = {"scale_reached": first, "content_factor": f, "repacks": r}
+        info["left_out"] = {"scale_reached": first, "content_factor": f, "repacks": r, **est}
         for pi, v, pk in zip(info["phases"], vf0, packed):
             pi["vf_target"] = v
             if pk:
@@ -6352,6 +6749,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             if film:
                 C0[:, 2] = 0.5 * d_excl + rng.random(n) * (T - d_excl)
         staged = None
+        restarts = 0 if any(phases[i].get("_no_restarts") for i in part_idx) else RESTARTS
         # near random close packing (JAM_FIRST of the Farr-Groot value of the spheres drawn) or packed again after
         # the jamming protocol finished the first packing: straight to it - the growth stops below it and its
         # creeping steps would be spent in vain
@@ -6362,8 +6760,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                 from .solvers.viscosity import rcp_farr_groot
                 phi_x = float(np.sum(math.pi / 6.0 * d_excl ** 3)) / V
                 rcp_x = float(rcp_farr_groot(d_excl))
-                jam_now = (phi_x >= (JAM_FIRST_FILM if film else JAM_FIRST) * rcp_x
-                           or (n >= JAM_FIRST_N and phi_x >= JAM_FIRST_N_SHARE * rcp_x))
+                jam_now = phi_x >= (JAM_FIRST_FILM if film else JAM_FIRST) * rcp_x
                 if jam_now:
                     log(f"  {n:,} spheres at {100 * phi_x:.1f} vol%, {100 * phi_x / rcp_x:.0f} % of their random close "
                         f"packing ({100 * rcp_x:.1f} vol%, Farr-Groot): packed by the jamming protocol")
@@ -6458,6 +6855,36 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             if pos_j is not None and s_j > scale:
                 pos, scale = np.ascontiguousarray(pos_j), float(s_j)
                 info["route"] = "jamming by energy minimisation (O'Hern protocol, FIRE) + Monte-Carlo (spheres)"
+        if scale < restart_below(overlap_steps) and rho is None and JAM_FIRE and restarts > 0:
+            # fresh random starts of the jamming protocol (RESTARTS), while the loading lies below the random close
+            # packing of the spheres drawn
+            from .solvers.viscosity import rcp_farr_groot
+            phi_x = float(np.sum(math.pi / 6.0 * d_excl ** 3)) / V
+            rcp_x = float(rcp_farr_groot(d_excl))
+            info["rcp"] = rcp_x
+            if phi_x > rcp_x * (1.0 + RCP_RESTART_TOL):
+                log(f"  {100 * phi_x:.1f} vol% of spheres lies above their random close packing ({100 * rcp_x:.1f} "
+                    f"vol%, Farr-Groot): no arrangement without overlap holds it - no further starts")
+            else:
+                n_st = 1
+                for k_ in range(restarts):
+                    if should_stop is not None and should_stop():
+                        raise InterruptedError
+                    log(f"  a fresh random start ({k_ + 2} of up to {restarts + 1}): the packing stopped at size scale "
+                        f"{scale:.4f}, {100 * phi_x * scale ** 3:.2f} of {100 * phi_x:.2f} vol%, "
+                        + ("below" if phi_x <= rcp_x else "within 0.5 % of")
+                        + f" the random close packing of these spheres ({100 * rcp_x:.1f} vol%)")
+                    pos_j, s_j = jam_spheres(d_excl, float(L), float(Lz_pack), float(Wt), rng, g_floor=scale,
+                                             log=log, should_stop=should_stop)
+                    n_st += 1
+                    gain = float(s_j) - scale if pos_j is not None else 0.0
+                    if pos_j is not None and s_j > scale:
+                        pos, scale = np.ascontiguousarray(pos_j), float(s_j)
+                        info["jam_used"] = True
+                        info["route"] = "jamming by energy minimisation (O'Hern protocol, FIRE) + Monte-Carlo (spheres)"
+                    if scale >= 1.0 or gain < RESTART_GAIN * scale:
+                        break
+                info["starts"] = n_st
         grown_ip = None
         if scale < 1.0 and overlap_steps and overlap_steps.get("grow_pct"):
             scale, grown_ip = grow_in_place(scale, overlap_steps, log)
@@ -6623,6 +7050,13 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
         info["route"] = "voxel random sequential addition (arbitrary shapes)"
         rounds = 0
         remaining = {i: True for i in part_idx}
+        phi_solid = float(sum(target[i] for i in part_idx if not phases[i].get("overlap"))) / float(nvox)
+        dense_first = DENSE_FIRST_PHI is not None and rho is None and phi_solid >= DENSE_FIRST_PHI
+        if dense_first:
+            # far beyond what a random placement reaches: straight to the dense packing (DENSE_FIRST_PHI)
+            log(f"  {100 * phi_solid:.1f} vol% of non-spherical particles: beyond the reach of random placement "
+                f"(it jams near 40-46 vol%), packed densely at once")
+            remaining = {}
         rsa_parts = {"codes": [], "P": [], "R": [], "centers": [], "phase": []}
         rsa_ov = 0
         carry = {}                        # per phase: the particles drawn and not yet placed (P, R)
@@ -6864,8 +7298,9 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                         f"{2 * float(np.max([P[0] for P in cP])):.3g} µm the largest)")
         else:
             # ---- 2. rigid clump relaxation ------------------------------------
-            log("  RSA jammed below the target for " + ", ".join(phases[i].get("name", str(i + 1)) for i in short)
-                + " -> dense packing")
+            if not dense_first:
+                log("  RSA jammed below the target for " + ", ".join(phases[i].get("name", str(i + 1)) for i in short)
+                    + " -> dense packing")
             info["route"] = "rigid clump relaxation (multi-sphere, translation + rotation)"
             # flat or long particles: their random placement is kept aside, to be drawn instead
             # should the relaxation end with less of them (see RSA_KEEP_SHORT)
@@ -6990,6 +7425,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             poly = (polyhedron_geometry(codes, Ps, planes, nfaces, poly_meta)
                     if JAM_FIRE and aff is None and ell is None and cyl_ax is None and rho is None
                     and not np.any(gap != 0.0) and not any(phases[i].get("overlap") for i in part_idx) else None)
+            Rs_draw = Rs.copy()                  # the orientations drawn (a fresh start begins with them)
             if aff is not None:
                 C, scale = pack_affine(Ps, aff[0], aff[1], float(L), float(T), film, rng, log=log,
                                        should_stop=should_stop)
@@ -7031,6 +7467,47 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                                           overlap_of.astype(np.int64), rotm, circ, log=log, should_stop=should_stop,
                                           Lz=Lz_pack, Wt=Wt, g0=0.55 if staged is None else 0.999 * staged[2],
                                           recover=True, creep=creep_for(CREEP_CLUMP, overlap_steps))
+            restarts = 0 if any(phases[i].get("_no_restarts") for i in part_idx) else RESTARTS
+            if scale < restart_below(overlap_steps) and restarts > 0 and staged is None and rho is None:
+                # fresh random starts (RESTARTS): positions drawn again, the orientations drawn; the densest kept
+                n_st = 1
+                for k_ in range(restarts):
+                    if should_stop is not None and should_stop():
+                        raise InterruptedError
+                    log(f"  a fresh random start ({k_ + 2} of up to {restarts + 1}): the packing stopped at size scale "
+                        f"{scale:.4f}")
+                    C0 = rng.random((len(codes), 3)) * box
+                    if film:
+                        half_ext = 0.5 * circ * s
+                        C0[:, 2] = np.minimum(half_ext, 0.5 * T) + rng.random(len(codes)) * np.maximum(T - 2.0 * half_ext,
+                                                                                                         0.0)
+                    R2 = Rs
+                    if aff is not None:
+                        C2, s2 = pack_affine(Ps, aff[0], aff[1], float(L), float(T), film, rng, log=log,
+                                             should_stop=should_stop)
+                    elif poly is not None:
+                        C2, R2, s2 = jam_polyhedra(C0, Rs_draw, poly, rotm, float(L), float(Lz_pack), float(Wt), log=log,
+                                                   should_stop=should_stop, rng=rng)
+                    elif cyl_ax is not None:
+                        C2, s2 = pack_aligned_cylinders(Ps, cyl_ax, float(L), float(T), film, rng, log=log,
+                                                        should_stop=should_stop)
+                    elif ell is not None:
+                        C2, R2, s2 = jam_ellipsoids(C0, Rs_draw, ell, rotm, float(L), float(Lz_pack), float(Wt), log=log,
+                                                    should_stop=should_stop)
+                    else:
+                        C2, R2, s2 = clump_pack(float(L), C0, Rs_draw.copy(), s, tpl, templates, gap, ph_arr,
+                                                overlap_of.astype(np.int64), rotm, circ, log=log, should_stop=should_stop,
+                                                Lz=Lz_pack, Wt=Wt, g0=0.55, recover=True,
+                                                creep=creep_for(CREEP_CLUMP, overlap_steps))
+                    n_st += 1
+                    gain = float(s2) - scale if C2 is not None else 0.0
+                    if C2 is not None and float(s2) > scale:
+                        C, Rs, scale = np.ascontiguousarray(C2), np.ascontiguousarray(R2), float(s2)
+                    if scale >= 1.0 or gain < RESTART_GAIN * scale:
+                        break
+                info["starts"] = n_st
+                log(f"  {n_st} random starts: the densest reached size scale {scale:.4f}"
+                    + ("" if scale >= 1.0 else " - the particles' jamming as far as these starts find it"))
             if staged is not None and CLUMP_STAGED_MC:
                 # packed by size: the smaller particles brought to the larger ones by Monte-Carlo moves, as the
                 # spheres' equilibration does (left where they were drawn, they kept a layer of matrix around

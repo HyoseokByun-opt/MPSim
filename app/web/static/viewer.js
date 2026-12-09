@@ -54,13 +54,15 @@
     voxCrisp: true, voxGrid: false,
     // the RVE faces and the structure sections at the solver's resolution
     // (the browser volume is a quarter of it on a 640-voxel grid)
-    faceData: {}, lslices: {}, fslices: {},
+    faceData: {}, lslices: {}, fslices: {}, bslices: {},
     // the voxel volume: every voxel of the structure (padded by one empty
     // voxel), and the field on every voxel at 8 bits when one is shown
     vvolLab: null, vvolField: null,
     field: "", cmap: "jet", range: "auto", vmin: null, vmax: null, log: false,
     slices: { x: 0, y: 0, z: 0 }, show: { x: false, y: false, z: false }, faces: false,
     particles: true, colorParticles: true, opacity: 1, clip: false, outline: true, outlines2d: true,
+    // where two particles meet, drawn in the 2D section (5.16.0): touching particles of one phase told apart
+    pbounds2d: true,
     // the opacity of each phase (label -> 0..1), times the overall opacity: one filler of a blend seen through
     // the others, in the structure and in a result alike (5.11.0)
     popac: {},
@@ -183,6 +185,35 @@
     const keys = Object.keys(S.lslices);
     if (keys.length > 24) delete S.lslices[keys[0]];
     S.lslices[key] = out;
+    return out;
+  }
+  // Where two particles meet in a section, at the solver's resolution (structure_bounds.tif; 5.16.0): bit 0 across
+  // the first in-plane axis, bit 1 across the second. null for a run without particles.
+  async function boundsSlice(axis, idx) {
+    if (!S.jobId) return null;
+    const st = S.meta.stride || 1;
+    const key = `${axis}:${idx}`;
+    if (key in S.bslices) return S.bslices[key];
+    const i = "xyz".indexOf(axis), fs = S.meta.full_shape || S.meta.shape, ws = S.meta.shape;
+    const k = Math.min(idx * st + (st >> 1), fs[i] - 1);
+    const uv = [0, 1, 2].filter((a) => a !== i);
+    let out = null;
+    try {
+      const r = await fetch(`/api/jobs/${S.jobId}/bslice/${axis}/${k}?v=${S.meta.built || 0}`);
+      if (r.ok) {
+        const raw = new Uint8Array(await r.arrayBuffer());
+        const W = fs[uv[0]], H = fs[uv[1]], w = Math.min(W, ws[uv[0]] * st), h = Math.min(H, ws[uv[1]] * st);
+        let data = raw;
+        if (raw.length === W * H && (w !== W || h !== H)) {
+          data = new Uint8Array(w * h);
+          for (let b = 0; b < h; b++) data.set(raw.subarray(b * W, b * W + w), b * w);
+        }
+        if (data.length === w * h) out = { w, h, st, data };
+      }
+    } catch (e) { out = null; }
+    const keys = Object.keys(S.bslices);
+    if (keys.length > 24) delete S.bslices[keys[0]];
+    S.bslices[key] = out;
     return out;
   }
   // One section of a field at the solver's resolution (server decodes the
@@ -1809,6 +1840,25 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
       }
       g.stroke();
     }
+    // where two particles meet: a dense packing of one phase otherwise reads as one connected region (5.16.0)
+    if (S.pbounds2d) {
+      const bs = await boundsSlice(this.axis, S.slices[this.axis]);
+      if (bs) {
+        const q = px / bs.st, B = bs.data, W = bs.w, H = bs.h;
+        g.strokeStyle = arr ? "rgba(20,24,28,.85)" : "rgba(20,24,28,.95)";
+        g.lineWidth = Math.max(0.6, Math.min(1.6, q / 5));
+        g.beginPath();
+        for (let b = 0; b < H; b++) {
+          for (let a = 0; a < W; a++) {
+            const v = B[a + W * b];
+            if (!v) continue;
+            if (v & 1) { const x = ox + (a + 1) * q, y = oy + (H - 1 - b) * q; g.moveTo(x, y); g.lineTo(x, y + q); }
+            if (v & 2) { const x = ox + a * q, y = oy + (H - 1 - b) * q; g.moveTo(x, y); g.lineTo(x + q, y); }
+          }
+        }
+        g.stroke();
+      }
+    }
     // the in-plane part of the vector field, on the same grid as the contour
     if (S.vectors) {
       const vm = vectorFor(S.field);
@@ -1972,7 +2022,7 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     await V.idle();
     if (tok !== openSeq) return null;
     Object.assign(S, { jobId, meta, labels, fields: {}, surfaces: {}, surfLoaded: false, voxels: {}, voxLoaded: false,
-                       faceData: {}, lslices: {}, fslices: {}, vvolLab: null, vvolField: null,
+                       faceData: {}, lslices: {}, fslices: {}, bslices: {}, vvolLab: null, vvolField: null,
                        hidden: sameRun ? S.hidden : {}, popac: sameRun ? S.popac : {}, network: null,
                        fem: null, femLoaded: false,
                        vecData: {}, pathData: {}, pathKey: "", vectors: false, _femAuto: false, _insideBefore: null, _facesForParticles: false });
@@ -2180,7 +2230,7 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
       phase_opacity: Object.fromEntries((S.meta.labels || []).map((l) => [l.value, S.hidden[l.value] ? 0 : (S.popac[l.value] === undefined ? 1 : +S.popac[l.value])])),
       fem_field: S.surfStyle === "fem" ? (femFieldFor(S.field) || {}).key || null : null, fem_edges: !!S.femEdges,
       camera: cameraState(), width: 1800, height: 1400, background: "white",
-      axis: S.axis2d || "z", index: S.slices[S.axis2d || "z"], outlines: S.outlines2d,
+      axis: S.axis2d || "z", index: S.slices[S.axis2d || "z"], outlines: S.outlines2d, particle_bounds: S.pbounds2d,
     };
   };
 })();

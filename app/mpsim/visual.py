@@ -1441,6 +1441,70 @@ def label_slice(view_dir, axis, index):
     return np.ascontiguousarray(out)
 
 
+# Where two particles meet (5.16.0). The structure maps carry the phase of each voxel, so touching particles of one
+# phase drew one connected region in a section of a dense packing, and nothing showed that the generator had made
+# them apart. structure_bounds.tif (beside structure_labels.tif, ZYX, uint8) holds per voxel bit 0 where its particle
+# differs from the next voxel's along x, bit 1 along y and bit 2 along z, both voxels in a particle.
+BOUNDS_FILE = "structure_bounds.tif"
+
+
+def particle_bounds(owner):
+    """The meeting faces of touching particles from the particle number of every voxel ([x, y, z], 0 = none): bit
+    0 / 1 / 2 where the voxel's particle and its neighbour's along x / y / z are two different particles."""
+    b = np.zeros(owner.shape, np.uint8)
+    for ax in range(3):
+        o = np.moveaxis(owner, ax, 0)
+        lo, hi = o[:-1], o[1:]
+        m = (lo != hi) & (lo > 0) & (hi > 0)
+        bv = np.moveaxis(b, ax, 0)
+        bv[:-1] |= m.astype(np.uint8) << np.uint8(ax)
+    return b
+
+
+def write_particle_bounds(run_dir, owner, h_um):
+    """structure_bounds.tif from the particle numbers on the solver's grid; returns the voxel faces where two
+    particles meet."""
+    import tifffile
+    b = particle_bounds(owner)
+    zyx = np.ascontiguousarray(b.transpose(2, 1, 0))
+    tifffile.imwrite(os.path.join(run_dir, BOUNDS_FILE), zyx, imagej=True, resolution=(1.0 / h_um, 1.0 / h_um),
+                     metadata={"spacing": h_um, "unit": "um", "axes": "ZYX"})
+    return int(sum(int(np.count_nonzero(b & np.uint8(1 << k))) for k in range(3)))
+
+
+def bounds_slice(view_dir, axis, index):
+    """One section of structure_bounds.tif as a 2D array [u, v] (u, v the in-plane axes in x, y, z order): bit 0
+    where the pixel's particle and the next pixel's along u are two particles, bit 1 the same along v. None when
+    the run has no such file."""
+    p = os.path.join(os.path.dirname(os.path.abspath(view_dir)), BOUNDS_FILE)
+    if not os.path.exists(p):
+        return None
+    import tifffile
+    try:
+        zyx = tifffile.memmap(p, mode="r")
+    except Exception:                                   # noqa: BLE001
+        zyx = tifffile.imread(p)
+    a = "xyz".index(axis)
+    k = int(min(max(int(index), 0), zyx.shape[2 - a] - 1))
+    if a == 2:
+        v, bu, bv = np.asarray(zyx[k]).T, 0, 1          # [x, y]
+    elif a == 1:
+        v, bu, bv = np.asarray(zyx[:, k, :]).T, 0, 2    # [x, z]
+    else:
+        v, bu, bv = np.asarray(zyx[:, :, k]).T, 1, 2    # [y, z]
+    return np.ascontiguousarray(((v >> bu) & 1) | (((v >> bv) & 1) << 1)).astype(np.uint8)
+
+
+def bounds_segments(bnd, s):
+    """Line segments (n, 2, 2) in length units along the faces where two particles meet in a section [u, v] of
+    pixel size s."""
+    iu, iv = np.nonzero(bnd & 1)
+    seg_u = np.stack([np.stack([(iu + 1) * s, iv * s], 1), np.stack([(iu + 1) * s, (iv + 1) * s], 1)], 1)
+    ju, jv = np.nonzero(bnd & 2)
+    seg_v = np.stack([np.stack([ju * s, (jv + 1) * s], 1), np.stack([(ju + 1) * s, (jv + 1) * s], 1)], 1)
+    return np.concatenate([seg_u, seg_v]).astype(float)
+
+
 # =========================================================================
 # publication renders
 # =========================================================================
@@ -2047,6 +2111,15 @@ def slice_figure(view_dir, req, out_png):
             m = (lab2 == lab["value"]).astype(float)
             if 0 < m.sum() < m.size:
                 axp.contour(xs, ys, m.T, levels=[0.5], colors="k", linewidths=0.6)
+    if req.get("particle_bounds", True):
+        # where two particles meet, at the solver's resolution: touching particles of one phase are told apart
+        bnd = bounds_slice(view_dir, ax_name, idx * st + st // 2)
+        if bnd is not None:
+            from matplotlib.collections import LineCollection
+            bnd = bnd[:meta["shape"][other[0]] * st, :meta["shape"][other[1]] * st]
+            segs = bounds_segments(bnd, s / st)
+            if len(segs):
+                axp.add_collection(LineCollection(segs, colors="k", linewidths=0.6, capstyle="projecting"))
     # the in-plane part of the vector field, as in the browser's section view:
     # length ~ sqrt(magnitude) (or one length), direction as solved
     ventry = next((x for x in meta.get("vectors", []) if x["key"] == req.get("vectors")), None)

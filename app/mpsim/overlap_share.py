@@ -194,9 +194,23 @@ def auto_rule(spec, plan):
         text = (f"no overlap - the flow through the pore space ({', '.join(pore)}): an overlap opens or closes a "
                 f"throat; a loading that does not pack is packed with less content")
     else:
+        # how the solvers of this run meet such contacts (5.16.0: the text had named the FEM also where the voxel
+        # solvers - the default from 5.15.0 - solve, and there two touching particles are joined)
+        # (5.16.0: the voxel conduction solvers separate them by resin films too - films.py, tet_overlap "separate")
+        o_ = spec.get("options") or {}
+        sep = o_.get("tet_overlap", "separate") != "merged"
+        el_vox = bool(an & {"cte", "thermomech"}) and o_.get("elastic_method", "fans") != "tet"
+        if sep:
+            how = ("each pair separated by the thinnest resin film, on the tetrahedral FEM and on the voxel "
+                   "conduction solvers (a film on every voxel face the two share; a contact resistance R_c replaces "
+                   "it between conductive fillers)")
+            if el_vox:
+                how += "; the voxel elasticity solver joins them through those faces"
+        else:
+            how = "joined through the voxel faces the two share on the voxel solvers"
         text = (f"no overlap where the loading packs; a packing that stops within {gp:g} % of its size is drawn at "
-                f"its full size where it is (touching neighbours overlap by up to {gp:g} % of their size, met as "
-                f"contacts by the tetrahedral FEM); a loading further off is not forced")
+                f"its full size where it is (touching neighbours overlap by up to {gp:g} % of their size, {how}); "
+                f"a loading further off is not forced")
     if rcp is not None:
         text += (f" - {100 * phi:.1f} vol% of particles, {100 * phi / rcp:.0f} % of the random close packing of these "
                  f"spheres ({100 * rcp:.1f} vol%, Farr-Groot)")

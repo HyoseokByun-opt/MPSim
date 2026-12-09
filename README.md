@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.15.0-0b62c4" alt="version 5.15.0">
+  <img src="https://img.shields.io/badge/version-5.16.0-0b62c4" alt="version 5.16.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
@@ -144,6 +144,22 @@ The main capabilities are listed below.
   to solve can be replaced by small ones solved again with new arrangements until the 95 % interval of every mean is
   within a target (a statistical RVE after the same paper), and the random seed is a DOE factor.
 - **Thin films.** Periodic in x and y, with the real film thickness in z and every particle inside the film.
+- **Structures on the GPU (5.16.0).** The steps that take a dense packing's time run on an NVIDIA GPU through Taichi:
+  the growth of spheres and clumps, the energy minimisation (FIRE) of spheres and of the exact shapes - polyhedra by
+  separating axes, ellipsoids by their contact function, aligned cylinders - and the Monte-Carlo moves of spheres and
+  polyhedra, made on the cells of a 3D chess board as HPMC makes them (J. A. Anderson, M. E. Irrgang and S. C. Glotzer,
+  Comput. Phys. Commun. 204, 21-30 (2016), doi:10.1016/j.cpc.2016.02.024). The kernels are the CPU code's steps; before
+  their first use they are checked against it (11 paths, to 1e-6 of the size; the CPU build of the kernels agrees to
+  1e-14 and below). A packing that stops short of its loading is packed again from fresh random starts before it counts
+  as short, spheres only below their random close packing, and a structure that still misses its loading is solved as
+  built and says so - with the densest packing found beside the loading reached. Sections draw each particle's boundary,
+  so touching particles of one phase read as separate grains.
+- **Touching particles separated by a resin film on the voxels (5.16.0).** The finite volume puts a resin film on every
+  voxel face two particles share, as thick as the gap of their surfaces there and at least the thinnest film t0, as the
+  body-fitted FEM separates them; the contacts of conductive fillers keep their contact resistance. Against the FEM with
+  films, alumina in epoxy at 0.40 / 0.267 µm voxels: spheres 40 vol% -3 / -5 %, spheres 60 vol% -13 / -12 %, cubes
+  45 vol% -11 / -9 %, polyhedra 50 vol% -14 / -10 %, where faces joined at the touching voxels read +37 to +196 %. The
+  GPU worker solves the same films.
 - **GPU and every core (5.15.0).** On a PC with an NVIDIA GPU of compute capability 6.0 or newer (Pascal to Blackwell;
   only the driver is needed) the periodic finite-volume solves and FANS - elasticity, thermal expansion and the creeping
   flow of a compression - run on the GPU through AMReX (Lawrence Berkeley National Laboratory, BSD-3-Clause), whose

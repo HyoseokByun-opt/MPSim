@@ -69,7 +69,8 @@ void Conduction::define_level (int lev, CellSource const& src_in)
                 const int a = lc[b](i - e[0], j - e[1], k - e[2]);
                 const int c = lc[b](i, j, k);
                 const bool contact = voxel && lv.contact(i - e[0], j - e[1], k - e[2], d);
-                Ba[b](i, j, k) = Real(1) / face_resistance(m, d, a, c, contact, Real(s));
+                const int fclass = contact ? lv.film_class(i - e[0], j - e[1], k - e[2]) : 0;
+                Ba[b](i, j, k) = Real(1) / face_resistance(m, d, a, c, contact, Real(s), fclass);
             });
         }
         Gpu::streamSynchronize();

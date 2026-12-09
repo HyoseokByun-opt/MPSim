@@ -25,6 +25,7 @@ import sys
 import re
 import secrets
 import shutil
+import threading
 import time
 import zipfile
 from importlib import metadata
@@ -905,6 +906,8 @@ def create_app(workspace=None, token=None, concurrency=1, limits=None):
                          "progress": j.progress, "stage": j.stage,
                          "elapsed_s": ((j.ended or time.time()) - j.started) if j.started else 0,
                          "headline": (j.summary or {}).get("headline") if j.state == "done" else None,
+                         # solved as built short of the loading entered: the list says so beside the values
+                         "loading_short": (j.summary or {}).get("loading_short") if j.state == "done" else None,
                          "queue_position": app.queue.position(j) if j.state == "queued" else 0,
                          # why a queued run waits (a free place, or memory), or
                          # a running one with its structure built (memory to solve)
@@ -1476,6 +1479,36 @@ def create_app(workspace=None, token=None, concurrency=1, limits=None):
             abort(404)
         return Response(np.ascontiguousarray(a.T).tobytes(), mimetype="application/octet-stream",
                         headers={"Cache-Control": "max-age=3600"})
+
+    bounds_lock = threading.Lock()
+    bounds_tried = set()
+
+    @app.get("/api/jobs/<jid>/bslice/<axis>/<int:k>")
+    def api_bounds_slice(jid, axis, k):
+        """Where two particles meet in one section, at the solver's resolution (uint8, first in-plane axis
+        fastest: bit 0 across the first in-plane axis, bit 1 across the second), from structure_bounds.tif. A
+        finished run made before 5.16.0 gets the file once, from the structure it kept (nothing is solved)."""
+        import numpy as np
+        from mpsim import visual as VIS
+        job = job_or_404(jid)
+        if axis not in ("x", "y", "z"):
+            abort(400)
+        view = os.path.join(job.out_dir, "view")
+        a = VIS.bounds_slice(view, axis, k)
+        if a is None and job.state == "done" and job.out_dir not in bounds_tried:
+            with bounds_lock:
+                if job.out_dir not in bounds_tried:
+                    bounds_tried.add(job.out_dir)
+                    try:
+                        from mpsim import pipeline as PL
+                        PL.bounds_for_run(job.out_dir, log=lambda *x: None)
+                    except Exception:                                # noqa: BLE001
+                        pass
+            a = VIS.bounds_slice(view, axis, k)
+        if a is None:
+            abort(404)
+        return Response(np.ascontiguousarray(a.T).tobytes(), mimetype="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
 
     @app.get("/api/jobs/<jid>/figures/<name>")
     def api_figure(jid, name):

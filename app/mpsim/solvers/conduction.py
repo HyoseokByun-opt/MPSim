@@ -70,6 +70,15 @@ def _apply(u, kx, ky, kz, out):
                                  - kz[i, j, km] * (c - u[i, j, km]))
 
 
+def _rc3(rcpair, nlab, scale, use_c):
+    """The contact resistance table with its film-class index (nlab, nlab, classes): a table of the regions alone
+    (nlab, nlab) has one class, 0; films.rc_table gives one per film class."""
+    if not use_c:
+        return np.zeros((nlab, nlab, 1))
+    rc = np.asarray(rcpair, dtype=np.float64) * scale
+    return np.ascontiguousarray(rc[:, :, None] if rc.ndim == 2 else rc)
+
+
 @njit(parallel=True, cache=True)
 def _faces(labels, vals, rpair, cmask, rcpair, use_c, axis, out):
     """Face value between cell (i,j,k) and its +axis neighbour.
@@ -97,7 +106,11 @@ def _faces(labels, vals, rpair, cmask, rcpair, use_c, axis, out):
                 else:
                     res = 0.5 / vals[a] + 0.5 / vals[b] + rpair[a, b]
                 if use_c and (cmask[i, j, k] >> axis) & 1:
-                    res += rcpair[a, b]
+                    # the contact resistance (class 0) or the resin film of the face's class (films.py, 5.16.0)
+                    c = np.int64(0)
+                    if rcpair.shape[2] > 1:
+                        c = np.int64(cmask[i, j, k] >> 3)
+                    res += rcpair[a, b, c]
                 out[i, j, k] = 1.0 / res
 
 
@@ -123,7 +136,11 @@ def _faces_v(labels, kv, rpair, cmask, rcpair, use_c, axis, out):
                 if a != b:
                     res += rpair[a, b]
                 if use_c and (cmask[i, j, k] >> axis) & 1:
-                    res += rcpair[a, b]
+                    # the contact resistance (class 0) or the resin film of the face's class (films.py, 5.16.0)
+                    c = np.int64(0)
+                    if rcpair.shape[2] > 1:
+                        c = np.int64(cmask[i, j, k] >> 3)
+                    res += rcpair[a, b, c]
                 out[i, j, k] = 1.0 / res
 
 
@@ -579,7 +596,7 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     rp = (np.zeros((nlab, nlab)) if rpair is None
           else np.asarray(rpair, dtype=np.float64) * scale)
     use_c = cmask is not None and rcpair is not None and float(np.max(rcpair)) > 0.0
-    rc = (np.asarray(rcpair, dtype=np.float64) * scale) if use_c else np.zeros((nlab, nlab))
+    rc = _rc3(rcpair, nlab, scale, use_c)
     cm = np.ascontiguousarray(cmask, dtype=np.uint8) if use_c else np.zeros((1, 1, 1), np.uint8)
     shape = labels.shape
     kf = [np.empty(shape) for _ in range(3)]
@@ -762,7 +779,7 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     rp = (np.zeros((nlab, nlab)) if rpair is None
           else np.asarray(rpair, dtype=np.float64) * scale)
     use_c = cmask is not None and rcpair is not None and float(np.max(rcpair)) > 0.0
-    rc = (np.asarray(rcpair, dtype=np.float64) * scale) if use_c else np.zeros((nlab, nlab))
+    rc = _rc3(rcpair, nlab, scale, use_c)
     cm = np.ascontiguousarray(cmask, dtype=np.uint8) if use_c else np.zeros((1, 1, 1), np.uint8)
     shape = labels.shape
     n0, n1, n2 = shape

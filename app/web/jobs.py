@@ -196,7 +196,8 @@ def _child(spec, out_dir, out_q, stop_ev, threads, gate=None):
 
 
 # what a restored run keeps of its result.json in memory
-SUMMARY_KEYS = ("name", "headline", "check_counts", "elapsed_s", "error", "preview", "aborted", "analyses", "backend")
+SUMMARY_KEYS = ("name", "headline", "check_counts", "elapsed_s", "error", "preview", "aborted", "analyses", "backend",
+                "loading_short")
 
 
 class Job:

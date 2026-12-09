@@ -36,6 +36,7 @@ from . import __version__
 from . import acoustics as AC
 from . import analytical as AN
 from . import generate as GEN
+from . import films as FL
 from . import geometry as G
 from . import morphology as MO
 from . import parallel as PAR
@@ -2807,6 +2808,43 @@ def surface_owner(viewer, N, Nz, h, ginfo, gen_phases):
     return own
 
 
+def full_owner(N, Nz, h, ginfo, gen_phases):
+    """The particle number of every voxel on the solver's grid (0 = none): a compressed box in its own shape."""
+    shape = ginfo.get("shape")
+    if shape:
+        own, _ = GEN.rasterize_owner(N, h, ginfo, gen_phases, shape=shape)
+    else:
+        own, _ = GEN.rasterize_owner(N, h, ginfo, gen_phases, Nz)
+    return own
+
+
+def bounds_for_run(run_dir, log=print):
+    """structure_bounds.tif for a run made before 5.16.0, from the structure it kept: where two particles meet,
+    for the sections. Nothing is solved. Returns the voxel faces written, or None without particles."""
+    with open(os.path.join(run_dir, "spec.normalized.json"), encoding="utf-8") as fh:
+        spec = json.load(fh)
+    with open(os.path.join(run_dir, "result.json"), encoding="utf-8") as fh:
+        plan = json.load(fh)["plan"]
+    gen_phases = _generator_phases(spec)
+    plan.setdefault("skin", film_skin(spec, plan) if plan.get("film") else None)
+    key = structure_key(gen_phases, plan, contacts_key(spec["options"]), spec["rve"]["seed"],
+                        wants_contact_faces(spec), sheared=shear_key(spec), dispersion=spec["rve"].get("dispersion"))
+    got = load_structure([run_dir], key)
+    if got is None:
+        raise FileNotFoundError("this run kept no structure")
+    gen_labels, ginfo, _ = got
+    if not len((ginfo.get("particles") or {}).get("codes", [])):
+        return None
+    h = plan["h_um"]
+    Nz = int(plan["Nz"]) if plan.get("film") else None
+    own = full_owner(plan["N"], Nz, h, ginfo, gen_phases)
+    if tuple(own.shape) != tuple(gen_labels.shape):
+        raise ValueError(f"the particles drawn again ({own.shape}) do not fit the structure ({gen_labels.shape})")
+    n = V.write_particle_bounds(run_dir, own, h)
+    log(f"   particle boundaries for the sections: {n:,} voxel faces where two particles meet")
+    return n
+
+
 def rebuild_view(run_dir, log=print):
     """Rebuild the 3D surfaces of a finished run from the structure it kept:
     the smooth per-particle skins, the voxel faces and the field values on
@@ -3139,6 +3177,69 @@ def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None):
             log("   (a film: the particles' own anisotropy is not applied - their k is used; a matrix anisotropic "
                 "along the box axes is)")
     return out
+
+
+# Resin films between touching particles on the voxels (films.py, 5.16.0): on while a realisation's contact mask
+# carries them; every conduction-type solve then takes the contact table with its film classes
+_VOXEL_FILMS = {"on": False}
+
+
+def voxel_films_wanted(spec, need):
+    """Whether the voxel solves of this run separate touching particles by resin films: the overlap treatment
+    "separate" (options.tet_overlap, the default; it is the FEM's too) and a conduction-type property on the voxels."""
+    if (spec.get("options") or {}).get("tet_overlap", "separate") != "separate":
+        return False
+    return any(k in need for k in ("thermal", "electrical", "dielectric", "magnetic", "thermomech", "joule"))
+
+
+def voxel_films(spec, ginfo, gen_phases, labels, own, h, log):
+    """The contact mask with the resin films of every pair of touching particles (films.film_mask), as the FEM
+    separates them: the thinnest film t0 (film_t0) at the closest point, the gap of the surfaces beside it; the
+    contacts of the network of conductive fillers (contact_network, as on the FEM) stay true contacts with their
+    R_c, and particles of a phase whose overlap is permitted stay joined. Returns (mask, stats) or None."""
+    parts = (ginfo or {}).get("particles") or {}
+    n = len(parts.get("codes", []))
+    if n == 0:
+        return None
+    gph = np.asarray(parts["phase"], np.int64)
+    nph = len(spec["phases"])
+    solid = np.array([q < nph and not spec["phases"][q].get("void") for q in gph], bool)
+    t0_um, why = film_t0(spec, ginfo)
+    film = bool(ginfo.get("film"))
+    Lg = [own.shape[0] * h, own.shape[1] * h, own.shape[2] * h]
+    net = contact_network(spec, {"ginfo": ginfo, "gen_phases": gen_phases},
+                          {"L": Lg, "per": [True, True, not film], "t0_um": t0_um}, labels, log)
+    contacts = set()
+    pr = net.get("pairs") or {}
+    if len(net.get("sel", [])):
+        for a, b in zip(np.asarray(pr["a"])[net["sel"]], np.asarray(pr["b"])[net["sel"]]):
+            contacts.add((int(min(a, b)), int(max(a, b))))
+    merged = set()
+    ja, jb = net.get("joined", (np.zeros(0), np.zeros(0), None))[:2]
+    for a, b in zip(ja, jb):
+        merged.add((int(min(a, b)), int(max(a, b))))
+    # particles of one phase whose overlap is permitted are joined wherever they meet
+    ovl = np.array([bool(gen_phases[q].get("overlap")) if q < len(gen_phases) else False for q in gph], bool)
+    t = time.time()
+    mask, st = FL.film_mask(own, ginfo, h, t0_um, solid, no_film_pairs=contacts, merged_pairs=merged,
+                            merged_phase=np.where(ovl, gph, -1), zper=not film)
+    st["contacts"] = len(contacts)
+    log(f"    resin films between touching particles (Separated, as on the FEM): {st['film_pairs']:,} pairs on "
+        f"{st['film_faces']:,} voxel faces, the thinnest film {1000 * t0_um:.3g} nm ({why.split(':')[0]})"
+        + (f", median film {1000 * st['gap_median_um']:.3g} nm" if st.get("gap_median_um") is not None else "")
+        + (f"; {st['overlap_pairs']:,} overlapping pairs moved apart by their overlap" if st.get("overlap_pairs") else "")
+        + (f"; {len(contacts):,} true contacts of conductive fillers keep R_c" if contacts else "")
+        + f" ({time.time() - t:.1f} s)")
+    return mask, st
+
+
+def _film_rc(rcpair, vals, nlab=None):
+    """The contact table of a solve: with its film classes while the realisation's mask carries films (the film
+    is the main matrix, label 0), as given otherwise."""
+    if not _VOXEL_FILMS["on"]:
+        return rcpair
+    v = np.asarray(vals, float)
+    return FL.rc_table(rcpair, int(nlab or len(v)), float(v[0]))
 
 
 def thermal_interfaces(spec, h_um, area_ratio):
@@ -3697,7 +3798,14 @@ def _fine_grid(spec, ginfo, gen_phases, N, h, n_max):
     if gen_f is None:
         return "a network phase cannot be redrawn on another grid"
     labels_f, _, _ = build_labels(spec, gen_f, ginfo, hf)
-    return {"labels": labels_f, "N": Nf, "h": hf, "nz": nzf}
+    out = {"labels": labels_f, "N": Nf, "h": hf, "nz": nzf}
+    if _VOXEL_FILMS["on"]:
+        # the resin films of the finer grid's faces (5.16.0): the same pairs, their films where these faces lie
+        own_f, _ = GEN.rasterize_owner(Nf, hf, ginfo, gen_phases, nzf)
+        got = voxel_films(spec, ginfo, gen_phases, labels_f, own_f, hf, lambda *a: None)
+        if got is not None:
+            out["cmask"] = got[0]
+    return out
 
 
 def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_ratio, results, backend, log,
@@ -3762,7 +3870,7 @@ def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_rati
         if key == "thermal":
             vals = thermal_values(spec, gas_factor)
             rpair, rcpair = thermal_interfaces(spec, hf, area_ratio)
-            if rcpair is not None:
+            if rcpair is not None and fine.get("cmask") is None:
                 log(f"    resolution check: {COND[key]['title']} skipped (contact resistances need the contact "
                     f"faces of the finer grid)")
                 continue
@@ -3772,10 +3880,14 @@ def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_rati
                 continue
         else:
             vals = np.array(S.label_values(spec["labels"], COND[key]["prop"]), float)
-            if key == "electrical" and electrical_contacts(spec, hf) is not None:
-                log(f"    resolution check: {COND[key]['title']} skipped (contact resistances need the contact "
-                    f"faces of the finer grid)")
-                continue
+            if key == "electrical":
+                rcpair = electrical_contacts(spec, hf)
+                if rcpair is not None and fine.get("cmask") is None:
+                    log(f"    resolution check: {COND[key]['title']} skipped (contact resistances need the contact "
+                        f"faces of the finer grid)")
+                    continue
+        cm_f = fine.get("cmask")
+        rcpair = _film_rc(rcpair, vals) if cm_f is not None else None
         v_used, _ = CD.contrast_policy(labels_f, vals, di, spec["options"]["contrast_cap"], {}, film=bool(spec["rve"].get("film")))
         t0 = time.time()
         if ("res:" + key, d) in pre:
@@ -3783,6 +3895,7 @@ def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_rati
         elif primary in ("fv", "tet") or rpair is not None:
             # (the tetrahedral elements: the voxel solve on the finer grid stands beside them as a second opinion)
             kf = _fv(spec, labels_f, v_used, di, hf, log=log, tol=spec["options"]["tol"], rpair=rpair,
+                     cmask=cm_f if rcpair is not None else None, rcpair=rcpair,
                      should_stop=should_stop, film=film)["k_eff"]
         else:
             kf = PB.conductivity(labels_f, v_used, d, hf * 1e-6, kind=COND[key]["kind"], tol=spec["options"]["tol"],
@@ -4019,6 +4132,7 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
             vals = np.array(S.label_values(table, COND[key]["prop"]), float)
             if key == "electrical":
                 rcpair = electrical_contacts(spec, h)
+        rcpair = _film_rc(rcpair, vals)
         an = aniso if key == "thermal" else None
         be = cond_backend_of(spec, backend, key)
         if be.partition("+")[0] == "tet" and an is None and (key in ("thermal", "electrical")
@@ -4125,19 +4239,22 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
                     continue      # the finer tetrahedral mesh is solved in the run's own process (resolution_check)
                 vals = thermal_values(spec, gas_factor)
                 rpair, rcpair = thermal_interfaces(spec, fine["h"], area_ratio)
-                if rcpair is not None or any(M.k_axes(t["props"]) for t in spec["labels"]):
+                if (rcpair is not None and fine.get("cmask") is None) or any(M.k_axes(t["props"]) for t in spec["labels"]):
                     continue
             else:
                 vals = np.array(S.label_values(spec["labels"], COND[key]["prop"]), float)
-                if key == "electrical" and electrical_contacts(spec, fine["h"]) is not None:
-                    continue
+                if key == "electrical":
+                    rcpair = electrical_contacts(spec, fine["h"])
+                    if rcpair is not None and fine.get("cmask") is None:
+                        continue
+            rcpair = _film_rc(rcpair, vals) if fine.get("cmask") is not None else None
             v_used, _ = CD.contrast_policy(fine["labels"], vals, "xyz".index(d0), opts["contrast_cap"], {}, film=bool(spec["rve"].get("film")))
             be = "fv" if (primary == "fv" or rpair is not None) else primary
             add(PAR.cond_task, "fe" if be == "fe" else "fv",
                 {"key": "res:" + key, "d": d0, "kind": COND[key]["kind"], "backend": be,
                  "name": f"Resolution check {COND[key]['title']} {d0}",
                  "vals": np.asarray(v_used, float), "voxel_m": fine["h"] * 1e-6, "tol": opts["tol"],
-                 "fields": False, "rpair": rpair, "rcpair": None, "cmask": None,
+                 "fields": False, "rpair": rpair, "rcpair": rcpair, "cmask": "fine" if rcpair is not None else None,
                  "film": bool(spec["rve"].get("film")), "_fine": True},
                 units=1.0 / max(1, sum(1 for k in COND if k in need)))
             tasks[-1][1]["mem_gb"] = mem_of["fv"] * fine["labels"].size / max(n_vox, 1)
@@ -4180,13 +4297,15 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     flow_path = pool.share(flow["labels"], "flow") if any(t.get("_flow") for _, t in tasks) else None
     fine_path = pool.share(rcheck["fine"]["labels"], "fine") if any(t.get("_fine") for _, t in tasks) else None
     cm_path = pool.share(contact_mask.astype(np.uint8), "cmask") if contact_mask is not None else None
+    fcm_path = (pool.share(rcheck["fine"]["cmask"], "fcmask") if any(t.get("cmask") == "fine" for _, t in tasks)
+                else None)
     aid_path = (pool.share(aniso["aid"], "aid") if aniso is not None and aniso.get("aid") is not None
                 and any((t.get("aniso") or {}).get("aid") == "use" for _, t in tasks) else None)
     for _, t in tasks:
         t["labels"] = flow_path if t.get("_flow") else fine_path if t.get("_fine") else lab_path
         t["tmp"] = pool.tmp
         if "cmask" in t:
-            t["cmask"] = cm_path if t.get("cmask") == "use" else None
+            t["cmask"] = cm_path if t.get("cmask") == "use" else fcm_path if t.get("cmask") == "fine" else None
         if (t.get("aniso") or {}).get("aid") == "use":
             t["aniso"] = dict(t["aniso"], aid=aid_path)
     kinds = {}
@@ -4574,6 +4693,7 @@ def _thermomech_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact
     tol = 1e-5 if spec["rve"]["quality"] == "fast" else 1e-6
     k_vals = thermal_values(spec, gas_factor)
     rpair, rcpair = thermal_interfaces(spec, h_um, area_ratio)
+    rcpair = _film_rc(rcpair, k_vals)
     sub_name = str((tm.get("substrate") or {}).get("name") or "a substrate").split(" (")[0]
     sup = {"free": "free film", "held": "held flat", "substrate": f"on {sub_name}"}[tm["support"]]
     prog.stage("Thermal stress and warpage",
@@ -4628,6 +4748,7 @@ def _joule_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact_mask
     sig_used, policy = CD.contrast_policy(labels, sig, 2, spec["options"]["contrast_cap"], {}, film=True)
     k_vals = thermal_values(spec, gas_factor)
     rpair, rcpair = thermal_interfaces(spec, h_um, area_ratio)
+    rcpair = _film_rc(rcpair, k_vals)
     n = len(jo["values"])
     word = "current density" if jo["control"] == "current" else "voltage"
     prog.stage("Joule heating", f"{n} steps of the {word} · potential and temperature solved in turn to 1 mK "
@@ -4935,7 +5056,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
     if prev is not None and not need and not spec.get("preview"):
         log(f"== {spec['name']}")
         log("   Every selected analysis is already in this run with the same inputs; nothing is computed again.")
-        return _clean({k: prev.get(k) for k in ("name", "elapsed_s", "headline", "check_counts", "backend")})
+        return _clean({k: prev.get(k) for k in ("name", "elapsed_s", "headline", "check_counts", "backend",
+                                                 "loading_short")})
     opts = spec["options"]
     backend = opts["backend"]
     # PuMA is imported (1.4 s) only by a run that uses it
@@ -5019,6 +5141,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         j_.cancel()
     checks = list(plan["checks"])
     labels = None
+    # a structure that misses its loading and is solved as built (the default from 5.16.0): what each phase reached
+    loading_short = None
 
     pool_box = {}
     # ------------------------------------------------------ live results
@@ -5665,6 +5789,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             except OSError:
                 pass
         else:
+            from . import gpu_pack as GPK
+            GPK.set_mode(opts.get("gen_gpu", "auto"))
             gen_labels, ginfo = GEN.generate(N, h, gen_phases, seed=seed, log=log, should_stop=should_stop,
                                              contacts=opts["contacts"], gap_vox=opts.get("particle_gap_vox") or 2.0,
                                              overlap_steps=overlap_steps(opts),
@@ -5712,6 +5838,23 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         del gen_labels
         for n in notes:
             log("   · " + n)
+        # resin films between touching particles on the voxels (5.16.0): the voxel solves separate them as the FEM
+        # does (films.py); the contact mask then carries the film of every face two particles share
+        own_r, film_stats = None, None
+        _VOXEL_FILMS["on"] = False
+        if voxel_films_wanted(spec, need) and (
+                any(k in need and cond_backend_of(spec, backend, k).partition("+")[0] != "tet" for k in COND)
+                or need & {"thermomech", "joule"}):
+            try:
+                own_r = full_owner(N, Nz, h, ginfo, gen_phases)
+                if tuple(own_r.shape) == tuple(labels.shape):
+                    got = voxel_films(spec, ginfo, gen_phases, labels, own_r, h, log)
+                    if got is not None:
+                        contact_mask, film_stats = got
+                        _VOXEL_FILMS["on"] = True
+            except Exception as e:                                   # noqa: BLE001
+                log(f"   !! the resin films between touching particles could not be drawn ({type(e).__name__}: {e}); "
+                    f"touching particles are joined on the voxels in this run")
         counts = np.bincount(labels.ravel(), minlength=len(table))
         vf_labels = counts / labels.size
         rinfo = {"seed": seed, "route": ginfo["route"], "seconds": ginfo["seconds"],
@@ -5735,7 +5878,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                  "dispersion": ginfo.get("dispersion"),
                  "sections": ginfo.get("sections"),
                  "phases": ginfo["phases"], "vf_labels": vf_labels.tolist(),
-                 "interface_area_ratio": {str(k): v for k, v in area_ratio.items()}}
+                 "interface_area_ratio": {str(k): v for k, v in area_ratio.items()},
+                 "voxel_films": film_stats}
         log(f"   realisation {r+1}: {ginfo['route']} · {ginfo['seconds']:.1f} s · "
             + ", ".join(f"{t['name']} {100*v:.2f}%" for t, v in zip(table, vf_labels)))
         if first:
@@ -5777,6 +5921,18 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 export_structure(out_dir, labels, table, h, vf_labels)
             except Exception as e:                                   # noqa: BLE001
                 log(f"   (structure.tif could not be written: {e})")
+            # where two particles meet, for the sections (5.16.0): touching particles of one phase are told apart
+            if len((ginfo.get("particles") or {}).get("codes", [])):
+                try:
+                    t_b = time.time()
+                    own_b = own_r if own_r is not None else full_owner(N, Nz, h, ginfo, gen_phases)
+                    if tuple(own_b.shape) == tuple(labels.shape):
+                        nb_ = V.write_particle_bounds(out_dir, own_b, h)
+                        log(f"   particle boundaries for the sections: {nb_:,} voxel faces where two particles meet "
+                            f"({time.time() - t_b:.1f} s)")
+                    del own_b
+                except Exception as e:                               # noqa: BLE001
+                    log(f"   (the particle boundaries of the sections could not be written: {e})")
             # 5.6.6: the sizes the structure holds against those the input draws (every dimension), and the
             # particles as files another program rebuilds the same structure from
             if len((ginfo.get("particles") or {}).get("codes", [])):
@@ -5799,10 +5955,12 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         res_r = {}
 
         live("structure")
-        if first and opts.get("loading_short", "stop") == "stop" and not spec.get("particles_in"):
-            # a particle phase far from its loading (the volume-fraction check fails) is not solved: up to 5.8.0
-            # the run went on (irregular grains asked at 61.38 vol% were solved at the 40.6 % the random
-            # placement had reached, with a failed check in the list)
+        if first and not spec.get("particles_in"):
+            # a particle phase far from its loading (the volume-fraction check fails). Up to 5.8.0 the run went on
+            # with only a failed check in the list (irregular grains asked at 61.38 vol% were solved at the 40.6 %
+            # the random placement had reached, and read as if at 61 %); from 5.9.0 to 5.15.0 the run stopped. From
+            # 5.16.0 it is solved as built by default, and the loading reached is stated with every result (the
+            # overview, the run list, the report); 'stop' keeps the stop.
             short_ = [c for c in checks if str(c.get("id", "")).startswith("vf_") and c.get("status") == "fail"]
             # a content the packing left out on purpose (the loading does not pack without overlap and the overlap
             # Auto does not force it) stops the run once it is beyond the level's tolerance, whatever the voxel
@@ -5810,7 +5968,38 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             tol_ = R.QUALITY.get(spec["rve"].get("quality"), R.QUALITY["standard"])["vf_tol"]
             short_ += [c for c in checks if c.get("id") == "left_out" and float(c.get("value") or 1.0) < 1.0 - tol_
                        and not short_]
-            if short_:
+            if short_ and opts.get("loading_short", "continue") != "stop":
+                loading_short = {
+                    "phases": [{"name": p_["name"], "target": float(p_["vf_target"]), "reached": float(p_["vf_voxel"])}
+                               for p_ in ginfo["phases"] if float(p_.get("vf_target") or 0.0) > 0],
+                    "content_factor": (float(ginfo["left_out"]["content_factor"]) if ginfo.get("left_out") else None)}
+                tot_t = sum(p_["target"] for p_ in loading_short["phases"])
+                tot_r = sum(p_["reached"] for p_ in loading_short["phases"])
+                loading_short.update(target=tot_t, reached=tot_r)
+                # the loading the particles hold (5.16.0): the densest packing of the random starts at the full
+                # content, and for spheres their random close packing (Farr-Groot)
+                lo_ = ginfo.get("left_out") or {}
+                if lo_.get("scale_reached"):
+                    loading_short["densest"] = tot_t * float(lo_["scale_reached"]) ** 3
+                if lo_.get("starts"):
+                    loading_short["starts"] = int(lo_["starts"])
+                if lo_.get("rcp"):
+                    loading_short["rcp"] = float(lo_["rcp"])
+                lim_ = ""
+                if loading_short.get("densest"):
+                    lim_ += (f"; the densest packing found holds {100 * loading_short['densest']:.2f} vol%"
+                             + (f" ({loading_short['starts']} random starts)" if loading_short.get("starts") else ""))
+                if loading_short.get("rcp"):
+                    lim_ += f"; random close packing of these spheres (Farr-Groot): {100 * loading_short['rcp']:.1f} vol%"
+                log(f"  !! the structure misses the loading entered: solved as built at {100 * tot_r:.2f} vol% of "
+                    f"particles (entered {100 * tot_t:.2f} vol%; "
+                    + ", ".join(f"{p_['name']} {100 * p_['reached']:.2f} of {100 * p_['target']:.2f} %"
+                                for p_ in loading_short["phases"])
+                    + lim_
+                    + "). Every result below is for the loading reached. What reaches the loading: progressive "
+                      "overlap with a larger share (Structure - Gap between particles), a broader size distribution, "
+                      "a finer voxel for particles a few voxels thin, or a lower loading")
+            elif short_:
                 why = "; ".join((f"{c['label'].split(':')[0]}: {c.get('note', '')}" if c.get("id") != "left_out" else
                                  f"{100 * float(c['value']):.1f} % of the target content packs with the sizes entered "
                                  f"(the overlap Auto does not force a loading further than 2 % of the size beyond what "
@@ -5828,8 +6017,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                     f"it is not solved. The structure is kept in the run folder (structure.tif, particles.csv) for a "
                     f"look. What reaches the loading: progressive overlap with a larger share (Structure - Gap between "
                     f"particles), a broader size distribution, a finer voxel for particles a few voxels thin, or a "
-                    f"lower loading. Simulation - options - 'A structure that misses its loading: is solved as built' solves "
-                    f"it as it is.")
+                    f"lower loading. Simulation - options - 'A structure that misses its loading: is solved as built' "
+                    f"(the default) solves it as it is.")
 
         # ---- pore space: total, open and closed -------------------------
         void_mask = np.isin(labels, void_labels) if void_labels else None
@@ -5898,6 +6087,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 vals = np.array(S.label_values(table, COND[key]["prop"]), float)
                 if key == "electrical":
                     rcpair = electrical_contacts(spec, h)
+            rcpair = _film_rc(rcpair, vals)
             out = _cond_solve(key, labels, vals, spec, h, backend, prog, log, event, should_stop,
                               viewer if first else None, first, rpair=rpair,
                               cmask=contact_mask if rcpair is not None else None, rcpair=rcpair, pre=pre_cond,
@@ -6775,6 +6965,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         "particles_csv": os.path.exists(os.path.join(out_dir, "particles.csv")),
         "source": "image" if spec.get("image") else ("particle_list" if spec.get("particles_in") else "generated"),
         "check_counts": {s: sum(1 for c in checks if c["status"] == s) for s in ("pass", "warn", "fail")},
+        # solved as built at a loading short of the one entered (None: the loading was reached)
+        "loading_short": loading_short,
     }
     _dump(os.path.join(out_dir, "result.json"), summary)
     try:
@@ -6785,7 +6977,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         log(traceback.format_exc())
     log(f"== completed in {time.time() - t_start:.1f} s · checks: {summary['check_counts']['pass']} passed, "
         f"{summary['check_counts']['warn']} warnings, {summary['check_counts']['fail']} failed")
-    return _clean({k: summary[k] for k in ("name", "elapsed_s", "headline", "check_counts", "backend")})
+    return _clean({k: summary[k] for k in ("name", "elapsed_s", "headline", "check_counts", "backend", "loading_short")})
 
 
 def headline_numbers(props, comp):

@@ -27,7 +27,8 @@ struct MaterialView {
     int nlab = 1;
     const Real* k = nullptr;
     const Real* rpair = nullptr;     // nlab * nlab, or nullptr
-    const Real* rcpair = nullptr;    // nlab * nlab, or nullptr
+    const Real* rcpair = nullptr;    // nlab * nlab * ncls, or nullptr
+    int ncls = 1;                    // film classes of a contact face (5.16.0): 1 = the regions' contact resistance only
 };
 
 struct LabelView {
@@ -51,17 +52,27 @@ struct LabelView {
     {
         return cmask != nullptr && ((cmask[index(i, j, k)] >> d) & 1);
     }
+    // the resin-film class of the voxel's contact faces (bits 3-7 of the mask; 0 = a true contact), MPSim films.py
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    int film_class (int i, int j, int k) const noexcept
+    {
+        return cmask == nullptr ? 0 : static_cast<int>(cmask[index(i, j, k)] >> 3);
+    }
 };
 
 // The face resistance of MPSim's finite volume between labels a and b (the two half cells in series, plus the
 // interface resistance between different labels, plus the contact resistance on a contact face), for a face of a
 // cell `ratio` voxels wide (resistances per voxel size scale with 1/ratio; coarse faces never carry them).
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-Real face_resistance (MaterialView const& m, int d, int a, int b, bool contact, Real ratio) noexcept
+Real face_resistance (MaterialView const& m, int d, int a, int b, bool contact, Real ratio, int fclass = 0) noexcept
 {
     Real r = Real(0.5) / m.k[d * m.nlab + a] + Real(0.5) / m.k[d * m.nlab + b];
     if (a != b && m.rpair != nullptr) { r += m.rpair[a * m.nlab + b] / ratio; }
-    if (contact && m.rcpair != nullptr) { r += m.rcpair[a * m.nlab + b] / ratio; }
+    if (contact && m.rcpair != nullptr) {
+        // the contact resistance of the regions (class 0), or the resin film of the face's class
+        const int c = (m.ncls > 1 && fclass < m.ncls) ? fclass : 0;
+        r += m.rcpair[(a * m.nlab + b) * m.ncls + c] / ratio;
+    }
     return r;
 }
 

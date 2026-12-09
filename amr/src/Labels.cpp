@@ -116,7 +116,8 @@ void Materials::set (int nlab, amrex::Vector<Real> const& k_axes, amrex::Vector<
     };
     up(k_axes, m_k);
     if (!rpair.empty() && static_cast<int>(rpair.size()) != nlab * nlab) { amrex::Abort("mpsim_amr: rpair size"); }
-    if (!rcpair.empty() && static_cast<int>(rcpair.size()) != nlab * nlab) { amrex::Abort("mpsim_amr: rcpair size"); }
+    // rcpair: nlab * nlab (the regions' contact resistance) or nlab * nlab * ncls (with the film classes, 5.16.0)
+    if (!rcpair.empty() && static_cast<int>(rcpair.size()) % (nlab * nlab) != 0) { amrex::Abort("mpsim_amr: rcpair size"); }
     up(rpair, m_rpair);
     up(rcpair, m_rcpair);
     amrex::Gpu::streamSynchronize();
@@ -124,6 +125,7 @@ void Materials::set (int nlab, amrex::Vector<Real> const& k_axes, amrex::Vector<
     m_view.k = m_k.data();
     m_view.rpair = rpair.empty() ? nullptr : m_rpair.data();
     m_view.rcpair = rcpair.empty() ? nullptr : m_rcpair.data();
+    m_view.ncls = rcpair.empty() ? 1 : static_cast<int>(rcpair.size()) / (nlab * nlab);
 }
 
 }  // namespace mpamr

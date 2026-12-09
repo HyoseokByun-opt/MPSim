@@ -131,7 +131,7 @@ def on_gpu():
 
 def _gpu_checked(cmd):
     """The GPU worker against the built-in finite volume on a small three-phase cell (contrast 150, an interface
-    resistance, contact faces): the columns must agree to 1e-6. The answer is kept per executable (path, size,
+    resistance, contact faces, resin films of every class): the columns must agree to 1e-6. The answer is kept per executable (path, size,
     date) in the temporary folder, so it is found once per installation."""
     exe = Path(cmd[-1])
     try:
@@ -159,6 +159,13 @@ def _gpu_checked(cmd):
     rc = np.zeros((3, 3))
     rc[1, 2] = rc[2, 1] = 2.0
     vals = [0.2, 30.0, 5.0]
+    # resin films between touching particles (5.16.0): a film class in the upper bits of half the contact voxels,
+    # the contact table with its class index
+    from .. import films as FL
+    has = cm != 0
+    cls = rng.integers(1, FL.NCLS, lab.shape).astype(np.uint8) * (rng.random(lab.shape) < 0.5)
+    cm = cm | ((cls * has).astype(np.uint8) << np.uint8(3))
+    rc = FL.rc_table(rc, 3, vals[0])
     try:
         ref = CD.solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc)
         r = _solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc, h_um=1.0)

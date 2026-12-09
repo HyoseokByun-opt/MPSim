@@ -414,6 +414,264 @@ def t_grid_rounding():
     return "; ".join(out)
 
 
+@check("Structure generation on the GPU (5.16.0): the Taichi kernels of the clump relaxation, of the energy "
+       "minimisations (spheres, polyhedra, ellipsoids, cylinders) and of the Monte-Carlo moves on the board (spheres, "
+       "polyhedra) - here their CPU build, the code a GPU runs - give the CPU code's steps from random states",
+       quick=False)
+def t_gen_gpu_kernels():
+    from mpsim import gpu_pack as GP
+    old = os.environ.get("MPSIM_GEN_GPU")
+    os.environ["MPSIM_GEN_GPU"] = "cpu"
+    try:
+        GP._STATE["checked"] = None
+        ok = GP.self_check()
+        why = GP._STATE["why"]
+    finally:
+        GP._STATE["checked"] = None
+        if old is None:
+            os.environ.pop("MPSIM_GEN_GPU", None)
+        else:
+            os.environ["MPSIM_GEN_GPU"] = old
+    expect(ok, why)
+    return why
+
+
+@check("Structure generation on this computer's NVIDIA GPU (5.16.0): where a GPU answers, the GPU kernels' self-check on "
+       "it, then the same packing steps timed on the GPU and on the CPU - 200 Monte-Carlo sweeps of 39,304 spheres (the "
+       "acceptance alike, no overlap) and 3 sweeps of the polyhedra's board moves (the same result); not run without "
+       "an NVIDIA GPU", quick=True)
+def t_gen_gpu_here():
+    from mpsim import generate as GEN
+    from mpsim import gpu_pack as GP
+    from mpsim.solvers import suspension as SU
+    if SU.cuda_device_count() == 0:
+        return "not run: no NVIDIA GPU on this computer (the kernels' CPU build is checked by 'Structure generation on the GPU')"
+    old = os.environ.get("MPSIM_GEN_GPU")
+    out = []
+    try:
+        os.environ["MPSIM_GEN_GPU"] = "auto"
+        GP.set_mode("auto")
+        GP._STATE["checked"] = None
+        expect(GP._arch() == "cuda", f"Taichi did not start on the GPU: {GP._STATE['why']}")
+        t = time.time()
+        ok = GP.self_check()
+        expect(ok, "the self-check on the GPU failed: " + GP._STATE["why"])
+        out.append(f"self-check on the GPU passed ({time.time() - t:.0f} s with compiling)")
+        # spheres on a jittered lattice, 40 % of the box: 200 sweeps of moves
+        k = 34
+        g_ = np.stack(np.meshgrid(*[np.arange(k)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5
+        rng = np.random.default_rng(2)
+        x0 = g_ * 1.0 + rng.uniform(-0.05, 0.05, g_.shape)
+        r = np.full(len(x0), 0.45)
+        rates, secs = {}, {}
+        for mode in ("auto", "off"):
+            os.environ["MPSIM_GEN_GPU"] = mode
+            x = np.ascontiguousarray(np.mod(x0, float(k)))
+            t = time.time()
+            rates[mode] = GEN.mc_sweeps(x, r, float(k), 200, 0.05, 7)
+            secs[mode] = time.time() - t
+            ci, cj, cd = GEN._sphere_pairs(x, r, np.array([k, k, k], float), factor=1.0)
+            expect(cd.size == 0 or float(np.min(cd / (r[ci] + r[cj]))) >= 1.0 - 1e-9, f"{mode}: spheres overlap")
+        # the board refuses the moves that would leave their cell (a few % of them), the CPU's blocks fewer
+        expect(abs(rates["auto"] - rates["off"]) < 0.10, f"acceptance {rates}")
+        out.append(f"200 sweeps of {len(r):,} spheres: GPU {secs['auto']:.1f} s, CPU {secs['off']:.1f} s "
+                   f"(acceptance {100 * rates['auto']:.0f} / {100 * rates['off']:.0f} %)")
+        os.environ["MPSIM_GEN_GPU"] = "auto"
+        t = time.time()
+        err = GP._check_poly_mc(GEN)
+        expect(err < GP.CHECK_TOL, f"polyhedra's board moves differ by {err:.1e}")
+        out.append(f"polyhedra's board moves: GPU = CPU ({err:.0e}, {time.time() - t:.0f} s for both)")
+    finally:
+        GP._STATE["checked"] = None
+        if old is None:
+            os.environ.pop("MPSIM_GEN_GPU", None)
+        else:
+            os.environ["MPSIM_GEN_GPU"] = old
+    return "; ".join(out)
+
+
+@check("A packing made by the GPU kernels (their CPU build here) is another sample of the Numba packing: spheres at "
+       "60 vol% (clump relaxation) and at 63 vol% (jamming) reach the same loading, with touching pairs per sphere "
+       "within 10 % (the scatter between two samples of some 2,000 spheres)", quick=False)
+def t_gen_gpu_packing():
+    from mpsim import generate as GEN
+    from mpsim import gpu_pack as GP
+    old = os.environ.get("MPSIM_GEN_GPU")
+    out = []
+    try:
+        for vf, L in ((60, 20.0), (63, 18.0)):
+            ph = [dict(name="s", shape="sphere", size_um={"d": 1.6}, dist={"type": "mono"}, vf=vf / 100.0,
+                       orientation={"mode": "iso"}, overlap=False, gap_frac=0.0)]
+            res = {}
+            for mode in ("off", "cpu"):
+                os.environ["MPSIM_GEN_GPU"] = mode
+                GP._STATE["said"] = None
+                lab, info = GEN.generate(int(L / 0.2), 0.2, ph, seed=5, log=lambda *a: None, contacts="keep")
+                n = len(info["particles"]["codes"])
+                res[mode] = (float(info["phases"][0]["vf_voxel"]), info.get("touching_pairs", 0) / max(n, 1), n,
+                             info["route"])
+            (vf0, t0, n0, r0), (vf1, t1, _, r1) = res["off"], res["cpu"]
+            expect(r0 == r1 and abs(vf1 - vf0) < 0.004 and abs(t1 / max(t0, 1e-9) - 1.0) < 0.10,
+                   f"{vf} vol%: Numba {vf0:.4f}, {t0:.2f} pairs/sphere ({r0}); Taichi {vf1:.4f}, {t1:.2f} ({r1})")
+            out.append(f"{vf} vol% ({n0} spheres): {100 * vf0:.2f} / {100 * vf1:.2f} %, touching pairs per sphere "
+                       f"{t0:.2f} / {t1:.2f}")
+    finally:
+        if old is None:
+            os.environ.pop("MPSIM_GEN_GPU", None)
+        else:
+            os.environ["MPSIM_GEN_GPU"] = old
+    return "; ".join(out)
+
+
+@check("A packing is not given up on its first start (5.16.0): a first start that stops at 0.95 of the size is followed by "
+       "fresh random starts that reach the loading (spheres by the jamming protocol, polyhedra by their exact packing), "
+       "one seed gives one structure; spheres above their random close packing start no more", quick=False)
+def t_restarts():
+    from mpsim import generate as GEN
+    out = []
+    old_env = os.environ.get("MPSIM_GEN_GPU")
+    os.environ["MPSIM_GEN_GPU"] = "off"
+    try:
+        def build(ph, N, h, patch_name, seed=5):
+            orig = getattr(GEN, patch_name)
+            calls = {"n": 0}
+
+            def short_first(*a, **k):
+                r = orig(*a, **k)
+                calls["n"] += 1
+                if calls["n"] == 1:                    # the first start stops short
+                    return r[:-1] + (0.95,)
+                return r
+            setattr(GEN, patch_name, short_first)
+            lines = []
+            try:
+                lab, info = GEN.generate(N, h, ph, seed=seed, log=lambda *a: lines.append(" ".join(map(str, a))),
+                                         contacts="keep")
+            finally:
+                setattr(GEN, patch_name, orig)
+            return lab, info, chr(10).join(lines), calls["n"]
+        # equal spheres at 63 vol%, 98 % of their random close packing: the jamming protocol packs them first
+        sph = [dict(name="s", shape="sphere", size_um={"d": 1.6}, dist={"type": "mono"}, vf=0.63,
+                    orientation={"mode": "iso"}, overlap=False, gap_frac=0.0)]
+        lab, info, txt, n = build(sph, 80, 0.2, "jam_spheres")
+        vf = float(info["phases"][0]["vf_voxel"])
+        expect("fresh random start (2 of up to 3)" in txt and n >= 2 and abs(vf - 0.63) < 0.015,
+               f"spheres: {n} starts, {100 * vf:.2f} vol%")
+        out.append(f"spheres 63 vol%: {n} starts, {100 * vf:.2f} vol%")
+        poly = [dict(name="g", shape="polyhedron", size_um={"d": 3.0, "poly": "irregular", "n_vertices": 12,
+                                                             "variants": 2},
+                     dist={"type": "mono"}, vf=0.50, orientation={"mode": "iso"}, overlap=False, gap_frac=0.0)]
+        lab1, info, txt, n = build(poly, 60, 0.3, "jam_polyhedra")
+        vf = float(info["phases"][0]["vf_voxel"])
+        expect("random starts: the densest reached size scale 1.0000" in txt and n == 2 and abs(vf - 0.50) < 0.01,
+               f"polyhedra: {n} starts, {100 * vf:.2f} vol%")
+        lab2, _, _, _ = build(poly, 60, 0.3, "jam_polyhedra")
+        expect(np.array_equal(lab1, lab2), "one seed gave two structures")
+        out.append(f"polyhedra 50 vol%: {n} starts, {100 * vf:.2f} vol%, the same structure twice")
+        # above random close packing: no further starts
+        hi = [dict(sph[0], vf=0.70, dist={"type": "lognormal", "cv": 0.2})]
+        lines = []
+        GEN.generate(60, 0.2, hi, seed=3, log=lambda *a: lines.append(" ".join(map(str, a))), contacts="keep")
+        txt = chr(10).join(lines)
+        expect("lies above their random close packing" in txt and "fresh random start" not in txt,
+               "spheres above random close packing started again")
+        out.append("70 vol% (above random close packing): no further starts")
+    finally:
+        if old_env is None:
+            os.environ.pop("MPSIM_GEN_GPU", None)
+        else:
+            os.environ["MPSIM_GEN_GPU"] = old_env
+    return "; ".join(out)
+
+
+@check("Resin films between touching particles on the voxels (5.16.0): alumina spheres at 60 vol% in epoxy, one "
+       "particle list drawn on two grids - the films per face stay within 20 % of the FEM with films and move with the grid by under 3 %, where "
+       "merged voxel faces read far above it and fall with the grid", quick=False)
+def t_voxel_films():
+    import copy as _copy
+    import tempfile
+    from mpsim import pipeline as PL
+    base = {"name": "films", "matrix": {"material_id": "epoxy"},
+            "phases": [{"material_id": "al2o3", "name": "alumina", "shape": "sphere", "size": {"d": 4.0, "unit": "um"},
+                        "fraction": {"value": 60, "basis": "vol"}}],
+            "rve": {"auto": False, "L_um": 16, "voxel_um": 0.4, "auto_enlarge": False, "quality": "fast", "seed": 3},
+            "analyses": {"thermal": True}, "options": {"directions": "z", "thermal_method": "fv"}}
+    import shutil
+    from mpsim import particle_input as PI
+    k = {}
+    root = tempfile.mkdtemp()
+    d_gen = None
+    for tag, opt in (("films", {"tet_overlap": "separate"}), ("merged", {"tet_overlap": "merged"}),
+                     ("fem", {"thermal_method": "tet", "tet_overlap": "separate"})):
+        f = _copy.deepcopy(base)
+        f["options"].update(opt)
+        d = os.path.join(root, tag)
+        PL.run(f, d, log=lambda *a: None)
+        r = json.load(open(os.path.join(d, "result.json"), encoding="utf-8"))
+        k[(tag, 0.4)] = r["properties"]["thermal"]["diag"][2]
+        d_gen = d_gen or d
+    # the finer grid draws the same particles (their list): a new generation on another grid is another sample, and
+    # 73 spheres scatter by several % between samples
+    meta = PI.store_folder(os.path.join(root, "pstore"), d_gen)
+    for tag, opt in (("films", {"tet_overlap": "separate"}), ("merged", {"tet_overlap": "merged"})):
+        f = {"name": "films list", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+             "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": 16 / 60,
+                              "classes": [{"key": meta["phases"][0]["key"], "material_id": "al2o3", "name": "alumina"}]},
+             "rve": {"quality": "fast"}, "analyses": {"thermal": True},
+             "options": {"directions": "z", "thermal_method": "fv", **opt}}
+        d = os.path.join(root, tag + "_fine")
+        PL.run(f, d, log=lambda *a: None)
+        r = json.load(open(os.path.join(d, "result.json"), encoding="utf-8"))
+        k[(tag, 0.267)] = r["properties"]["thermal"]["diag"][2]
+    shutil.rmtree(root, ignore_errors=True)
+    ref = k[("fem", 0.4)]
+    dev = k[("films", 0.4)] / ref - 1.0
+    grid = k[("films", 0.267)] / k[("films", 0.4)] - 1.0
+    expect(abs(dev) < 0.20 and abs(grid) < 0.03 and k[("merged", 0.4)] > 1.5 * ref,
+           f"films {k[('films', 0.4)]:.3f} / {k[('films', 0.267)]:.3f}, merged {k[('merged', 0.4)]:.3f} / "
+           f"{k[('merged', 0.267)]:.3f}, FEM {ref:.3f}")
+    return (f"k_z films {k[('films', 0.4)]:.3f} / {k[('films', 0.267)]:.3f} W/m.K ({100 * dev:+.1f} % of the FEM's {ref:.3f}, "
+            f"grid {100 * grid:+.1f} %); merged {k[('merged', 0.4)]:.3f} / {k[('merged', 0.267)]:.3f}")
+
+
+@check("Particle boundaries in sections (5.16.0): touching particles of one phase are told apart - "
+       "structure_bounds.tif marks exactly the voxel faces between two different particles, a section reads them "
+       "per axis, and a run without the file gets it again from the structure it kept", quick=False)
+def t_particle_bounds():
+    import tempfile
+    from mpsim import pipeline as PL
+    from mpsim import visual as V
+    f = {"name": "bounds", "matrix": {"material_id": "epoxy"},
+         "phases": [{"material_id": "al2o3", "name": "alumina", "shape": "sphere", "size": {"d": 3.0, "unit": "um"},
+                     "fraction": {"value": 60, "basis": "vol"}}],
+         "rve": {"auto": False, "L_um": 15, "voxel_um": 0.25, "auto_enlarge": False, "quality": "fast", "seed": 2},
+         "analyses": {"thermal": True}, "options": {"directions": "z"}}
+    d = tempfile.mkdtemp()
+    PL.run(f, d, log=lambda *a: None)
+    import tifffile
+    b = np.asarray(tifffile.imread(os.path.join(d, V.BOUNDS_FILE))).transpose(2, 1, 0)
+    n_faces = int(sum(int(np.count_nonzero(b & (1 << k))) for k in range(3)))
+    # against the particle numbers drawn again: a face is marked exactly where two particles meet
+    spec = json.load(open(os.path.join(d, "spec.normalized.json"), encoding="utf-8"))
+    plan = json.load(open(os.path.join(d, "result.json"), encoding="utf-8"))["plan"]
+    gp_ = PL._generator_phases(spec)
+    key = PL.structure_key(gp_, plan, PL.contacts_key(spec["options"]), spec["rve"]["seed"], PL.wants_contact_faces(spec),
+                           sheared=PL.shear_key(spec), dispersion=spec["rve"].get("dispersion"))
+    _, ginfo, _ = PL.load_structure([d], key)
+    own = PL.full_owner(plan["N"], None, plan["h_um"], ginfo, gp_)
+    ref = V.particle_bounds(own)
+    expect(np.array_equal(ref, b) and n_faces > 0, f"{n_faces} faces marked; equal to the owners' {np.array_equal(ref, b)}")
+    k = b.shape[2] // 2
+    sl = V.bounds_slice(os.path.join(d, "view"), "z", k)
+    expect(int((sl & 1).sum()) == int(((b[:, :, k] & 1) > 0).sum()) and int(((sl >> 1) & 1).sum())
+           == int(((b[:, :, k] & 2) > 0).sum()), "the z section does not read bits x and y")
+    os.remove(os.path.join(d, V.BOUNDS_FILE))
+    n2 = PL.bounds_for_run(d, log=lambda *a: None)
+    expect(n2 == n_faces, f"made again: {n2} faces, first {n_faces}")
+    return (f"{n_faces:,} voxel faces where two of {len(ginfo['particles']['codes'])} spheres meet, all of them and "
+            f"no other; made again from the kept structure: {n2:,}")
+
+
 @check("Conduction discretisations: FV and PuMA FE bracket a converged simple-cubic reference; FV the closer")
 def t_fv_fe_reference():
     # One sphere per periodic cell, surface gap 5 % of the cell (45 vol%),
@@ -3495,7 +3753,8 @@ def t_settle():
        "place instead): log-normal spheroids (c/a 0.5) at 50 vol% whose placement jams "
        "2-3 % short are finished in seconds by placing the same particles with an overlap of a voxel or two (not "
        "minutes of clump relaxation), so the sizes placed stay the distribution's; the voxel overlap check finds the "
-       "overlap it allowed, and none in a placement at 30 vol% that needs none", quick=False)
+       "overlap it allowed, and none in a placement at 30 vol% that needs none (the placement asked for: from 5.16.0 "
+       "non-spherical particles at 45 vol% and more skip it and are packed densely at once)", quick=False)
 def t_rsa_overlap():
     from mpsim import generate as GEN
     from mpsim import grains as GR
@@ -3516,10 +3775,16 @@ def t_rsa_overlap():
     gp, ov = phases(50)
     out = []
     xr = []
+    dense0 = GEN.DENSE_FIRST_PHI
     for seed in (1, 2):
         lines = []
         t0 = time.time()
-        lab, info = GEN.generate(60, 0.5, gp, seed=seed, log=lines.append, contacts="keep", gap_vox=0.0, overlap_steps=ov)
+        GEN.DENSE_FIRST_PHI = None               # the random placement at 50 vol%, as up to 5.15.0
+        try:
+            lab, info = GEN.generate(60, 0.5, gp, seed=seed, log=lines.append, contacts="keep", gap_vox=0.0,
+                                     overlap_steps=ov)
+        finally:
+            GEN.DENSE_FIRST_PHI = dense0
         dt = time.time() - t0
         oc = GEN.overlap_check(lab.shape, 0.5, info, gp)
         vf = float((lab == 1).mean())
@@ -3648,8 +3913,9 @@ def t_share_keeps_loading():
             f"of the voxels in two particles (0.3 % allowed), none shrunk")
 
 
-@check("A structure that misses its loading is not solved: spheres asked at 72 vol% with progressive overlap off "
-       "jam near 61 %, the run stops before the solve and says what it reached; 'solve as built' solves it", quick=False)
+@check("A structure that misses its loading: spheres asked at 72 vol% with progressive overlap off jam near 61 %; by "
+       "default (5.16.0) the structure is solved as built and the loading reached is stated in the result (loading_short) "
+       "and the report; 'stop' ends the run before the solve and says what it reached", quick=False)
 def t_loading_stop():
     import tempfile
     from mpsim import pipeline as PL
@@ -3658,19 +3924,25 @@ def t_loading_stop():
                      "fraction": {"value": 72, "basis": "vol"}}],
          "rve": {"auto": False, "L_um": 16, "voxel_um": 0.5, "auto_enlarge": False, "quality": "standard", "seed": 1},
          "analyses": {"thermal": True}, "options": {"directions": "z", "overlap_steps": {"on": False}}}
+    d = tempfile.mkdtemp()
+    ret = PL.run(f, d, log=lambda *a: None)
+    r = json.load(open(os.path.join(d, "result.json"), encoding="utf-8"))
+    vf = r["realisations"][0]["vf_labels"][1]
+    ls = r.get("loading_short") or {}
+    expect(vf < 0.68 and r["properties"]["thermal"]["diag"][2] > 0, f"default: {vf}")
+    expect(abs(ls.get("target", 0) - 0.72) < 1e-9 and abs(ls.get("reached", 0) - vf) < 0.01
+           and (ret.get("loading_short") or {}).get("reached") == ls.get("reached"), f"loading_short: {ls}")
+    rep = open(os.path.join(d, "report.html"), encoding="utf-8").read()
+    expect("Solved at the loading reached" in rep, "the report does not say it")
+    f["options"]["loading_short"] = "stop"
     msg = ""
     try:
         PL.run(f, tempfile.mkdtemp(), log=lambda *a: None)
     except RuntimeError as e:
         msg = str(e)
     expect("misses the loading" in msg and "72.00 %" in msg, f"no stop: {msg[:200]}")
-    f["options"]["loading_short"] = "continue"
-    d = tempfile.mkdtemp()
-    PL.run(f, d, log=lambda *a: None)
-    r = json.load(open(os.path.join(d, "result.json"), encoding="utf-8"))
-    vf = r["realisations"][0]["vf_labels"][1]
-    expect(vf < 0.68 and r["properties"]["thermal"]["diag"][2] > 0, f"continue: {vf}")
-    return f"stopped ({msg[msg.index('target'):msg.index(')')]}); solved as built at {100 * vf:.2f} %"
+    return (f"solved as built at {100 * vf:.2f} % (stated: {100 * ls['reached']:.2f} of {100 * ls['target']:.2f}); "
+            f"'stop' stopped ({msg[msg.index('target'):msg.index(')')]})")
 
 
 @check("Particles a few voxels thin beside a dense packing: cylinders 0.1 µm across (2 voxels, lengths log-normal 3-5 µm) "
@@ -4440,7 +4712,7 @@ def t_fv_vs_puma():
         kf = [np.empty(lf.shape) for _ in range(3)]
         z = np.zeros((3, 3))
         for ax in range(3):
-            CD._faces(lf.astype(np.int32), k, z, np.zeros((1, 1, 1), np.uint8), z, False, ax, kf[ax])
+            CD._faces(lf.astype(np.int32), k, z, np.zeros((1, 1, 1), np.uint8), z[:, :, None], False, ax, kf[ax])
         yo = np.empty_like(x)
         CD._apply(np.ascontiguousarray(x), kf[0], kf[1], kf[2], yo)
         inner = (slice(1, lf.shape[0] - 1), slice(None), slice(None))

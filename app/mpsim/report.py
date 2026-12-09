@@ -185,6 +185,17 @@ def write(out_dir, r):
     cc = r["check_counts"]
     P.append(f"<div class='note'>Verification: <span class='pass'>{cc['pass']} passed</span> · "
              f"<span class='warn'>{cc['warn']} warnings</span> · <span class='fail'>{cc['fail']} failed</span></div>")
+    ls = r.get("loading_short")
+    if ls:
+        # solved as built short of the loading entered (5.16.0): said before any value
+        ph = ", ".join(f"{e(p['name'])} {100 * p['reached']:.2f} of {100 * p['target']:.2f} %" for p in ls.get("phases") or [])
+        P.append(f"<div class='note' style='border-left-color:#d97706;background:#fff7ed'><b>Solved at the loading reached: "
+                 f"{100 * ls['reached']:.2f} vol% of particles, against {100 * ls['target']:.2f} vol% entered</b> ({ph}). "
+                 + (f"The densest packing found holds {100 * ls['densest']:.2f} vol%"
+                    + (f" ({ls['starts']} random starts)" if ls.get("starts") else "") + ". " if ls.get("densest") else "")
+                 + (f"Random close packing of these spheres (Farr-Groot): {100 * ls['rcp']:.1f} vol%. " if ls.get("rcp")
+                    else "")
+                 + "The structure missed the loading entered; every value of this report is that of the loading reached.</div>")
     P.append("<div class='cards'>")
     for h in r["headline"]:
         d = ("xx/yy/zz " + " / ".join(_fmt(x) for x in h["diag"])) if h.get("diag") else (h.get("sub") or "")
