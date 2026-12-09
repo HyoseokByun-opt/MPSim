@@ -29,7 +29,7 @@
   "description": "Open-source simulator for the effective properties of semiconductor materials computed from their 3D microstructure on voxel representative volume elements (RVEs).",
   "applicationCategory": "ScientificApplication",
   "operatingSystem": "Windows 10, Windows 11",
-  "softwareVersion": "5.15.0",
+  "softwareVersion": "5.16.0",
   "license": "https://opensource.org/licenses/MIT",
   "url": "https://hyoseokbyun-opt.github.io/MPSim/",
   "downloadUrl": "https://github.com/HyoseokByun-opt/MPSim/releases/latest",
@@ -182,7 +182,7 @@
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf">User guide (PDF)</a>
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim">Source code</a>
     </div>
-    <div class="meta"><b>Version 5.15.0</b> · MIT License · Windows 10 / 11 ·
+    <div class="meta"><b>Version 5.16.0</b> · MIT License · Windows 10 / 11 ·
       <a href="https://doi.org/10.5281/zenodo.23120194">DOI 10.5281/zenodo.23120194</a></div>
     <figure class="banner">
       <img src="assets/banner.webp" width="1800" height="1051" fetchpriority="high"
@@ -204,11 +204,14 @@
           the structure holds are set against the input in every dimension; the particles are written as files that redraw the
           structure voxel for voxel. Particles are packed to their physical limits with their exact shapes: spheres to random
           close packing, spheroids by their exact contact function, cubes, cuboids, regular polyhedra and irregular grains such
-          as crushed silica by separating axes - none shrunk to clear an overlap (5.14.0). A structure can also be read from a TIFF image (CT, FIB-SEM, segmented labels); its touching particles are separated, and its viscosity is computed from them. A particle list (particles.csv of an earlier run, or a table of spheres) draws a structure again without generating it.</p></div>
+          as crushed silica by separating axes - none shrunk to clear an overlap (5.14.0). The growth, the energy minimisations
+          and the Monte-Carlo moves of a packing run on an NVIDIA GPU, and a packing short of its loading is packed again from
+          fresh random starts before it counts as short (5.16.0). A structure can also be read from a TIFF image (CT, FIB-SEM, segmented labels); its touching particles are separated, and its viscosity is computed from them. A particle list (particles.csv of an earlier run, or a table of spheres) draws a structure again without generating it.</p></div>
         <div class="step"><span class="n">2</span><h3>Solve the physics</h3>
           <p>Validated open-source solvers (periodic finite volumes, FFT-accelerated voxel finite elements, NASA PuMA, PoreSpy and
           openEMS) compute the effective tensors, which are compared with rigorous bounds - on every core, and on any NVIDIA GPU
-          of compute capability 6.0 or newer through AMReX (5.15.0), checked against MPSim's own solvers before it is used.</p></div>
+          of compute capability 6.0 or newer through AMReX (5.15.0), checked against MPSim's own solvers before it is used.
+          Touching particles are separated by a resin film on the voxels, as the body-fitted FEM separates them (5.16.0).</p></div>
         <div class="step"><span class="n">3</span><h3>Evaluate the fields</h3>
           <p>Interactive 3D and 2D views of every field, animated field lines, publication figures and a single-file HTML report;
           every number states the method that produced it.</p></div>
