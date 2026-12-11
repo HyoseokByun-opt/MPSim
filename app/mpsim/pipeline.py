@@ -3015,7 +3015,8 @@ _GPU_NOTE = [False]
 
 
 def fv_amrex(spec, n_vox=None, log=None):
-    """Whether a periodic finite-volume solve runs on AMReX's adaptive grid (options.fv_solver).
+    """Whether a periodic finite-volume solve runs on AMReX's adaptive grid (options.fv_solver, Simulation tab from
+    5.16.0).
     "auto" (default): on the GPU whenever the AMReX GPU worker runs there (it is checked once against the built-in
     solver); without one the built-in solver - the same values (to 1e-9), two to three times as fast on a CPU - unless its
     uniform grid of n_vox voxels does not fit in the memory free now, when AMReX's adaptive grid takes the solve on
@@ -3739,7 +3740,8 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                                                "memory_mb", "method", "crosscheck", "crosscheck_method")}})
         log(f"    {info['title']} {d}: {T[di, di]:.6g} {info['unit']}  "
             f"({r.get('seconds', 0):.1f} s, {r.get('iterations')} iterations"
-            + (", on the GPU" if r.get('device') == 'gpu' else "") + ")")
+            + (", AMReX on the GPU" if r.get('device') == 'gpu' else ", AMReX on the CPU" if r.get('solver') == 'amrex'
+               else ", built-in FV on the CPU" if r.get('solver') == 'built-in' else "") + ")")
         if first and viewer is not None and pot is not None:
             st_f = _cond_fields(key, viewer, labels, spec["labels"], vals, pot, flux, d, h_um,
                                 with_vectors=(d == dirs[0]))

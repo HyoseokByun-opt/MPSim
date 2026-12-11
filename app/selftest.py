@@ -339,6 +339,52 @@ def t_gpu_free_memory():
     return "; ".join(out)
 
 
+@check("Finite-volume solves (5.16.0 update): the Simulation tab's choice reaches the input; Built-in keeps every "
+       "finite-volume solve off the GPU and the AMReX worker, AMReX always takes the worker, Auto takes the GPU where it "
+       "answers; both solvers give one value and name themselves", quick=True)
+def t_fv_solver_choice():
+    from mpsim import spec as S
+    from mpsim import pipeline as P
+    from mpsim.solvers import amr_fv as AF
+    from mpsim.calibrate import fill_props
+    out = []
+    form = {"name": "t", "matrix": {"material_id": "epoxy"},
+            "phases": [{"material_id": "al2o3", "name": "f", "shape": "sphere", "size": {"d": 4, "unit": "um"},
+                        "dist": {"type": "mono"}, "fraction": {"value": 30, "basis": "vol"}}],
+            "rve": {"auto": False, "L_um": 8, "voxel_um": 0.5}, "analyses": {"thermal": True}}
+    sp = {}
+    for v in ("auto", "builtin", "amrex", "gpu"):
+        sp[v] = S.normalize(fill_props(dict(form, options={"fv_solver": v})))
+    expect([sp[v]["options"]["fv_solver"] for v in ("auto", "builtin", "amrex", "gpu")]
+           == ["auto", "builtin", "amrex", "auto"], "the choice did not reach the input as entered")
+    old_on = AF.on_gpu
+    AF.on_gpu = lambda: True                                   # as on a PC whose GPU worker answers
+    try:
+        if AF.available():
+            expect(P.fv_amrex(sp["auto"], 10 ** 6) and P.fv_amrex(sp["amrex"], 10 ** 6),
+                   "with a GPU, Auto or AMReX did not take the worker")
+        expect(not P.fv_amrex(sp["builtin"], 10 ** 6), "Built-in on the CPU took the worker on a GPU PC")
+    finally:
+        AF.on_gpu = old_on
+    out.append("Built-in stays on the CPU where a GPU answers")
+    # one two-phase cell on both solvers (the AMReX worker's CPU build here)
+    rng = np.random.default_rng(3)
+    labels = (rng.random((16, 16, 16)) < 0.35).astype(np.uint8)
+    vals = np.array([0.2, 30.0])
+    r_b = P._fv(sp["builtin"], labels, vals, 2, 0.5, tol=1e-8)
+    expect(r_b["solver"] == "built-in", f"Built-in solved on {r_b['solver']}")
+    if AF.available():
+        r_a = P._fv(sp["amrex"], labels, vals, 2, 0.5, tol=1e-8)
+        expect(r_a["solver"] == "amrex", f"AMReX solved on {r_a['solver']}")
+        d = abs(r_a["k_eff"] - r_b["k_eff"]) / r_b["k_eff"]
+        expect(d < 1e-6, f"AMReX {r_a['k_eff']:.8g} against built-in {r_b['k_eff']:.8g}")
+        out.append(f"k_z {r_b['k_eff']:.6g} built-in, {r_a['k_eff']:.6g} AMReX ({d:.1e})"
+                   + (" on the GPU" if r_a.get("device") == "gpu" else " on its CPU build"))
+    else:
+        out.append(f"k_z {r_b['k_eff']:.6g} built-in (no AMReX worker installed)")
+    return "; ".join(out)
+
+
 @check("Monte-Carlo moves of a large packing on every core (5.15.0): no overlap made, a film's spheres stay in it, an "
        "uneven dispersion still settles into its profile, and the packing is the same on any number of threads")
 def t_mc_parallel():
