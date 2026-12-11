@@ -193,6 +193,8 @@ def _gpu_checked(cmd):
 GPU_MAX_SOLVES = 3
 GPU_BYTES_PER_VOXEL = 400        # the worker's uniform grid with GMRES (8 (restart + 20) bytes per cell)
 GPU_SHARE = 0.80                 # of the card's memory for MPSim's solves (the display and other programs keep the rest)
+GPU_FREE_SHARE = 0.85            # of the memory free when a solve starts, at most (5.16.0, below)
+GPU_MIN_BYTES = 0.25e9           # a solve that would have less than this on the card runs on the CPU
 
 
 def _gpu_total_bytes():
@@ -209,6 +211,20 @@ def _gpu_total_bytes():
 
 
 _GPU_TOTAL = None
+
+
+def _gpu_free_bytes():
+    """The memory free on GPU 0 now (nvidia-smi), or None. Asked at every solve's start (5.16.0): the share of the
+    card's total memory alone let a solve take memory another program held - or this run's structure generation, whose
+    Taichi kept a gigabyte and more on the card - and Windows then put the rest in shared system memory, where the
+    solve crawled at the PCIe bus's pace, slower than on the CPU."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return float(r.stdout.strip().splitlines()[0]) * 2 ** 20
+    except Exception:                                               # noqa: BLE001
+        return None
 
 
 class _GpuSlot:
@@ -262,7 +278,15 @@ class _GpuSlot:
 
         def take(led):
             used = sum(led.values())
-            if len(led) < GPU_MAX_SOLVES and (self.budget is None or used + self.need <= self.budget or not led):
+            free = _gpu_free_bytes()
+            room = None if free is None else GPU_FREE_SHARE * free
+            fits = (self.budget is None or used + self.need <= self.budget) and (room is None or self.need <= room)
+            if len(led) < GPU_MAX_SOLVES and (fits or not led):
+                if not fits and room is not None:
+                    # alone on the card and still short of the memory free (another program's, the display's):
+                    # the solve keeps inside it - the adaptive grid takes more levels - instead of spilling into
+                    # shared system memory
+                    self.need = min(self.need, room)
                 led[key] = self.need
                 return True
             return False
@@ -306,18 +330,17 @@ def _host_path(p: Path, cmd):
 
 def solve_direction(*args, **kw):
     """conduction.solve_direction on AMReX's adaptive grid. h_um: the voxel size (the result does not depend on it;
-    the worker's geometry is in µm). A GPU worker that cannot run hands the solve to the CPU worker (or, without
-    one, NotSupported hands it to the built-in solver)."""
+    the worker's geometry is in µm). A GPU worker that cannot run hands this solve and the later ones to the built-in
+    solver (NotSupported); so does a GPU with too little memory free for this one (5.16.0)."""
     global _EXE, _GPU_FAILED
     on_gpu()                                           # a GPU worker is checked once before its first solve
     try:
         return _solve_direction(*args, **kw)
     except _GpuFailed as e:
         _GPU_FAILED, _EXE = str(e) or "CUDA error", None
-        log = kw.get("log")
-        if log is not None:
-            log(f"      the GPU worker could not run ({_GPU_FAILED}); the CPU worker solves instead")
-        return _solve_direction(*args, **kw)
+        # (5.16.0) the built-in solver takes it, not the AMReX CPU worker: on a CPU the built-in finite volume is two
+        # to three times as fast
+        raise NotSupported(f"the GPU worker could not run ({_GPU_FAILED})")
 
 
 def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000, callback=None, should_stop=None,
@@ -381,6 +404,10 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
             # the card (_GpuSlot) is its memory limit, and the worker keeps the grid inside it
             lines.append("amrex.the_arena_init_size = 0")
             slot = _GpuSlot(labels.size * GPU_BYTES_PER_VOXEL, should_stop, log)
+            slot.__enter__()                   # the place on the card first: the memory free when the solve starts
+            turn = slot
+            if slot.need < GPU_MIN_BYTES:
+                raise NotSupported(f"only {slot.need / 1e9:.2f} GB free on the GPU")
             lines.append(f"mpamr.mem_gb = {slot.need / 1e9:.3f}")
         else:
             try:                                       # the grid must fit in the memory free now (several levels
@@ -396,9 +423,6 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
         if cmd[0] == "wsl.exe":
             full = list(cmd[:-1]) + ["env", f"OMP_NUM_THREADS={nthr}",
                                      cmd[-1], _host_path(work / "inputs.txt", cmd)]
-        turn = slot
-        if turn is not None:
-            turn.__enter__()
         t0 = time.time()
         proc = subprocess.Popen(full, cwd=str(work), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -578,7 +602,13 @@ def fans_batch(sol, loads, tol, maxiter, callback=None, should_stop=None, keep_s
         if gpu:
             lines.append("amrex.the_arena_init_size = 0")
             more = (6 if keep_stress else 0) + (6 if keep_strain else 0)
-            turn = _GpuSlot(nv * (FANS_BYTES_PER_VOXEL + 8 * more), should_stop, log)
+            want = nv * (FANS_BYTES_PER_VOXEL + 8 * more)
+            turn = _GpuSlot(want, should_stop, log)
+            turn.__enter__()                   # the place on the card first (5.16.0)
+            if turn.need < want:
+                # FANS keeps one uniform grid: one that does not fit the memory free runs on the CPU (in shared system
+                # memory it would crawl)
+                raise NotSupported(f"FANS needs {want / 1e9:.1f} GB on the GPU, {turn.need / 1e9:.1f} GB are free")
         (work / "inputs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         try:
             import numba
@@ -590,8 +620,6 @@ def fans_batch(sol, loads, tol, maxiter, callback=None, should_stop=None, keep_s
         if cmd[0] == "wsl.exe":
             full = list(cmd[:-1]) + ["env", f"OMP_NUM_THREADS={nthr}", cmd[-1],
                                      _host_path(work / "inputs.txt", cmd)]
-        if turn is not None:
-            turn.__enter__()
         proc = subprocess.Popen(full, cwd=str(work), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         stopped = threading.Event()

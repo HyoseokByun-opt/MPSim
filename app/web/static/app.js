@@ -2634,6 +2634,8 @@
     try {
       const r = await api("GET", `/api/jobs/${id}/result?partial=1`);
       if (state.activeState === "done") return;
+      const j = state.jobs.find((x) => x.id === id);
+      r.ended = j && ["stopped", "failed"].includes(j.state) ? j.state : null;
       state.result = r; state.resultJob = id;
       if (state.center === "res") renderResults();
     } catch (e) { /* not written yet */ }
@@ -2718,7 +2720,9 @@
     state.result = null; state.resultJob = null;
     state.noResult = st === "done" ? null : { id, state: st || "queued", label: (j && ((j.meta && j.meta.doe_label) || j.doe_label || j.name)) || "" };
     if (st === "done") await loadResult(id);
-    else if (st === "running") await loadPartialResult(id);
+    // a case stopped (or failed) after its structure was built keeps what it had finished: the structure and the analyses
+    // done (5.16.0; it read as never started once the page had been left)
+    else if (["running", "stopped", "failed"].includes(st)) await loadPartialResult(id);
     // the reader moved on while the case loaded (to the 3D view, say): the page they chose stays, showing this case
     // (5.14.0: the Result Viewer was forced back over it, and the 3D view kept the case before)
     if (state.center !== c0 && state.center !== "res") return;
@@ -2738,7 +2742,7 @@
     attach(id, j && !(j.analyses || []).length);
     state.result = null; state.resultJob = null;
     state.noResult = { id, state: (j && j.state) || "queued", label: (j && (j.doe_label || j.name)) || "" };
-    if (j && j.state === "running") await loadPartialResult(id);
+    if (j && ["running", "stopped", "failed"].includes(j.state)) await loadPartialResult(id);
     setCenter("res");
     renderResults();
   }
@@ -2912,7 +2916,10 @@
   }
   function secOverview(r) {
     const cc = r.check_counts;
-    const prov = r.partial ? `<div class="note warn"><b>Provisional result</b> — the run is still going. Shown are the analyses finished so far (${(r.analyses || []).map((a) => esc(SHORT_AN[a] || a)).join(", ") || "none yet"}), from the first realisation; the figures, the statistics over realisations and the report are completed when the run ends.</div>` : "";
+    const done_ = (r.analyses || []).map((a) => esc(SHORT_AN[a] || a)).join(", ");
+    const prov = !r.partial ? ""
+      : r.ended ? `<div class="note warn"><b>The run was ${r.ended === "failed" ? "ended by an error" : "stopped"}</b> — shown is what it had finished: the structure${done_ ? ` and ${done_}` : " (no analysis had finished)"}, from the first realisation. Restart (Runs list) solves it again on the structure it built.</div>`
+      : `<div class="note warn"><b>Provisional result</b> — the run is still going. Shown are the analyses finished so far (${done_ || "none yet"}), from the first realisation; the figures, the statistics over realisations and the report are completed when the run ends.</div>`;
     const figs = Object.entries(r.figures || {}).map(([n, t]) => `<figure><a href="${jobUrl("figures/" + n)}" target="_blank"><img loading="lazy" src="${jobUrl("figures/" + n)}"></a><figcaption>${esc(t)}</figcaption></figure>`).join("");
     const comp = r.composition.labels.map((l) => [esc(l.name), esc(l.kind), fmt(100 * l.vf), fmt(100 * l.wt)]);
     // per-direction entries exist for DOE targets; the tiles show the average

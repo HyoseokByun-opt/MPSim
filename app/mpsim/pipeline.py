@@ -5797,6 +5797,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                                              want_contact_faces=want_cf, nz=Nz,
                                              skin=skin, shear=shear_packing(spec, log, event, prog, should_stop),
                                              dispersion=spec["rve"].get("dispersion"))
+            # the GPU memory the generation took goes back before the solves (5.16.0, gpu_pack.release)
+            GPK.release(log)
             if pressed:
                 gen_labels, ginfo = press_structure(spec, plan, gen_labels, ginfo, log, event, prog, should_stop,
                                                     steps_dir=os.path.join(out_dir, PRESS_STEPS) if first else None)

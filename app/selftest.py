@@ -244,10 +244,11 @@ def t_gpu_slots():
     import tempfile
     import threading
     from mpsim.solvers import amr_fv as AF
-    old_tmp, old_total = tempfile.tempdir, AF._GPU_TOTAL
+    old_tmp, old_total, old_free = tempfile.tempdir, AF._GPU_TOTAL, AF._gpu_free_bytes
     with tempfile.TemporaryDirectory() as td:
         tempfile.tempdir = td
         AF._GPU_TOTAL = 10e9                                   # a 10 GB card: 8 GB for MPSim's solves
+        AF._gpu_free_bytes = lambda: None                      # the shares alone (the memory free: the next check)
         try:
             run, peak, lock = [], [0], threading.Lock()
 
@@ -288,8 +289,54 @@ def t_gpu_slots():
                 pass
             expect(time.time() - t0 < 2, "the place of an ended process was not freed")
         finally:
-            tempfile.tempdir, AF._GPU_TOTAL = old_tmp, old_total
+            tempfile.tempdir, AF._GPU_TOTAL, AF._gpu_free_bytes = old_tmp, old_total, old_free
     return "3 GB x 3 on 8 GB: 2 at a time; 1 GB x 5: 3 at a time; 20 GB alone; ended process freed"
+
+
+@check("GPU memory for the solves (5.16.0): a solve keeps inside the memory free when it starts - another program's "
+       "memory, or what this run's structure generation held - so it never spills into shared system memory; one "
+       "that waits for a place takes the memory free then; and the generation gives its GPU memory back (Taichi's "
+       "fields and program) once the structure is built, and starts again for the next packing", quick=True)
+def t_gpu_free_memory():
+    import tempfile
+    from mpsim import generate as GEN
+    from mpsim import gpu_pack as GP
+    from mpsim.solvers import amr_fv as AF
+    from mpsim.solvers import suspension as SU
+    out = []
+    old_tmp, old_total, old_free = tempfile.tempdir, AF._GPU_TOTAL, AF._gpu_free_bytes
+    with tempfile.TemporaryDirectory() as td:
+        tempfile.tempdir = td
+        AF._GPU_TOTAL = 10e9                                   # a 10 GB card, 4 GB of it free
+        AF._gpu_free_bytes = lambda: 4e9
+        try:
+            with AF._GpuSlot(6e9) as sl:                       # more than is free, alone: fitted to it
+                need = sl.need
+            expect(abs(need - AF.GPU_FREE_SHARE * 4e9) < 1, f"a 6 GB solve alone with 4 GB free took {need / 1e9:.2f} GB")
+            with AF._GpuSlot(1e9) as sl:
+                expect(sl.need == 1e9, "a 1 GB solve with 4 GB free did not keep its 1 GB")
+            out.append(f"6 GB asked, 4 GB free: {need / 1e9:.2f} GB")
+        finally:
+            tempfile.tempdir, AF._GPU_TOTAL, AF._gpu_free_bytes = old_tmp, old_total, old_free
+    # the release of the generation's memory (the kernels' CPU build standing for the GPU)
+    old_env = os.environ.get("MPSIM_GEN_GPU")
+    os.environ["MPSIM_GEN_GPU"] = "cpu"
+    try:
+        expect(GP._arch() is not None, "Taichi did not start")
+        e1 = GP._check_mc(GEN, "box", np.random.default_rng(7))
+        SU._TI["arch"] = "cuda"                                # as after a generation on the GPU
+        released = GP.release()
+        expect(released and SU._TI.get("arch") is None and GP._MF.get("obj") is None, "the release kept the fields")
+        expect(GP._arch() is not None, "Taichi did not start again")
+        e2 = GP._check_mc(GEN, "box", np.random.default_rng(7))
+        expect(e1 == 0.0 and e2 == 0.0, f"the moves before / after the release: {e1} / {e2}")
+        out.append("the generation's fields and program released, and started again with the same moves")
+    finally:
+        if old_env is None:
+            os.environ.pop("MPSIM_GEN_GPU", None)
+        else:
+            os.environ["MPSIM_GEN_GPU"] = old_env
+    return "; ".join(out)
 
 
 @check("Monte-Carlo moves of a large packing on every core (5.15.0): no overlap made, a film's spheres stay in it, an "

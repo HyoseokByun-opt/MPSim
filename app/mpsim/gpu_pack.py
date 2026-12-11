@@ -845,6 +845,34 @@ def self_check(log=None):
     return ok
 
 
+def release(log=None):
+    """Gives back the GPU memory the structure generation took, once the structure is built (5.16.0): the fields kept
+    for the next packing and the Taichi program itself, whose CUDA memory pool (a gigabyte at least) stayed on the card
+    for the rest of the run. The solves that followed - the AMReX GPU worker, another process - had that much less, and
+    where they did not fit Windows put the rest in shared system memory, where they crawled: irregular polyhedra (on
+    the GPU from 600 particles) solved their thermal conductivity slower than on the CPU, while sphere packings below
+    the spheres' GPU thresholds never started Taichi. A packing after this starts it again (its kernels from the disk
+    cache). Returns whether anything was given back."""
+    from .solvers import suspension as SU
+    if SU._TI.get("arch") != "cuda":
+        return False
+    for cache in (_RF, _JF, _PF, _EF, _CF, _MF):
+        obj = cache.pop("obj", None)
+        if obj is not None:
+            obj.destroy()
+    try:
+        import taichi as ti
+        ti.reset()
+    except Exception:                                          # noqa: BLE001
+        pass
+    SU._TI["arch"] = None
+    _STATE["said"] = None
+    _STATE["said_mc"] = None
+    if log is not None:
+        log("    the GPU memory of the structure generation given back for the solves")
+    return True
+
+
 def engine_for(toff, tcnt, tq, tr, same_ok, centre_push, cap, m, log=None):
     """A RelaxEngine when this relaxation goes to the GPU (or to the Taichi CPU kernels, asked for), else None."""
     mode = _mode()
