@@ -7,8 +7,8 @@ Two sources, reported side by side:
   aspect ratio, orientation tensor and Hermans order parameters, nearest-
   neighbour spacing and the Clark-Evans dispersion index;
 * the **voxel image** (what the solvers see): connected clusters, periodic
-  percolation, PuMA structure-tensor orientation of elongated phases and the
-  PoreSpy local thickness of the matrix between particles (the matrix
+  percolation, the structure-tensor orientation of elongated phases and the
+  local thickness of the matrix between particles (the matrix
   ligament or film thickness that governs conduction in highly filled
   composites).
 """
@@ -125,11 +125,10 @@ def analyse(spec, info, labels, table, h_um, want_structure_tensor=True, log=Non
                           "percolates": dict(zip("xyz", wrapping_axes(mask)))}
         if want_structure_tensor and code != 0 and (np.mean(ar) >= 2.0):
             try:
-                from .solvers import puma_backend as PB
-                if PB.available():
-                    Ast = PB.orientation_tensor(labels, ids, h_um * 1e-6)
-                    if Ast is not None:
-                        entry["orientation_tensor_image"] = Ast.tolist()
+                from . import orientation as OR
+                Ast = OR.orientation_tensor(labels, ids)
+                if Ast is not None:
+                    entry["orientation_tensor_image"] = Ast.tolist()
             except Exception as e:                                  # noqa: BLE001
                 entry["orientation_tensor_image_error"] = str(e)
         del mask

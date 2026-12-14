@@ -569,10 +569,9 @@ def machine_ram_gb():
         return None
 
 
-# FANS (the default elasticity): five CG vectors of 3 doubles per voxel, the
-# Fourier preconditioner's half spectra, then the strain and stress fields of
-# 6 doubles - about 250 bytes per voxel at its peak, with margin 300
-FANS_BYTES = 300
+# FANS (the default elasticity; solvers/fanscg.py, 5.17.0): the labels, the displacement in double and r, p and the
+# spectra in single precision, about 70 bytes per voxel; the stress field afterwards 24 (300 before 5.17.0)
+FANS_BYTES = 75
 PUMA_ELASTIC_BYTES = 3 * 24 * 8 * 4 + 240
 
 
@@ -597,6 +596,9 @@ def elastic_bytes(method="fans"):
     return FANS_BYTES if method in ("fans", "fft", None) else PUMA_ELASTIC_BYTES
 
 
+FV_BYTES = 40                # the periodic finite volume per voxel (solvers/fvcg.py)
+
+
 def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv"):
     """Rough peak memory per solver, GB. From the array counts of each
     solver, not from a probe run. nz: a film's voxels in z (N otherwise).
@@ -604,11 +606,15 @@ def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv")
     n = N * N * (N if nz is None else nz)
     out = {"structure": n * (4 + 1 + 8) / 1e9}
     # the multi-core FE path adds its DOF incidence tables: ~80 bytes per
-    # voxel for conduction, ~240 for elasticity. Conduction counts the larger
-    # of its two methods (PuMA FE ~230 bytes per voxel, FV ~120).
+    # voxel for conduction, ~240 for elasticity. Conduction by its method: the
+    # finite volume 40 bytes per voxel (5.17.0, fvcg.py: measured 32; 130
+    # before), PuMA's elements ~230, the complex fields of the EMI 250
     cond_props = props & {"thermal", "electrical", "dielectric", "magnetic", "emi"}
     if cond_props:
-        out["conduction"] = n * 230 / 1e9
+        fe = (thermal == "fe" and "thermal" in props) or (cond == "fe" and cond_props - {"thermal", "emi"})
+        out["conduction"] = n * (230 if fe else FV_BYTES) / 1e9
+    if "emi" in props:
+        out["EMI (complex finite volume)"] = n * 250 / 1e9
     if ("thermal" in props and thermal == "tet") or (cond == "tet" and cond_props - {"thermal", "emi"}):
         # the mesh is made of the particles (an image or a network stays on the voxels: an upper bound there)
         out["conduction (tetrahedral FEM)"] = TET_COND_BASE_GB + n * TET_COND_BYTES / 1e9

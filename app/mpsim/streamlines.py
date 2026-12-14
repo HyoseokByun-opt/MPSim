@@ -19,6 +19,8 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage
 
+from .fieldops import norm3
+
 
 def _sample(vec, pts):
     """Trilinear sample of the three components at voxel coordinates (n, 3)."""
@@ -51,7 +53,7 @@ def trace(vec, mask, voxel_um, axis, n_lines=40, step=0.6, max_steps=None,
     mask = np.ones(tuple(shape), bool) if mask is None else np.asarray(mask, bool)
     if not mask.any():
         return [], {}
-    mag = np.sqrt((vec ** 2).sum(-1))
+    mag = norm3(vec)
     scale = float(np.percentile(mag[mask], 99))
     if not np.isfinite(scale) or scale <= 0:
         return [], {}

@@ -18,11 +18,13 @@
 //   mpamr.dirs, mpamr.tol, mpamr.max_iter, mpamr.method, mpamr.bottom, mpamr.mg_type, mpamr.verbose
 //   mpamr.fields           prefix: u and q of every direction at voxel resolution (float32 files)
 //   mpamr.result           JSON result file
-//   mpamr.problem          conduction (default) or fans: MPSim's voxel thermo-elasticity (inputs in Fans.cpp)
+//   mpamr.problem          conduction (default), fv: the uniform grid by conjugate gradients with the FFT (FvCg.cpp),
+//                          or fans: MPSim's voxel thermo-elasticity (inputs in Fans.cpp)
 #include <cstdint>
 #include "AmrGrid.H"
 #include "Conduction.H"
 #include "Fans.H"
+#include "FvCg.H"
 #include "Labels.H"
 #include "Particles.H"
 
@@ -101,12 +103,17 @@ void run ()
 {
     const double t_start = amrex::second();
     {
-        // mpamr.problem = fans: MPSim's voxel elasticity (Fans.cpp); otherwise the conduction of the cell
+        // mpamr.problem = fans: MPSim's voxel elasticity (Fans.cpp), fv: the uniform finite volume by conjugate
+        // gradients with the FFT (FvCg.cpp); otherwise the conduction of the cell on the adaptive grid
         ParmParse p0("mpamr");
         std::string problem = "conduction";
         p0.query("problem", problem);
         if (problem == "fans") {
             mpamr::run_fans();
+            return;
+        }
+        if (problem == "fv") {
+            mpamr::run_fv();
             return;
         }
     }
@@ -241,6 +248,7 @@ void run ()
     std::unique_ptr<mpamr::AmrGrid> grid;
     double c_uniform = 0, best = 1e300;
     int bestL = -1;
+    bool best_fits = false;
     std::ostringstream tried;
     Vector<double> cost;
     for (int L : candidates) {
@@ -255,11 +263,12 @@ void run ()
         const bool fits = c * bytes_per_cell <= budget;
         bool take;
         if (candidates.size() == 1) { take = true; }
-        else if (L == 0) { take = fits; }
-        else if (bestL == 0) { take = fits && c * amr_gain <= c_uniform && c < 0.97 * best; }
-        else if (bestL < 0) { take = fits || c < best; }       // nothing fits yet: the smallest so far
-        else { take = c < 0.97 * best; }                       // fewer levels on a near tie
-        if (take) { best = c; bestL = L; grid = std::move(g); }
+        else if (L == 0) { take = true; }
+        else if (bestL == 0 && best_fits) { take = fits && c * amr_gain <= c_uniform && c < 0.97 * best; }
+        // nothing fits yet: the smallest so far, the uniform grid included (until 5.16.0 two levels were taken
+        // although they had more cells); otherwise fewer levels on a near tie
+        else { take = c < 0.97 * best; }
+        if (take) { best = c; bestL = L; best_fits = fits; grid = std::move(g); }
     }
     if (bestL < 0) { bestL = 0; }
     if (!grid || (!cs.from_labels && bestL != candidates.back())) { grid = make_grid(bestL); }

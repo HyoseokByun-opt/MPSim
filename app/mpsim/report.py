@@ -1038,6 +1038,7 @@ def _methods(r):
     import json as _json
     props = _json.dumps(r.get("properties") or {}, default=str)
     on_amrex = "-amrex" in props                         # a finite-volume solve ran on AMReX's adaptive grid
+    on_gpu = "-gpu" in props                             # ... or by conjugate gradients on the GPU (5.17.0)
     o = spec.get("options") or {}
     an = set(spec.get("analyses") or [])
     be = r.get("backend") or o.get("backend", "puma")
@@ -1075,8 +1076,10 @@ def _methods(r):
         else:
             m = ("the built-in periodic finite volume: one value per voxel, harmonic-mean face conductances - PuMA's "
                  "finite-volume operator with periodic instead of fixed faces - solved by conjugate gradients "
-                 "preconditioned with the exact inverse of a homogeneous periodic Laplacian (FFT), on all cores; "
-                 "interface and contact resistances act on the voxel faces")
+                 "preconditioned with the exact inverse of a homogeneous periodic Laplacian (FFT), "
+                 + ("on the GPU (AMReX's kernels and cuFFT; the preconditioner in single, the solution in double "
+                    "precision); " if on_gpu else "on all cores; ")
+                 + "interface and contact resistances act on the voxel faces")
         out.append("Thermal and electrical conductivity, permittivity and magnetic permeability"
                    + (", moisture diffusion" if "moisture" in an else "") + f": {m}."
                    + (" Each problem is also solved with the other method for comparison." if o.get("crosscheck") else "")

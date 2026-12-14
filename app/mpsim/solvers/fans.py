@@ -14,10 +14,9 @@ operator for a homogeneous reference material, applied in Fourier space
 one 3 x 3 block per frequency). The iteration count then depends on the
 stiffness contrast of the phases, not on the grid (Leuschner and Fritzen,
 "Fourier-Accelerated Nodal Solvers (FANS) for homogenization problems",
-Comput. Mech. 62 (2018) 359-392). The product K u is matrix-free: each
-voxel's 24 x 24 element matrix (one per material) applied to its 24
-displacements; the threads take whole x-slices of voxels in two colour
-classes (even and odd slices), so that no two add to the same node.
+Comput. Mech. 62 (2018) 359-392). The product K u and the iterations are in
+fanscg.py (5.17.0: about 70 bytes per voxel instead of 300, and 6-8 times the
+speed of the element matrices' product, to the same result).
 
 Voigt order xx, yy, zz, yz, xz, xy with engineering shear strain, as in
 elastic.py and the rest of the program.
@@ -28,10 +27,11 @@ import math
 import os
 import time
 
+import numba
 import numpy as np
 from numba import njit, prange
-from scipy import fft as sfft
 
+from . import fanscg as FC
 from .elastic import lame
 
 GAUSS = (0.5 - 0.5 / math.sqrt(3.0), 0.5 + 0.5 / math.sqrt(3.0))
@@ -116,46 +116,6 @@ def _classes(n):
 
 
 @njit(parallel=True, fastmath=True, cache=True)
-def _apply_pass(u, out, lab, Kmat, ii, jj, kk):
-    nx, ny, nz = lab.shape
-    for t in prange(ii.size):
-        i = ii[t]
-        ue = np.empty(24)
-        for j in jj:
-            for k in kk:
-                m = lab[i, j, k]
-                for n in range(8):
-                    a = i + (n & 1)
-                    if a == nx:
-                        a = 0
-                    b = j + ((n >> 1) & 1)
-                    if b == ny:
-                        b = 0
-                    c = k + ((n >> 2) & 1)
-                    if c == nz:
-                        c = 0
-                    ue[3 * n] = u[0, a, b, c]
-                    ue[3 * n + 1] = u[1, a, b, c]
-                    ue[3 * n + 2] = u[2, a, b, c]
-                for n in range(8):
-                    a = i + (n & 1)
-                    if a == nx:
-                        a = 0
-                    b = j + ((n >> 1) & 1)
-                    if b == ny:
-                        b = 0
-                    c = k + ((n >> 2) & 1)
-                    if c == nz:
-                        c = 0
-                    for d in range(3):
-                        r = 3 * n + d
-                        s = 0.0
-                        for q in range(24):
-                            s += Kmat[m, r, q] * ue[q]
-                        out[d, a, b, c] += s
-
-
-@njit(parallel=True, fastmath=True, cache=True)
 def _force_pass(out, lab, fmat, ii, jj, kk):
     """Adds each voxel's 24 nodal forces fmat[material] to its nodes."""
     nx, ny, nz = lab.shape
@@ -233,84 +193,6 @@ def _strain(u, lab, Bbar, eps):
                     eps[r, i, j, k] = s
 
 
-@njit(parallel=True, fastmath=True, cache=True)
-def _precond(R0, R1, R2, M, e1, e2, e3):
-    """In place: the residual's Fourier coefficients times the inverse of the
-    reference operator's 3 x 3 symbol (zero for the mean)."""
-    n1, n2, n3 = R0.shape
-    for i in prange(n1):
-        for j in range(n2):
-            for k in range(n3):
-                if i == 0 and j == 0 and k == 0:
-                    R0[i, j, k] = 0.0
-                    R1[i, j, k] = 0.0
-                    R2[i, j, k] = 0.0
-                    continue
-                a00 = a01 = a02 = a10 = a11 = a12 = a20 = a21 = a22 = 0j
-                for a in range(3):
-                    for b in range(3):
-                        ph_ab = e1[i, a] * e2[j, b]
-                        for c in range(3):
-                            ph = ph_ab * e3[k, c]
-                            a00 += M[a, b, c, 0, 0] * ph
-                            a01 += M[a, b, c, 0, 1] * ph
-                            a02 += M[a, b, c, 0, 2] * ph
-                            a10 += M[a, b, c, 1, 0] * ph
-                            a11 += M[a, b, c, 1, 1] * ph
-                            a12 += M[a, b, c, 1, 2] * ph
-                            a20 += M[a, b, c, 2, 0] * ph
-                            a21 += M[a, b, c, 2, 1] * ph
-                            a22 += M[a, b, c, 2, 2] * ph
-                # 3 x 3 inverse (Hermitian positive definite away from k = 0)
-                c00 = a11 * a22 - a12 * a21
-                c01 = a02 * a21 - a01 * a22
-                c02 = a01 * a12 - a02 * a11
-                c10 = a12 * a20 - a10 * a22
-                c11 = a00 * a22 - a02 * a20
-                c12 = a02 * a10 - a00 * a12
-                c20 = a10 * a21 - a11 * a20
-                c21 = a01 * a20 - a00 * a21
-                c22 = a00 * a11 - a01 * a10
-                det = a00 * c00 + a01 * c10 + a02 * c20
-                if abs(det) < 1e-300:
-                    R0[i, j, k] = 0.0
-                    R1[i, j, k] = 0.0
-                    R2[i, j, k] = 0.0
-                    continue
-                x0, x1, x2 = R0[i, j, k], R1[i, j, k], R2[i, j, k]
-                R0[i, j, k] = (c00 * x0 + c01 * x1 + c02 * x2) / det
-                R1[i, j, k] = (c10 * x0 + c11 * x1 + c12 * x2) / det
-                R2[i, j, k] = (c20 * x0 + c21 * x1 + c22 * x2) / det
-
-
-@njit(parallel=True, fastmath=True, cache=True)
-def _dot(a, b):
-    s = 0.0
-    n = a.size
-    fa = a.ravel()
-    fb = b.ravel()
-    for t in prange(n):
-        s += fa[t] * fb[t]
-    return s
-
-
-@njit(parallel=True, fastmath=True, cache=True)
-def _axpy(y, a, x):
-    fy = y.ravel()
-    fx = x.ravel()
-    for t in prange(fy.size):
-        fy[t] += a * fx[t]
-
-
-@njit(parallel=True, fastmath=True, cache=True)
-def _xpay(x, b, y):
-    """y = x + b y"""
-    fy = y.ravel()
-    fx = x.ravel()
-    for t in prange(fy.size):
-        fy[t] = fx[t] + b * fy[t]
-
-
 # a grid of at least this many voxels goes to the GPU worker (amr_fv.fans_batch) when one runs there; a smaller one
 # is solved here (the worker's start would cost more than the GPU saves)
 FANS_WORKER_MIN = 40 ** 3
@@ -364,7 +246,8 @@ class FANS:
             lam, mu = lame(E, nu)
         self.E_used, self.nu_used = E, nu
         self.alpha = np.zeros(len(E)) if alpha is None else np.asarray(alpha, float)
-        self.lab = np.ascontiguousarray(labels, dtype=np.int32)
+        labels = np.asarray(labels)
+        self.lab = np.ascontiguousarray(labels, dtype=np.uint8 if len(E) <= 256 else np.int32)
         self.shape = self.lab.shape
         self.workers = workers
         self.bbar = bool(bbar)
@@ -375,6 +258,7 @@ class FANS:
             Ks.append(K)
         self.Kmat = np.ascontiguousarray(Ks)
         self.Bbar = Bbar
+        self.modes = FC.lame_modes(lam, mu, self.bbar)                  # the materials of fanscg.py's operator
         # reference medium: geometric means of the shear and bulk moduli of
         # the phases present (the contrast to either end is then balanced)
         present = np.unique(self.lab)
@@ -383,13 +267,6 @@ class FANS:
         kb0 = float(np.exp(np.mean(np.log(K_b[present]))))
         K0, _ = element(iso_C(kb0 - 2.0 * mu0 / 3.0, mu0), self.bbar)
         self.M = np.ascontiguousarray(stencil(K0)).astype(np.float64)
-        self.e = []
-        for n in self.shape:
-            th = 2.0 * np.pi * np.fft.fftfreq(n)
-            self.e.append(np.ascontiguousarray(np.exp(1j * th[:, None] * np.array([-1.0, 0.0, 1.0])[None, :])))
-        n3 = self.shape[2] // 2 + 1
-        th3 = 2.0 * np.pi * np.arange(n3) / self.shape[2]
-        self.e[2] = np.ascontiguousarray(np.exp(1j * th3[:, None] * np.array([-1.0, 0.0, 1.0])[None, :]))
         # threads own x-slices; slices of one class share no node
         jj, kk = np.arange(self.shape[1]), np.arange(self.shape[2])
         self.passes = [(a, jj, kk) for a in _classes(self.shape[0])]
@@ -397,26 +274,31 @@ class FANS:
         self.device = "cpu"
         self.worker_note = ""
 
+    def where(self):
+        """Where the solves run and with how much memory, for the log."""
+        n = self.lab.size
+        try:
+            from . import amr_fv as AF
+            if self.worker is not None:
+                return (f"on the GPU ({AF.gpu_name()}): {n:,} voxels, about {n * AF.FANS_BYTES_PER_VOXEL / 1e9:.1f} GB of "
+                        "its memory")
+            why = AF.fans_gpu_note() if n >= FANS_WORKER_MIN else ""
+        except Exception:                                               # noqa: BLE001
+            why = ""
+        nt = self.workers if self.workers and self.workers > 0 else numba.get_num_threads()
+        return (f"on the CPU, {nt} threads: {n:,} voxels, about {n * FC.BYTES_PER_VOXEL / 1e9:.1f} GB"
+                + (f" (not on the GPU: {why})" if why else ""))
+
     # ------------------------------------------------------------------
-    def K(self, u, out=None):
-        if out is None:
-            out = np.zeros_like(u)
-        else:
-            out.fill(0.0)
-        for ii, jj, kk in self.passes:
-            _apply_pass(u, out, self.lab, self.Kmat, ii, jj, kk)
-        return out
+    def K(self, u):
+        """K u of a nodal field (3, nx, ny, nz)."""
+        return FC.apply(np.ascontiguousarray(u), self.lab, self.modes)
 
     def P(self, r):
-        w = self.workers
-        R = [sfft.rfftn(r[c], workers=w) for c in range(3)]
-        _precond(R[0], R[1], R[2], self.M, self.e[0], self.e[1], self.e[2])
-        z = np.empty_like(r)
-        for c in range(3):
-            z[c] = sfft.irfftn(R[c], s=self.shape, workers=w)
-        return z
+        """The preconditioner K0^-1 r."""
+        return np.stack(FC.Preconditioner(self.shape, self.M, self.workers)(r))
 
-    def rhs(self, E_voigt, dT=0.0, eig=None):
+    def rhs(self, E_voigt, dT=0.0, eig=None, dtype=np.float64):
         """Nodal forces of a macroscopic strain E and a thermal eigenstrain
         alpha dT: f = - sum_e Bbar^T C_e (E - alpha_e dT [1 1 1 0 0 0]).
         eig: an isotropic eigenstrain per voxel (a temperature field's thermal
@@ -427,7 +309,7 @@ class FANS:
             e = E_voigt.copy()
             e[:3] -= self.alpha[m] * dT
             fmat[m] = -(self.Bbar.T @ (Cm @ e))
-        b = np.zeros((3,) + self.shape)
+        b = np.zeros((3,) + self.shape, dtype)
         for ii, jj, kk in self.passes:
             _force_pass(b, self.lab, fmat, ii, jj, kk)
         if eig is not None:
@@ -459,67 +341,17 @@ class FANS:
                 self.last_strain = r["strain"]
                 return r["sbar"], r["info"], r["stress"]
         t0 = time.time()
-        b = self.rhs(E_voigt, dT, eig)
-        bn = math.sqrt(_dot(b, b))
-        x = np.zeros_like(b)
-        it, res = 0, 0.0
-        snap = getattr(callback, "snapshot", None)      # the live view (mpsim/live.py)
-        if bn > 0:
-            r = b
-            if x0 is not None and np.shape(x0) == b.shape:
-                x[...] = x0
-                r = b - self.K(x)
-            z = self.P(r)
-            p = z.copy()
-            rz = _dot(r, z)
-            q = np.empty_like(b)
-            for it in range(1, maxiter + 1):
-                self.K(p, q)
-                pq = _dot(p, q)
-                if pq <= 0:
-                    break
-                a = rz / pq
-                _axpy(x, a, p)
-                _axpy(r, -a, q)
-                res = math.sqrt(_dot(r, r)) / bn
-                if callback is not None and (it % 2 == 0 or res < tol):
-                    callback(it, res)
-                if snap is not None and it % 4 == 0:
-                    snap(x, it, res)
-                if res < tol:
-                    break
-                if should_stop is not None and it % 5 == 0 and should_stop():
-                    raise InterruptedError
-                z = self.P(r)
-                rz_new = _dot(r, z)
-                _xpay(z, rz_new / rz, p)
-                rz = rz_new
-            del q, p, z
-        if snap is not None:
-            snap(x, it, res, True)
-        eps = np.empty((6,) + self.shape)
-        _strain(x, self.lab, self.Bbar, eps)
+        T = FC.real_type(tol)
+        b = self.rhs(E_voigt, dT, eig, T)
+        pre = FC.Preconditioner(self.shape, self.M, self.workers)
+        b = [b[0], b[1], b[2]]
+        x, it, res, bn = FC.solve(self.lab, self.modes, pre, b, tol, maxiter, callback, should_stop, x0)
+        sbar, stress, self.last_strain = FC.stress(x, self.lab, self.C, self.alpha * dT, np.asarray(E_voigt, float),
+                                                   eig, keep_stress, keep_strain, T)
         self.last_disp = x if keep_disp else None
-        del x
-        E_voigt = np.asarray(E_voigt, float)
-        self.last_strain = (eps + E_voigt[:, None, None, None]) if keep_strain else None
-        sbar = np.zeros(6)
-        stress = np.empty((6,) + self.shape) if keep_stress else None
-        for m in np.unique(self.lab):
-            mask = self.lab == m
-            e = eps[:, mask] + E_voigt[:, None]
-            e[:3] -= self.alpha[m] * dT
-            if eig is not None:
-                e[:3] -= np.asarray(eig)[mask][None, :]
-            s = self.C[m] @ e
-            sbar += s.sum(axis=1)
-            if keep_stress:
-                stress[:, mask] = s
-        sbar /= self.lab.size
         info = {"iterations": it, "residual": float(res), "converged": bool(bn == 0 or res < tol),
                 "seconds": time.time() - t0}
         return sbar, info, stress
-
 
     def solve_batch(self, loads, tol=1e-5, maxiter=5000, callback=None, should_stop=None, keep_stress=False,
                     keep_strain=False, keep_disp=False, eig=None):
@@ -546,7 +378,7 @@ class FANS:
 
 def homogenize(labels, E, nu, alpha, tol=1e-5, maxiter=5000, void_ratio=1e-4, workers=-1,
                progress=None, should_stop=None, keep_thermal_stress=False, loads=None, stress_bc="th",
-               C_known=None, bbar=False):
+               C_known=None, bbar=False, log=None):
     """C* (6 x 6), alpha* (6) and, on request, the thermal stress field for
     dT = 1 K (stress_bc "th": the RVE held at its size, "free": free to
     expand by alpha* dT, one more solve). progress(load, it, res) is called
@@ -554,6 +386,8 @@ def homogenize(labels, E, nu, alpha, tol=1e-5, maxiter=5000, void_ratio=1e-4, wo
     C_known: the stiffness of the same RVE and moduli from an earlier solve,
     so an eigenstrain (another alpha) needs the "th" load only."""
     sol = FANS(labels, E, nu, alpha, void_ratio, workers, bbar=bbar)
+    if log is not None:
+        log(f"    FANS {sol.where()}")
     names = ["xx", "yy", "zz", "yz", "xz", "xy"]
     loads = list(loads or names + ["th"])
     if C_known is not None:

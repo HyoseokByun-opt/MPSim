@@ -17,12 +17,17 @@ solve_direction() takes the arguments of conduction.solve_direction and returns 
 does not take (a film, particles whose tensors are turned in the box) raises NotSupported and the caller uses the
 built-in solver.
 
+The same worker has a second conduction solver (5.17.0, amr/src/FvCg.cpp), solve_cg(): MPSim's own conjugate gradients
+with the FFT on the uniform grid, kept to about 40 bytes per voxel so that a large grid stays in the GPU's own memory
+(the adaptive grid with its multigrid takes 140-400). It is what "Auto" uses on a GPU.
+
 Executable: the environment variable MPSIM_AMR_EXE, else app/bin/mpsim_amr_cuda.exe when an NVIDIA GPU is present,
 else app/bin/mpsim_amr_cpu.exe (mpsim_amr on Linux). "wsl:<path>" runs a Linux build through WSL (development).
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -107,6 +112,10 @@ def _gpu_id():
 _GPU_ID = None
 
 
+def gpu_name():
+    return _gpu_id().split(",")[0].strip()
+
+
 def gpu_note():
     """Why the GPU worker is not used in this process ("" when it is, or when there is none)."""
     return _GPU_FAILED
@@ -121,7 +130,7 @@ def on_gpu():
         return False
     if _GPU_OK is not None:
         return _GPU_OK
-    ok, why = _gpu_checked(cmd)
+    ok, why = _gpu_checked(cmd, "amr")
     _GPU_OK = ok
     if not ok:
         _GPU_FAILED, _EXE = why or "the check against the built-in solver failed", None
@@ -129,23 +138,94 @@ def on_gpu():
     return True
 
 
-def _gpu_checked(cmd):
-    """The GPU worker against the built-in finite volume on a small three-phase cell (contrast 150, an interface
-    resistance, contact faces, resin films of every class): the columns must agree to 1e-6. The answer is kept per executable (path, size,
-    date) in the temporary folder, so it is found once per installation."""
+_CG_OK = None               # (ok, why) of the GPU's conjugate gradients in this process
+RETRY_S = 30.0              # a check that failed for want of the card's memory is made again after this time
+_CHECKED = {}               # when the checks of this process were made, by kind
+
+
+def _stale(kind, verdict):
+    """Whether to check the GPU worker (again): not checked yet, or its check failed because the card's memory was
+    taken at that moment - by the structure generation of another run, say (5.17.0: the process kept that answer and
+    solved the rest of a run on the CPU, hours of elasticity after a permittivity that had met a full card)."""
+    return verdict is None or (not verdict[0] and "memory" in verdict[1].lower()
+                               and time.time() - _CHECKED.get(kind, 0.0) > RETRY_S)
+
+
+def cg_on_gpu():
+    """(whether solve_cg() runs on the GPU here, why not): an NVIDIA GPU, the CUDA executable, and its check against
+    the built-in solver. ("", False) when the computer has no NVIDIA GPU."""
+    global _CG_OK
+    cmd = _gpu_command()
+    if cmd is None:
+        return False, ""
+    if _stale("fv", _CG_OK):
+        _CG_OK = _gpu_checked(cmd, "fv")
+        _CHECKED["fv"] = time.time()
+    return _CG_OK
+
+
+def _gpu_command():
+    """The CUDA worker whatever the adaptive solver's state, or None."""
+    env = os.environ.get("MPSIM_AMR_EXE", "").strip()
+    if env:                                                     # development: the build given
+        cmd = ["wsl.exe", "-d", "Ubuntu", "-e", env[4:]] if env.startswith("wsl:") else [env]
+        return cmd if _is_gpu(cmd) or os.environ.get("MPSIM_AMR_AS_GPU") else None
+    if os.name != "nt" or not _nvidia_present():
+        return None
+    exe = APP / "bin" / "mpsim_amr_cuda.exe"
+    return [str(exe)] if exe.exists() else None
+
+
+def _verdict_file(kind):
+    return Path(tempfile.gettempdir()) / {"amr": "mpsim_amr_gpu_check.json", "fv": "mpsim_amr_gpu_check_fv.json",
+                                          "fans": "mpsim_amr_gpu_check_fans.json"}[kind]
+
+
+def _verdict_key(cmd, kind):
+    """The executable (path, size, date) and the GPU with its driver: a verdict holds for them only."""
+    if cmd[0] == "wsl.exe":                                     # development: checked by every process
+        return f"{cmd[-1]}|{os.getpid()}|{kind}"
     exe = Path(cmd[-1])
     try:
         st = exe.stat()
-        key = f"{exe.resolve()}|{st.st_size}|{int(st.st_mtime)}|{_gpu_id()}"
     except OSError:
-        return False, "the GPU worker is missing"
-    f = Path(tempfile.gettempdir()) / "mpsim_amr_gpu_check.json"
+        return None
+    return f"{exe.resolve()}|{st.st_size}|{int(st.st_mtime)}|{_gpu_id()}" + ("" if kind == "amr" else "|" + kind)
+
+
+def _verdict_kept(cmd, kind):
+    """(ok, why) kept from an earlier process, or None. Until 5.16.0 a check that could not run - the card's memory
+    taken at that moment by the structure generation or another program - was kept as a failure, and every later run
+    solved on the CPU. A failure counts now only when the GPU gave a wrong value ("wrong"); any other is tried again by
+    the next process."""
     try:
-        d = json.loads(f.read_text(encoding="utf-8"))
-        if d.get("key") == key:
-            return bool(d.get("ok")), str(d.get("reason") or "")
+        d = json.loads(_verdict_file(kind).read_text(encoding="utf-8"))
     except Exception:                                                   # noqa: BLE001
+        return None
+    if d.get("key") != _verdict_key(cmd, kind) or not (d.get("ok") or d.get("wrong")):
+        return None
+    return bool(d.get("ok")), str(d.get("reason") or "")
+
+
+def _verdict_keep(cmd, kind, ok, wrong, why):
+    try:
+        _verdict_file(kind).write_text(json.dumps({"key": _verdict_key(cmd, kind), "ok": bool(ok), "wrong": bool(wrong),
+                                                   "reason": why, "time": time.strftime("%Y-%m-%d %H:%M")}),
+                                       encoding="utf-8")
+    except OSError:
         pass
+
+
+def _gpu_checked(cmd, kind):
+    """The GPU worker against the built-in finite volume on a small three-phase cell (contrast 150, an interface
+    resistance, contact faces, resin films of every class): the columns must agree to 1e-6. kind "amr": the adaptive
+    grid; "fv": the conjugate gradients with the FFT. A good answer, and a wrong value, are kept per executable, GPU
+    and driver in the temporary folder."""
+    if _verdict_key(cmd, kind) is None:
+        return False, "the GPU worker is missing"
+    kept = _verdict_kept(cmd, kind)
+    if kept is not None:
+        return kept
     from . import conduction as CD
     rng = np.random.default_rng(7)
     a = rng.random((24, 24, 24)) < 0.40
@@ -166,22 +246,23 @@ def _gpu_checked(cmd):
     cls = rng.integers(1, FL.NCLS, lab.shape).astype(np.uint8) * (rng.random(lab.shape) < 0.5)
     cm = cm | ((cls * has).astype(np.uint8) << np.uint8(3))
     rc = FL.rc_table(rc, 3, vals[0])
+    wrong = False
     try:
-        ref = CD.solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc)
-        r = _solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc, h_um=1.0)
-        dev = float(np.abs(np.asarray(r["column"]) - ref["column"]).max() / abs(ref["k_eff"]))
-        ok = r.get("device") == "gpu" and dev < 1e-6
+        ref = CD.solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc, flux_h=1e-6)
+        r = _solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc, h_um=1.0, flux_h=1e-6,
+                             method="cg" if kind == "fv" else "amr")
+        dev = max(float(np.abs(np.asarray(r["column"]) - ref["column"]).max() / abs(ref["k_eff"])),
+                  1e-2 * float(np.abs(r["q"] - ref["q"]).max() / np.abs(ref["q"]).max()))       # the fields (float32)
+        gpu = r.get("device") == "gpu" or bool(os.environ.get("MPSIM_AMR_AS_GPU"))
+        ok = gpu and dev < 1e-6
+        wrong = gpu and not ok
         why = "" if ok else (f"the GPU worker's value differs from the built-in solver's by {dev:.1e}"
-                             if r.get("device") == "gpu" else "the worker did not run on the GPU")
+                             if gpu else "the worker did not run on the GPU")
     except _GpuFailed as e:
         ok, why = False, str(e)
     except Exception as e:                                              # noqa: BLE001
         ok, why = False, f"{type(e).__name__}: {e}"[:300]
-    try:
-        f.write_text(json.dumps({"key": key, "ok": ok, "reason": why, "time": time.strftime("%Y-%m-%d %H:%M")}),
-                     encoding="utf-8")
-    except OSError:
-        pass
+    _verdict_keep(cmd, kind, ok, wrong, why)
     return ok, why
 
 
@@ -192,9 +273,13 @@ def _gpu_checked(cmd):
 # a large share of a small or medium solve.
 GPU_MAX_SOLVES = 3
 GPU_BYTES_PER_VOXEL = 400        # the worker's uniform grid with GMRES (8 (restart + 20) bytes per cell)
+CG_BYTES_PER_VOXEL = 44          # its conjugate gradients with the FFT: labels 2, u r p 24, the FFT 8 + its work space
 GPU_SHARE = 0.80                 # of the card's memory for MPSim's solves (the display and other programs keep the rest)
 GPU_FREE_SHARE = 0.85            # of the memory free when a solve starts, at most (5.16.0, below)
-GPU_MIN_BYTES = 0.25e9           # a solve that would have less than this on the card runs on the CPU
+GPU_ALONE_SHARE = 0.93           # of the memory free for one whose need is known to the byte, running alone (5.17.0):
+#                                  elasticity on 656^3 voxels takes 20.6 GB, all of a 24 GB card but the display's
+AMR_LEAST_BYTES = 280            # the adaptive solver with the shortest GMRES restart (measured: 140 for its grid,
+#                                  conductances and multigrid, 200 with the first V-cycle, 9 per Krylov vector)
 
 
 def _gpu_total_bytes():
@@ -231,10 +316,13 @@ class _GpuSlot:
     """A place on the GPU for one solve: a ledger of the memory the running solves reserved (a JSON file in the
     temporary folder, kept by MPSim's processes together under a file lock); a solve starts when its reservation
     fits beside the others and fewer than GPU_MAX_SOLVES run, and waits otherwise. A solve larger than the share
-    reserves all of it and runs alone. Entries of processes that ended (also by Stop) are dropped."""
+    reserves all of it and runs alone; with exact (its memory is known beforehand: the finite volume with the FFT,
+    FANS) it may then take GPU_ALONE_SHARE of the memory free. Entries of processes that ended (also by Stop) are
+    dropped."""
 
-    def __init__(self, nbytes, should_stop=None, log=None):
+    def __init__(self, nbytes, should_stop=None, log=None, exact=False):
         total = _gpu_total_bytes()
+        self.asked, self.exact = float(nbytes), exact
         self.budget = GPU_SHARE * total if total else None
         self.need = float(nbytes) if self.budget is None else min(float(nbytes), self.budget)
         self.should_stop, self.log = should_stop, log
@@ -287,6 +375,8 @@ class _GpuSlot:
                     # the solve keeps inside it - the adaptive grid takes more levels - instead of spilling into
                     # shared system memory
                     self.need = min(self.need, room)
+                if self.exact and not led and free is not None:
+                    self.need = min(self.asked, GPU_ALONE_SHARE * free)
                 led[key] = self.need
                 return True
             return False
@@ -343,10 +433,33 @@ def solve_direction(*args, **kw):
         raise NotSupported(f"the GPU worker could not run ({_GPU_FAILED})")
 
 
+def _amr_memory(room, n_vox):
+    """The adaptive solver's memory limit and its GMRES restart length: 30 vectors where they fit, fewer where not
+    (they are made one per iteration, so a solve that fitted at its start could run out on the way)."""
+    vectors = int((room / n_vox - 200.0) / 9.0)
+    return [f"mpamr.mem_gb = {room / 1e9:.3f}", f"mpamr.restart = {max(8, min(30, vectors))}"]
+
+
+def solve_cg(*args, **kw):
+    """conduction.solve_direction on the GPU: the same conjugate gradients with the FFT on the uniform grid, about 40
+    bytes per voxel (5.17.0, amr/src/FvCg.cpp). NotSupported (with the reason) when the GPU cannot take it - not enough
+    of its memory free, a CUDA error - and the built-in solver does."""
+    global _CG_OK
+    ok, why = cg_on_gpu()
+    if not ok:
+        raise NotSupported(why or "no NVIDIA GPU")
+    try:
+        return _solve_direction(*args, method="cg", **kw)
+    except _GpuFailed as e:
+        _CG_OK, _CHECKED["fv"] = (False, str(e) or "CUDA error"), time.time()
+        raise NotSupported(f"the GPU worker could not run ({_CG_OK[1]})")
+
+
 def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000, callback=None, should_stop=None,
                      workers=None, cmask=None, rcpair=None, flux_h=None, film=False, aniso=None, h_um=1.0,
-                     keep_dir=None, log=None, threads=None):
-    cmd = executable()
+                     keep_dir=None, log=None, threads=None, method="amr"):
+    cg = method == "cg"
+    cmd = _gpu_command() if cg else executable()
     if cmd is None:
         raise NotSupported("the AMReX worker is not installed")
     if film:
@@ -388,9 +501,11 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
         # GMRES minimises the residual, the built-in CG the energy-norm error: K, an energy, converges with the
         # residual in GMRES and with its square in CG (192^3 packing, tol 1e-6: built-in K within 3e-9, GMRES within
         # 2e-6). The worker's tolerance is therefore 1000 times tighter, for the built-in solver's accuracy.
-        tol_w = max(float(tol) * 1e-3, 1e-11)
+        tol_w = float(tol) if cg else max(float(tol) * 1e-3, 1e-11)
+        if cg:
+            lines.append("mpamr.problem = fv")
         lines += [f"mpamr.dirs = {int(direction)}", f"mpamr.tol = {tol_w!r}",
-                  f"mpamr.max_iter = {int(min(maxiter, 1000))}", "mpamr.verbose = 2",
+                  f"mpamr.max_iter = {int(maxiter if cg else min(maxiter, 1000))}", "mpamr.verbose = 2",
                   f"mpamr.result = {_host_path(work / 'result.json', cmd)}"]
         if fields:
             lines.append(f"mpamr.fields = {_host_path(work / 'field', cmd)}")
@@ -403,18 +518,30 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
             # device memory as the solve needs it (AMReX would take 3/4 of the card at start); the solve's place on
             # the card (_GpuSlot) is its memory limit, and the worker keeps the grid inside it
             lines.append("amrex.the_arena_init_size = 0")
-            slot = _GpuSlot(labels.size * GPU_BYTES_PER_VOXEL, should_stop, log)
+            # the least a solve of this size takes on the card: the adaptive grid keeps every interface at voxel
+            # resolution, so a dense structure takes about as many cells as the uniform grid
+            least = labels.size * (CG_BYTES_PER_VOXEL if cg else AMR_LEAST_BYTES) + 0.1e9
+            slot = _GpuSlot(least if cg else labels.size * GPU_BYTES_PER_VOXEL + 0.1e9, should_stop, log, exact=cg)
             slot.__enter__()                   # the place on the card first: the memory free when the solve starts
             turn = slot
-            if slot.need < GPU_MIN_BYTES:
-                raise NotSupported(f"only {slot.need / 1e9:.2f} GB free on the GPU")
-            lines.append(f"mpamr.mem_gb = {slot.need / 1e9:.3f}")
+            if slot.need < least:
+                # (5.17.0) never into shared system memory: until 5.16.0 a solve larger than the card ran there, at
+                # the pace of the PCIe bus
+                raise NotSupported(f"{labels.size:,} voxels need about {least / 1e9:.1f} GB on the GPU, "
+                                   f"{slot.need / 1e9:.1f} GB can be used")
+            if not cg:
+                lines += _amr_memory(slot.need, labels.size)
         else:
-            try:                                       # the grid must fit in the memory free now (several levels
-                import psutil                          # when the uniform grid does not)
-                lines.append(f"mpamr.mem_gb = {0.8 * psutil.virtual_memory().available / 1e9:.3f}")
+            try:                                       # the grid must fit in the memory free now
+                import psutil
+                room = 0.8 * psutil.virtual_memory().available
             except Exception:                                           # noqa: BLE001
-                pass
+                room = None
+            if room is not None and not cg:
+                if room < labels.size * AMR_LEAST_BYTES:
+                    raise NotSupported(f"AMReX's multigrid on {labels.size:,} voxels needs about "
+                                       f"{labels.size * AMR_LEAST_BYTES / 1e9:.1f} GB, {room / 1e9:.1f} GB can be used")
+                lines += _amr_memory(room, labels.size)
         (work / "inputs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         nthr = str(int(threads or workers or max(1, (os.cpu_count() or 2) - 1)))
@@ -437,14 +564,15 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
                     return
                 time.sleep(0.2)
         threading.Thread(target=watch, daemon=True).start()
+        pat_cg = re.compile(r"fv: dir \d+ it (\d+) res ([0-9.eE+-]+)")
         pat = re.compile(r"GMRES: iter = (\d+).*?\(rel\.\)\s*=?\s*([0-9.eE+-]+)|GMRES: iter = (\d+), residual = "
                          r"([0-9.eE+-]+), ([0-9.eE+-]+) \(rel")
         for line in proc.stdout:
             out_lines.append(line.rstrip())
-            m = pat.search(line)
+            m = pat_cg.search(line) if cg else pat.search(line)
             if m:
-                it = int(m.group(1) or m.group(3))
-                rel = float(m.group(2) or m.group(5))
+                it = int(m.group(1)) if cg else int(m.group(1) or m.group(3))
+                rel = float(m.group(2)) if cg else float(m.group(2) or m.group(5))
                 history.append((it, rel))
                 if callback is not None:
                     callback(it, rel)
@@ -464,23 +592,31 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
             err = [ln for ln in out_lines if "rror" in ln or "Abort" in ln]
             raise WorkerFailed("the AMReX worker failed: " + " | ".join((err or out_lines)[-3:])[-400:])
         res = json.loads((work / "result.json").read_text(encoding="utf-8"))
+        if cg and not res.get("fits", True):
+            raise NotSupported(f"{labels.size:,} voxels need {res['need_gb']:.1f} GB on the GPU, {res['free_gb']:.1f} GB "
+                               f"can be used")
         rd = res["directions"][0]
         col = np.array([float(v) for v in rd["K"]])     # -<q> = MPSim's column, the mean of k (grad T)
         E = np.asarray(rd["energy"], float)
         tot = max(float(E.sum()), 1e-300)
+        if cg:                                          # the value is the energy of the field, as in fvcg.solve: the
+            ks = np.array([vals] if kx is None else [kx, ky, kz], float)        # worker's energies are over this scale
+            col[direction] = tot * math.sqrt(float(ks.min()) * float(ks.max()))
         out = {
             "column": col,
-            "k_eff": float(rd["K"][direction]),
+            "k_eff": float(col[direction]),
             "energy_frac": (E[:nlab] / tot).tolist(),
             "energy_frac_interface": float(E[nlab] / tot),
             "hill_mandel_gap": float(rd["hill_mandel_gap"]),
             "iterations": int(rd["iterations"]), "residual": float(rd["residual"]),
             "converged": bool(rd["converged"]), "seconds": time.time() - t0, "history": history,
             "device": res.get("device", "cpu"), "method_detail": res.get("method"),
-            "amr": {"levels": res["levels"], "levels_tried": res.get("levels_tried"),
-                    "cells": res["cells_all_levels"], "uniform_cells": res["uniform_cells"],
-                    "fab_bytes_peak": res.get("fab_bytes_peak"), "grid_seconds": res["seconds"]["grid"]},
-            "memory_mb": (res.get("fab_bytes_peak") or 0) / 1e6,
+            "amr": None if cg else {
+                "levels": res["levels"], "levels_tried": res.get("levels_tried"),
+                "cells": res["cells_all_levels"], "uniform_cells": res["uniform_cells"],
+                "fab_bytes_peak": res.get("fab_bytes_peak"), "grid_seconds": res["seconds"]["grid"]},
+            "memory_mb": (1e3 * res["need_gb"]) if cg else (res.get("fab_bytes_peak") or 0) / 1e6,
+            "solver": "gpu-cg" if cg else "amrex",
             "u": None, "q": None,
         }
         if fields:
@@ -499,42 +635,38 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
 
 
 # ---- FANS through the worker (5.15.0) ------------------------------------------------------------------------------
-FANS_BYTES_PER_VOXEL = 300   # x, p, r, z, q, b (3 each), the spectrum, labels and cuFFT's work space
+FANS_BYTES_PER_VOXEL = 72    # (5.17.0) labels 1, x 24, r p 24, the spectra 12, one real component and cuFFT's work space 8
+FANS_BYTES_DOUBLE = 120      # everything in double precision, for a tolerance below fanscg.SINGLE_TOL
 _FANS_OK = None
 
 
 def fans_on_gpu():
-    """Whether FANS solves here go to the GPU worker: on_gpu() and the worker's FANS checked once against MPSim's own
-    (a 16^3 two-phase cell of contrast 50, a thermal load; the mean stresses must agree to 1e-6), kept like the
-    conduction check."""
+    """Whether FANS solves here go to the GPU worker: an NVIDIA GPU, the CUDA executable, and the worker's FANS checked
+    once against MPSim's own (a 16^3 two-phase cell of contrast 50, a thermal load, in single and in double precision),
+    kept like the conduction check."""
     global _FANS_OK
-    if not on_gpu():
+    cmd = _gpu_command()
+    if cmd is None:
         return False
-    if _FANS_OK is None:
-        _FANS_OK = _fans_checked(executable())[0]
-    return _FANS_OK
+    if _stale("fans", _FANS_OK):
+        _FANS_OK = _fans_checked(cmd)
+        _CHECKED["fans"] = time.time()
+    return _FANS_OK[0]
+
+
+def fans_gpu_note():
+    """Why FANS does not run on the GPU here ("" when it does, or when there is no NVIDIA GPU)."""
+    return "" if _FANS_OK is None or _FANS_OK[0] else _FANS_OK[1]
 
 
 def _fans_checked(cmd):
-    exe = Path(cmd[-1])
-    try:
-        st = exe.stat()
-        key = f"{exe.resolve()}|{st.st_size}|{int(st.st_mtime)}|{_gpu_id()}|fans"
-    except OSError:
+    if _verdict_key(cmd, "fans") is None:
         return False, "the GPU worker is missing"
-    f = Path(tempfile.gettempdir()) / "mpsim_amr_gpu_check_fans.json"
-    try:
-        d = json.loads(f.read_text(encoding="utf-8"))
-        if d.get("key") == key:
-            return bool(d.get("ok")), str(d.get("reason") or "")
-    except Exception:                                                   # noqa: BLE001
-        pass
+    kept = _verdict_kept(cmd, "fans")
+    if kept is not None:
+        return kept
     ok, why = fans_self_check()
-    try:
-        f.write_text(json.dumps({"key": key, "ok": ok, "reason": why, "time": time.strftime("%Y-%m-%d %H:%M")}),
-                     encoding="utf-8")
-    except OSError:
-        pass
+    _verdict_keep(cmd, "fans", ok, "differs" in why, why)
     return ok, why
 
 
@@ -547,12 +679,14 @@ def fans_self_check():
         ref = FA.FANS(lab, [3.0, 150.0], [0.35, 0.2], [60e-6, 5e-6], worker=False)
         s_ref, _, _ = ref.solve(np.array([0, 0, 0, 0, 0, 0.001]), 1.0, 1e-10, 2000)
         gpu = FA.FANS(lab, [3.0, 150.0], [0.35, 0.2], [60e-6, 5e-6], worker=True)
-        res = fans_batch(gpu, [(np.array([0, 0, 0, 0, 0, 0.001]), 1.0, None)], 1e-10, 2000)
-        s_w = np.asarray(res[0]["sbar"])
-        dev = float(np.abs(s_w - s_ref).max() / max(np.abs(s_ref).max(), 1e-300))
-        ok = res[0]["device"] == "gpu" and dev < 1e-6
-        why = "" if ok else (f"the GPU worker's FANS differs from MPSim's by {dev:.1e}" if res[0]["device"] == "gpu"
-                             else "the worker did not run on the GPU")
+        dev, ok = 0.0, True
+        for tol, most in ((1e-10, 1e-6), (1e-6, 1e-5)):
+            res = fans_batch(gpu, [(np.array([0, 0, 0, 0, 0, 0.001]), 1.0, None)], tol, 2000)
+            d = float(np.abs(np.asarray(res[0]["sbar"]) - s_ref).max() / max(np.abs(s_ref).max(), 1e-300))
+            dev = max(dev, d)
+            on = res[0]["device"] == "gpu" or bool(os.environ.get("MPSIM_AMR_AS_GPU"))
+            ok = ok and on and d < most
+        why = "" if ok else (f"the GPU worker's FANS differs from MPSim's by {dev:.1e}" if on else "the worker did not run on the GPU")
     except _GpuFailed as e:
         ok, why = False, str(e)
     except Exception as e:                                              # noqa: BLE001
@@ -564,8 +698,10 @@ def fans_batch(sol, loads, tol, maxiter, callback=None, should_stop=None, keep_s
                keep_disp=False, eig=None, log=None, keep_dir=None):
     """The loads [(E_voigt, dT, x0 or None), ...] of one FANS structure (fans.FANS: its labels, element matrices,
     reference medium) solved by the worker in one run: a list of {"sbar", "iterations", "residual", "converged",
-    "seconds", "device", "disp", "stress", "strain"} (fields as asked, else None). callback(l, it, res)."""
-    cmd = executable()
+    "seconds", "device", "disp", "stress", "strain"} (fields as asked, else None). callback(l, it, res).
+    NotSupported when the GPU's free memory is too small."""
+    from . import fanscg as FC
+    cmd = _gpu_command() or executable()                # whatever became of the adaptive grid on the GPU
     if cmd is None:
         raise NotSupported("the AMReX worker is not installed")
     lab = np.ascontiguousarray(sol.lab, dtype=np.uint8)
@@ -580,11 +716,13 @@ def fans_batch(sol, loads, tol, maxiter, callback=None, should_stop=None, keep_s
         np.ascontiguousarray(sol.Bbar, dtype=np.float64).tofile(work / "bbar.f64")
         np.ascontiguousarray(sol.C, dtype=np.float64).tofile(work / "cmat.f64")
         np.ascontiguousarray(sol.alpha, dtype=np.float64).tofile(work / "alpha.f64")
-        np.ascontiguousarray(sol.M, dtype=np.float64).tofile(work / "ref.f64")
+        np.concatenate([a.ravel() for a in FC.symbol(np.asarray(sol.M, float))]).tofile(work / "symbol.f64")
+        single = FC.real_type(tol) is np.float32
         hp = lambda name: _host_path(work / name, cmd)                  # noqa: E731
         lines = ["mpamr.problem = fans", f"fans.labels = {hp('labels.u8')}", f"fans.n = {n[0]} {n[1]} {n[2]}",
                  f"fans.nmat = {len(sol.C)}", f"fans.kmat = {hp('kmat.f64')}", f"fans.bbar = {hp('bbar.f64')}",
-                 f"fans.cmat = {hp('cmat.f64')}", f"fans.alpha = {hp('alpha.f64')}", f"fans.ref = {hp('ref.f64')}",
+                 f"fans.cmat = {hp('cmat.f64')}", f"fans.alpha = {hp('alpha.f64')}", f"fans.symbol = {hp('symbol.f64')}",
+                 f"fans.single = {int(single)}",
                  f"fans.nload = {len(loads)}", f"fans.tol = {float(tol)!r}", f"fans.maxiter = {int(maxiter)}",
                  f"fans.keep_disp = {int(bool(keep_disp))}", f"fans.keep_stress = {int(bool(keep_stress))}",
                  f"fans.keep_strain = {int(bool(keep_strain))}", f"fans.out = {hp('field')}",
@@ -601,14 +739,13 @@ def fans_batch(sol, loads, tol, maxiter, callback=None, should_stop=None, keep_s
         gpu = _is_gpu(cmd)
         if gpu:
             lines.append("amrex.the_arena_init_size = 0")
-            more = (6 if keep_stress else 0) + (6 if keep_strain else 0)
-            want = nv * (FANS_BYTES_PER_VOXEL + 8 * more)
-            turn = _GpuSlot(want, should_stop, log)
+            want = nv * ((FANS_BYTES_PER_VOXEL if single else FANS_BYTES_DOUBLE) + (8 if eig is not None else 0)) + 3e8
+            turn = _GpuSlot(want, should_stop, log, exact=True)
             turn.__enter__()                   # the place on the card first (5.16.0)
             if turn.need < want:
-                # FANS keeps one uniform grid: one that does not fit the memory free runs on the CPU (in shared system
-                # memory it would crawl)
-                raise NotSupported(f"FANS needs {want / 1e9:.1f} GB on the GPU, {turn.need / 1e9:.1f} GB are free")
+                # one that does not fit the memory free runs on the CPU (in shared system memory it would crawl)
+                raise NotSupported(f"elasticity on {nv:,} voxels needs {want / 1e9:.1f} GB on the GPU, "
+                                   f"{turn.need / 1e9:.1f} GB can be used")
         (work / "inputs.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         try:
             import numba
@@ -651,11 +788,17 @@ def fans_batch(sol, loads, tol, maxiter, callback=None, should_stop=None, keep_s
             err = [ln for ln in out_lines if "rror" in ln or "Abort" in ln]
             raise WorkerFailed("the AMReX worker (FANS) failed: " + " | ".join((err or out_lines)[-3:])[-400:])
         res = json.loads((work / "result.json").read_text(encoding="utf-8"))
+        if not res.get("fits", True):
+            raise NotSupported(f"elasticity on {nv:,} voxels needs {res['need_gb']:.1f} GB on the GPU, "
+                               f"{res['free_gb']:.1f} GB can be used")
         out = []
         for l, rl in enumerate(res["loads"]):
             def field(tag, nc, l=l):
-                fp = work / f"field_{l}_{tag}.f64"
-                return np.fromfile(fp, np.float64).reshape((nc,) + n) if fp.exists() else None
+                for ext, dt in (("f64", np.float64), ("f32", np.float32)):
+                    fp = work / f"field_{l}_{tag}.{ext}"
+                    if fp.exists():
+                        return np.fromfile(fp, dt).reshape((nc,) + n)
+                return None
             out.append(dict(rl, device=res.get("device", "cpu"),
                             disp=field("disp", 3) if keep_disp else None,
                             stress=field("stress", 6) if keep_stress else None,

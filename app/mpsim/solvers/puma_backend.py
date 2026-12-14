@@ -1181,34 +1181,6 @@ def radiation(labels, void_ids, voxel_m, sources=200, rays=500, should_stop=None
     return out
 
 
-def orientation_tensor(labels, phase_ids, voxel_m, sigma=0.7, rho=1.4):
-    """Second-order orientation tensor <n n> of a phase from PuMA's structure
-    tensor analysis of the voxel image (the local direction of least
-    grey-value variation: the fibre axis for rods, an in-plane direction for
-    platelets).
-
-    The analysis runs on the Euclidean distance transform (edt=True): inside a
-    binary phase the grey value is constant, and without it every vector
-    comes back as (1, 0, 0) - measured on z- and x-aligned rods, which then
-    give A_zz = 0.94 and A_xx = 0.94 respectively."""
-    pm = require()
-    lab = np.asarray(labels)
-    binary = np.where(np.isin(lab, phase_ids), 1, 0).astype(np.uint16)
-    ws = _workspace(binary, voxel_m)
-    with _tapped():
-        pm.compute_orientation_st(ws, (1, 1), sigma=sigma, rho=rho, edt=True)
-    ori = np.asarray(ws.orientation, float)
-    m = binary.astype(bool)
-    v = ori[m]
-    del ori
-    nrm = np.linalg.norm(v, axis=1)
-    v = v[nrm > 1e-12] / nrm[nrm > 1e-12, None]
-    if v.shape[0] == 0:
-        return None
-    A = (v.T @ v) / v.shape[0]
-    return A
-
-
 # =========================================================================
 # multi-core tortuosity: PuMA's finite-volume diffusion, threaded
 # =========================================================================

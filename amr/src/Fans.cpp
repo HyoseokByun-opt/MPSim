@@ -5,42 +5,56 @@
 //                         n = a + 2 b + 4 c at the voxel corner (a, b, c)
 //   bbar                  float64 6 x 24, the voxel-averaged strain-displacement matrix
 //   cmat, alpha           float64 nmat x 6 x 6 (Voigt, engineering shear) and nmat thermal expansion coefficients
-//   ref                   float64 3 x 3 x 3 x 3 x 3, the reference medium's stencil (fans.stencil)
+//   symbol                float64 24 + 6, the reference medium's symbol (fanscg.symbol: the polynomials D and O)
 //   eig                   optional float64 per voxel: an isotropic eigenstrain
 //   nload, load_<l>       the loads: 6 macroscopic strains and a temperature change each
 //   x0_<l>                optional float64 3 x n: a first guess of load l's displacement fluctuation
 //   tol, maxiter          relative residual and iteration limit of the conjugate gradients
+//   single                1: the residual, the search direction and the preconditioner in single precision (x always in
+//                         double), 0: everything in double
+//   mem_gb                device memory the solve may use (0: 0.95 of what is free)
 //   keep_disp, keep_stress, keep_strain, out
-//                         fields written as <out>_<l>_disp.f64 (3 x n), _stress.f64 and _strain.f64 (6 x n)
-//   result                the JSON result: mean stress, iterations, residual and time of every load
+//                         fields written as <out>_<l>_disp.f64 (3 x n), _stress and _strain (6 x n, .f32 or, with
+//                         single = 0, .f64)
+//   result                the JSON result: mean stress, iterations, residual and time of every load;
+//                         {"fits": false, "need_gb", "free_gb"} when the memory is too small
+//
+// Memory per voxel in single precision (5.17.0): labels 1, x 24, r and p 24, the three spectra 12, one component in real
+// space 4 and cuFFT's work space, about 4: 70 bytes (300 before). The preconditioned residual z and then K p live in the
+// memory of the spectra.
+#include <cstdint>
 #include "Fans.H"
 #include "Labels.H"
 
 #include <AMReX.H>
-#include <AMReX_Geometry.H>
+#include <AMReX_Gpu.H>
 #include <AMReX_GpuComplex.H>
+#include <AMReX_GpuContainers.H>
 #include <AMReX_Math.H>
-#include <AMReX_MultiFab.H>
-#include <AMReX_ParReduce.H>
 #include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
-#include <AMReX_iMultiFab.H>
+#include <AMReX_Reduce.H>
 #ifdef AMREX_USE_FFT
 #include <AMReX_FFT.H>
 #endif
 
 #include <cmath>
-#include <cstdint>
 #include <fstream>
 #include <iomanip>
-#include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace mpamr {
 
 using namespace amrex;
+
+#ifndef AMREX_USE_FFT
+
+void run_fans () { amrex::Abort("mpsim_amr: this build has no FFT; FANS needs AMReX_FFT (MPSIM_AMR_FFT=ON)"); }
+
+#else
 
 namespace {
 
@@ -63,376 +77,564 @@ std::string fnum (double v)
 
 }  // namespace
 
-#ifndef AMREX_USE_FFT
+// The grid in NumPy's C order: voxel (or node) (i, j, k) at (i * n1 + j) * n2 + k. The kernels run over the box
+// (k, j, i), whose first index is the fastest in AMReX. Node (i, j, k) is the lower corner of voxel (i, j, k).
+struct FansGrid {
+    const std::uint8_t* lab = nullptr;
+    const double* eig = nullptr;              // an isotropic eigenstrain per voxel, or nullptr
+    std::int64_t n0 = 1, n1 = 1, n2 = 1, N = 1;
 
-void run_fans () { amrex::Abort("mpsim_amr: this build has no FFT; FANS needs AMReX_FFT (MPSIM_AMR_FFT=ON)"); }
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    std::int64_t at (std::int64_t i, std::int64_t j, std::int64_t k) const noexcept { return (i * n1 + j) * n2 + k; }
 
-#else
-
-using R2CType = FFT::R2C<Real, FFT::Direction::both>;
-
-// The voxel strain (Bbar u_e, 6) and stress C_m (eps + E - (alpha dT + eig) [1 1 1 0 0 0]) of the element at
-// (i, j, k), whose nodes are (i, j, k) + {0, 1}^3.
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-void element_state (Array4<Real const> const& u, int i, int j, int k, const Real* B, const Real* Cm, Real th,
-                    GpuArray<Real, 6> const& E, Real eps[6], Real s[6]) noexcept
-{
-    Real ue[24];
-    for (int nn = 0; nn < 8; ++nn) {
-        const int ni = i + (nn & 1), nj = j + ((nn >> 1) & 1), nk = k + ((nn >> 2) & 1);
-        ue[3 * nn] = u(ni, nj, nk, 0);
-        ue[3 * nn + 1] = u(ni, nj, nk, 1);
-        ue[3 * nn + 2] = u(ni, nj, nk, 2);
+    // the offsets of the slabs, lines and cells before, at and after (i, j, k), periodic
+    struct Nb { std::int64_t x[3], y[3], z[3]; };
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    Nb nb (int k, int j, int i) const noexcept
+    {
+        const std::int64_t s = n1 * n2;
+        return {{(i > 0 ? i - 1 : n0 - 1) * s, i * s, (i + 1 < n0 ? i + 1 : 0) * s},
+                {(j > 0 ? j - 1 : n1 - 1) * n2, j * n2, (j + 1 < n1 ? j + 1 : 0) * n2},
+                {k > 0 ? k - 1 : n2 - 1, static_cast<std::int64_t>(k), k + 1 < n2 ? k + 1 : 0}};
     }
-    Real e[6];
-    for (int r = 0; r < 6; ++r) {
-        Real a = 0;
-        for (int q = 0; q < 24; ++q) { a += B[r * 24 + q] * ue[q]; }
-        eps[r] = a;
-        e[r] = a + E[r] - (r < 3 ? th : Real(0));
-    }
-    for (int r = 0; r < 6; ++r) {
-        Real a = 0;
-        for (int c = 0; c < 6; ++c) { a += Cm[r * 6 + c] * e[c]; }
-        s[r] = a;
-    }
-}
 
-// The solver; the functions holding device lambdas are public members (nvcc requires it).
-class FansSolver {
-public:
-    void init (int const nn[3], int max_grid_size, LabelView lv, int nmat_, std::vector<double> const& Kh,
-               std::vector<double> const& Bh, std::vector<double> const& Ch, std::vector<double> const& Mh,
-               std::vector<double> const& alpha, std::vector<double> const* eigh);
-    void apply (MultiFab& u, MultiFab& out);
-    void precond (MultiFab const& r, MultiFab& z);
-    void rhs (Real const E[6], Real dT, MultiFab& b);
-    void stress (MultiFab& x, Real const E[6], Real dT, Real sbar[6], MultiFab* sig, MultiFab* eps);
-    void set_x0 (std::vector<double> const& h, MultiFab& x);
-    void write (MultiFab const& mf, int ncomp, std::string const& file) const;
+    // the voxel strain Bbar u (B: 6 x 24) + E
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    void strain (const double* u, const double* B, GpuArray<double, 6> const& E, int k, int j, int i, double e[6])
+        const noexcept
+    {
+        const Nb b = nb(k, j, i);
+        for (int r = 0; r < 6; ++r) { e[r] = E[r]; }
+        for (int nn = 0; nn < 8; ++nn) {
+            const std::int64_t t = b.x[1 + (nn & 1)] + b.y[1 + ((nn >> 1) & 1)] + b.z[1 + ((nn >> 2) & 1)];
+            const double u0 = u[t], u1 = u[N + t], u2 = u[2 * N + t];
+            for (int r = 0; r < 6; ++r) {
+                const double* w = B + r * 24 + 3 * nn;
+                e[r] += w[0] * u0 + w[1] * u1 + w[2] * u2;
+            }
+        }
+    }
 
-    Geometry geom;
-    BoxArray ba;
-    DistributionMapping dm;
-    iMultiFab lab;
-    MultiFab eig;
-    bool has_eig = false;
-    int n[3] = {1, 1, 1};
-    int nmat = 1;
-    std::vector<double> Bh_, Ch_, alpha_;
-    Gpu::DeviceVector<Real> Kd, Bd, Cd, Md, Fd, Gd, Ad;
-    std::unique_ptr<R2CType> r2c;
-    R2CType::cMF chat;
+    // the stress C_m (e - (alpha_m dT + eig) [1 1 1 0 0 0])
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    void stress (const double* C, const double* al, double dT, std::int64_t c, double const e[6], double s[6])
+        const noexcept
+    {
+        const int m = lab[c];
+        const double th = al[m] * dT + (eig != nullptr ? eig[c] : 0.0);
+        for (int r = 0; r < 6; ++r) {
+            const double* w = C + m * 36 + r * 6;
+            s[r] = w[0] * (e[0] - th) + w[1] * (e[1] - th) + w[2] * (e[2] - th) + w[3] * e[3] + w[4] * e[4] + w[5] * e[5];
+        }
+    }
 };
 
-void FansSolver::init (int const nn[3], int max_grid_size, LabelView lv, int nmat_, std::vector<double> const& Kh,
-                       std::vector<double> const& Bh, std::vector<double> const& Ch, std::vector<double> const& Mh,
-                       std::vector<double> const& alpha, std::vector<double> const* eigh)
+// The solver; T the precision of r, p and the preconditioner. The functions holding device lambdas are public members
+// (nvcc requires it).
+template <typename T>
+class FansSolver {
+public:
+    using Cx = GpuComplex<T>;
+    using PlanT = FFT::Plan<T>;
+
+    void init (Labels const& labels, int const nn[3], int nmat_, std::vector<double> const& Kh,
+               std::vector<double> const& Bh, std::vector<double> const& Ch, std::vector<double> const& Sh,
+               std::vector<double> const& alpha);
+    [[nodiscard]] double bytes (bool has_eig, bool fields) const;
+    void alloc (std::vector<double> const* eigh);
+    double rhs (double const E[6], double dT);    // r = the nodal forces of the load, x = p = 0; returns |r|^2
+    template <typename U> double apply (const U* u, const U* K);     // q = K u in the memory of the spectra; u . q
+    double less_q ();                             // r -= q (a first guess's residual); returns |r|^2
+    void precond ();                              // z = K0^-1 r in the memory of the spectra
+    double rz ();
+    void direction (double beta);                 // p = z + beta p
+    double step (double a);                       // x += a p, r -= a q; returns |r|^2
+    void mean_stress (double const E[6], double dT, double sbar[6]);
+    void write_state (double const E[6], double dT, std::string const& sig, std::string const& eps);
+    void write_disp (std::string const& file);
+
+    T* real_of (int c) { return reinterpret_cast<T*>(S[c].data()); }     // q or z of component c
+
+    FansGrid g;
+    Box box;                                      // (n2, n1, n0): the fastest index first
+    int n[3] = {1, 1, 1};
+    int nmat = 1;
+    std::int64_t nspec = 1, slab = 1;
+    std::size_t work_bytes = 0;
+    std::vector<double> Bh_, Ch_, alpha_;
+    Gpu::DeviceVector<double> Kd, Bd, Cd, Ad, Fd, Gd, Sd, eigd;
+    Gpu::DeviceVector<T> Kt;
+    Gpu::DeviceVector<double> x, cs[3];
+    Gpu::DeviceVector<T> r, p, w;
+    Gpu::DeviceVector<Cx> S[3];
+    PlanT fwd[3], bwd[3];
+};
+
+template <typename T>
+void FansSolver<T>::init (Labels const& labels, int const nn[3], int nmat_, std::vector<double> const& Kh,
+                          std::vector<double> const& Bh, std::vector<double> const& Ch, std::vector<double> const& Sh,
+                          std::vector<double> const& alpha)
 {
     for (int d = 0; d < 3; ++d) { n[d] = nn[d]; }
     nmat = nmat_;
     Bh_ = Bh;
     Ch_ = Ch;
     alpha_ = alpha;
-    const Box domain(IntVect(0), IntVect(n[0] - 1, n[1] - 1, n[2] - 1));
-    const RealBox rb({Real(0), Real(0), Real(0)}, {Real(n[0]), Real(n[1]), Real(n[2])});
-    const Array<int, AMREX_SPACEDIM> per{1, 1, 1};
-    geom.define(domain, rb, CoordSys::cartesian, per);
-    ba.define(domain);
-    ba.maxSize(max_grid_size);
-    dm.define(ba);
-    lab.define(ba, dm, 1, 1);
-    auto const& la = lab.arrays();
-    ParallelFor(lab, IntVect(1), [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
-    {
-        la[b](i, j, k) = lv.label(i, j, k);
-    });
-    auto to_dev = [] (std::vector<double> const& h, Gpu::DeviceVector<Real>& d) {
+    g.n0 = n[0]; g.n1 = n[1]; g.n2 = n[2];
+    g.N = g.n0 * g.n1 * g.n2;
+    g.lab = labels.view().lab;
+    nspec = g.n0 * g.n1 * (n[2] / 2 + 1);
+    box = Box(IntVect(0), IntVect(n[2] - 1, n[1] - 1, n[0] - 1));
+    const std::int64_t plane = g.n1 * g.n2;
+    slab = std::min<std::int64_t>(g.n0, std::max<std::int64_t>(1, (4LL << 20) / plane));    // of the fields written
+    auto to_dev = [] (auto const& h, auto& d) {
         d.resize(h.size());
-        Gpu::copyAsync(Gpu::hostToDevice, h.begin(), h.end(), d.begin());
+        Gpu::copy(Gpu::hostToDevice, h.begin(), h.end(), d.begin());
     };
     to_dev(Kh, Kd);
+    std::vector<T> Kf(Kh.size());
+    for (std::size_t q = 0; q < Kh.size(); ++q) { Kf[q] = static_cast<T>(Kh[q]); }
+    to_dev(Kf, Kt);
     to_dev(Bh, Bd);
     to_dev(Ch, Cd);
-    to_dev(Mh, Md);
+    to_dev(Sh, Sd);
     to_dev(alpha, Ad);
     Fd.resize(static_cast<std::size_t>(nmat) * 24);
     Gd.resize(static_cast<std::size_t>(nmat) * 24);
-    if (eigh != nullptr) {
-        has_eig = true;
-        Gpu::DeviceVector<Real> ed;
-        to_dev(*eigh, ed);
-        eig.define(ba, dm, 1, 1);
-        auto const& ea = eig.arrays();
-        const Real* ep = ed.data();
-        ParallelFor(eig, IntVect(1), [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
-        {
-            ea[b](i, j, k) = ep[lv.index(i, j, k)];
-        });
-        Gpu::streamSynchronize();
+    for (int d = 0; d < 3; ++d) {
+        const int len = n[d], cnt = d == 2 ? len / 2 + 1 : len;
+        std::vector<double> h(2 * cnt);
+        for (int a = 0; a < cnt; ++a) {
+            const double t = 2.0 * Math::pi<double>() * a / len;
+            h[2 * a] = std::cos(t);
+            h[2 * a + 1] = (2 * a == len) ? 0.0 : std::sin(t);
+        }
+        to_dev(h, cs[d]);
     }
-    r2c = std::make_unique<R2CType>(domain);
-    auto [cba, cdm] = r2c->getSpectralDataLayout();
-    chat.define(cba, cdm, 3, 0);
-    Gpu::streamSynchronize();
+#ifdef AMREX_USE_CUDA
+    // the FFT's plans first: they say how much work memory they need, before any field is stored
+    const IntVect len(n[2], n[1], n[0]);
+    fwd[0].template init_r2c<FFT::Direction::forward>(len, nullptr, nullptr, false, 1);
+    bwd[0].template init_r2c<FFT::Direction::backward>(len, nullptr, nullptr, false, 1);
+    std::size_t wf = 0, wb = 0;
+    AMREX_CUFFT_SAFE_CALL(cufftGetSize(fwd[0].plan, &wf));
+    AMREX_CUFFT_SAFE_CALL(cufftGetSize(bwd[0].plan, &wb));
+    work_bytes = std::max(wf, wb);
+#endif
 }
 
-// out = K u: every node gathers the forces of the 8 voxels around it (no two threads add to one node)
-void FansSolver::apply (MultiFab& u, MultiFab& out)
+// of what is still to allocate (the labels are on the device)
+template <typename T>
+double FansSolver<T>::bytes (bool has_eig, bool fields) const
 {
-    u.FillBoundary(geom.periodicity());
-    auto const& ua = u.const_arrays();
-    auto const& oa = out.arrays();
-    auto const& la = lab.const_arrays();
-    const Real* K = Kd.data();
-    ParallelFor(out, [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
-    {
-        Real f0 = 0, f1 = 0, f2 = 0;
-        for (int o = 0; o < 8; ++o) {
-            const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - ((o >> 2) & 1);
-            const Real* Km = K + static_cast<std::ptrdiff_t>(la[b](ei, ej, ek)) * 576 + 3 * o * 24;
-            for (int nn = 0; nn < 8; ++nn) {
-                const int ni = ei + (nn & 1), nj = ej + ((nn >> 1) & 1), nk = ek + ((nn >> 2) & 1);
-                const Real u0 = ua[b](ni, nj, nk, 0), u1 = ua[b](ni, nj, nk, 1), u2 = ua[b](ni, nj, nk, 2);
-                const Real* r0 = Km + 3 * nn;
-                f0 += r0[0] * u0 + r0[1] * u1 + r0[2] * u2;
-                f1 += r0[24] * u0 + r0[25] * u1 + r0[26] * u2;
-                f2 += r0[48] * u0 + r0[49] * u1 + r0[50] * u2;
-            }
-        }
-        oa[b](i, j, k, 0) = f0;
-        oa[b](i, j, k, 1) = f1;
-        oa[b](i, j, k, 2) = f2;
-    });
-    Gpu::streamSynchronize();
+    const double N = static_cast<double>(g.N), t = sizeof(T);
+    return N * (24.0 + 7.0 * t + (has_eig ? 8.0 : 0.0)) + 3.0 * static_cast<double>(nspec) * 2.0 * t
+         + static_cast<double>(work_bytes) + (fields ? 6.0 * t * static_cast<double>(slab * g.n1 * g.n2) : 0.0);
 }
 
-// z = K0^-1 r: the reference medium's operator is one 3 x 3 block per frequency (zero for the mean)
-void FansSolver::precond (MultiFab const& r, MultiFab& z)
+template <typename T>
+void FansSolver<T>::alloc (std::vector<double> const* eigh)
 {
-    for (int c = 0; c < 3; ++c) { r2c->forward(r, chat, c, c); }
-    auto const& ca = chat.arrays();
-    const Real* M = Md.data();
-    const int nx = n[0], ny = n[1], nz = n[2];
-    ParallelFor(chat, [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
-    {
-        auto const& A = ca[b];
-        const GpuComplex<Real> zero(Real(0), Real(0));
-        if (i == 0 && j == 0 && k == 0) {
-            A(i, j, k, 0) = zero;
-            A(i, j, k, 1) = zero;
-            A(i, j, k, 2) = zero;
-            return;
-        }
-        const Real tp = Real(2) * Math::pi<Real>();
-        const Real tx = tp * Real(i) / Real(nx), ty = tp * Real(j) / Real(ny), tz = tp * Real(k) / Real(nz);
-        GpuComplex<Real> a[9];
-        for (auto& e : a) { e = zero; }
-        for (int p = 0; p < 3; ++p) {
-            for (int q = 0; q < 3; ++q) {
-                for (int s = 0; s < 3; ++s) {
-                    const Real th = tx * Real(p - 1) + ty * Real(q - 1) + tz * Real(s - 1);
-                    const GpuComplex<Real> ph(std::cos(th), std::sin(th));
-                    const Real* Mb = M + ((p * 3 + q) * 3 + s) * 9;
-                    for (int e = 0; e < 9; ++e) { a[e] += Mb[e] * ph; }
-                }
-            }
-        }
-        const GpuComplex<Real> c00 = a[4] * a[8] - a[5] * a[7], c01 = a[2] * a[7] - a[1] * a[8],
-                               c02 = a[1] * a[5] - a[2] * a[4], c10 = a[5] * a[6] - a[3] * a[8],
-                               c11 = a[0] * a[8] - a[2] * a[6], c12 = a[2] * a[3] - a[0] * a[5],
-                               c20 = a[3] * a[7] - a[4] * a[6], c21 = a[1] * a[6] - a[0] * a[7],
-                               c22 = a[0] * a[4] - a[1] * a[3];
-        const GpuComplex<Real> det = a[0] * c00 + a[1] * c10 + a[2] * c20;
-        if (amrex::abs(det) < Real(1e-300)) {
-            A(i, j, k, 0) = zero;
-            A(i, j, k, 1) = zero;
-            A(i, j, k, 2) = zero;
-            return;
-        }
-        const GpuComplex<Real> x0 = A(i, j, k, 0), x1 = A(i, j, k, 1), x2 = A(i, j, k, 2);
-        A(i, j, k, 0) = (c00 * x0 + c01 * x1 + c02 * x2) / det;
-        A(i, j, k, 1) = (c10 * x0 + c11 * x1 + c12 * x2) / det;
-        A(i, j, k, 2) = (c20 * x0 + c21 * x1 + c22 * x2) / det;
-    });
-    Gpu::streamSynchronize();
-    for (int c = 0; c < 3; ++c) { r2c->backward(chat, z, c, c); }
-    z.mult(Real(1) / (Real(nx) * Real(ny) * Real(nz)), 0, 3, 0);
+    if (eigh != nullptr) {
+        eigd.resize(eigh->size());
+        Gpu::copy(Gpu::hostToDevice, eigh->begin(), eigh->end(), eigd.begin());
+        g.eig = eigd.data();
+    }
+    x.resize(3 * g.N);
+    r.resize(3 * g.N);
+    p.resize(3 * g.N);
+    w.resize(g.N);
+    for (auto& s : S) { s.resize(nspec); }
+#ifndef AMREX_USE_CUDA
+    const IntVect len(n[2], n[1], n[0]);
+    for (int c = 0; c < 3; ++c) {
+        fwd[c].template init_r2c<FFT::Direction::forward>(len, w.data(), S[c].data(), false, 1);
+        bwd[c].template init_r2c<FFT::Direction::backward>(len, w.data(), S[c].data(), false, 1);
+    }
+#endif
 }
 
-// the nodal forces of a load: f = - sum_e Bbar^T C_e (E - (alpha_e dT + eig_e) [1 1 1 0 0 0])
-void FansSolver::rhs (Real const E[6], Real dT, MultiFab& b)
+// f = - sum_e Bbar^T C_e (E - (alpha_e dT + eig_e) [1 1 1 0 0 0]): every node gathers the 8 voxels around it
+template <typename T>
+double FansSolver<T>::rhs (double const E[6], double dT)
 {
     std::vector<double> F(static_cast<std::size_t>(nmat) * 24), G(static_cast<std::size_t>(nmat) * 24);
     for (int m = 0; m < nmat; ++m) {
-        double e[6], s[6], g[6];
-        for (int r = 0; r < 6; ++r) { e[r] = E[r] - (r < 3 ? alpha_[m] * dT : 0.0); }
-        for (int r = 0; r < 6; ++r) {
-            s[r] = 0;
-            g[r] = 0;
+        double e[6], s[6], h[6];
+        for (int a = 0; a < 6; ++a) { e[a] = E[a] - (a < 3 ? alpha_[m] * dT : 0.0); }
+        for (int a = 0; a < 6; ++a) {
+            s[a] = 0;
+            h[a] = 0;
             for (int c = 0; c < 6; ++c) {
-                s[r] += Ch_[m * 36 + r * 6 + c] * e[c];
-                g[r] += Ch_[m * 36 + r * 6 + c] * (c < 3 ? 1.0 : 0.0);
+                s[a] += Ch_[m * 36 + a * 6 + c] * e[c];
+                h[a] += Ch_[m * 36 + a * 6 + c] * (c < 3 ? 1.0 : 0.0);
             }
         }
         for (int q = 0; q < 24; ++q) {
             double fs = 0, gs = 0;
-            for (int r = 0; r < 6; ++r) {
-                fs += Bh_[r * 24 + q] * s[r];
-                gs += Bh_[r * 24 + q] * g[r];
+            for (int a = 0; a < 6; ++a) {
+                fs += Bh_[a * 24 + q] * s[a];
+                gs += Bh_[a * 24 + q] * h[a];
             }
             F[m * 24 + q] = -fs;
             G[m * 24 + q] = gs;
         }
     }
-    Gpu::copyAsync(Gpu::hostToDevice, F.begin(), F.end(), Fd.begin());
-    Gpu::copyAsync(Gpu::hostToDevice, G.begin(), G.end(), Gd.begin());
-    Gpu::streamSynchronize();
-    auto const& bo = b.arrays();
-    auto const& la = lab.const_arrays();
-    const Real* Fp = Fd.data();
-    const Real* Gp = Gd.data();
-    if (has_eig) {
-        auto const& ea = eig.const_arrays();
-        ParallelFor(b, [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
-        {
-            Real f[3] = {0, 0, 0};
-            for (int o = 0; o < 8; ++o) {
-                const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - ((o >> 2) & 1);
-                const int m = la[bx](ei, ej, ek);
-                const Real e = ea[bx](ei, ej, ek);
-                for (int d = 0; d < 3; ++d) { f[d] += Fp[m * 24 + 3 * o + d] + Gp[m * 24 + 3 * o + d] * e; }
+    Gpu::copy(Gpu::hostToDevice, F.begin(), F.end(), Fd.begin());
+    Gpu::copy(Gpu::hostToDevice, G.begin(), G.end(), Gd.begin());
+    const FansGrid v = g;
+    const double* Fp = Fd.data();
+    const double* Gp = Gd.data();
+    double* xp = x.data();
+    T* rp = r.data();
+    T* pp = p.data();
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<double> data(op);
+    op.eval(box, data, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept -> GpuTuple<double>
+    {
+        const auto b = v.nb(k, j, i);
+        double f[3] = {0, 0, 0};
+        for (int o = 0; o < 8; ++o) {
+            const std::int64_t e = b.x[1 - (o & 1)] + b.y[1 - ((o >> 1) & 1)] + b.z[1 - ((o >> 2) & 1)];
+            const int m = v.lab[e];
+            for (int d = 0; d < 3; ++d) {
+                f[d] += Fp[m * 24 + 3 * o + d];
+                if (v.eig != nullptr) { f[d] += Gp[m * 24 + 3 * o + d] * v.eig[e]; }
             }
-            for (int d = 0; d < 3; ++d) { bo[bx](i, j, k, d) = f[d]; }
-        });
-    } else {
-        ParallelFor(b, [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
-        {
-            Real f[3] = {0, 0, 0};
-            for (int o = 0; o < 8; ++o) {
-                const int ei = i - (o & 1), ej = j - ((o >> 1) & 1), ek = k - ((o >> 2) & 1);
-                const int m = la[bx](ei, ej, ek);
-                for (int d = 0; d < 3; ++d) { f[d] += Fp[m * 24 + 3 * o + d]; }
-            }
-            for (int d = 0; d < 3; ++d) { bo[bx](i, j, k, d) = f[d]; }
-        });
-    }
-    Gpu::streamSynchronize();
+        }
+        const std::int64_t c = b.x[1] + b.y[1] + b.z[1];
+        double s = 0;
+        for (int d = 0; d < 3; ++d) {
+            rp[d * v.N + c] = static_cast<T>(f[d]);
+            xp[d * v.N + c] = 0;
+            pp[d * v.N + c] = 0;
+            s += f[d] * f[d];
+        }
+        return {s};
+    });
+    return amrex::get<0>(data.value(op));
 }
 
-void FansSolver::stress (MultiFab& x, Real const E[6], Real dT, Real sbar[6], MultiFab* sig, MultiFab* epsf)
+// Every node gathers the forces of the 8 voxels around it (no two threads add to one node). The displacements enter as
+// differences from the node's own - the element matrices take a translation to zero - so that single precision keeps its
+// seven digits of the differences, not of the displacements.
+template <typename T>
+template <typename U>
+double FansSolver<T>::apply (const U* u, const U* K)
 {
-    x.FillBoundary(geom.periodicity());
-    auto const& xa = x.const_arrays();
-    auto const& la = lab.const_arrays();
-    const Real* B = Bd.data();
-    const Real* C = Cd.data();
-    const Real* al = Ad.data();
-    GpuArray<Real, 6> Ev{};
-    for (int r = 0; r < 6; ++r) { Ev[r] = E[r]; }
-    const bool he = has_eig;
-    // the eigenstrain's arrays only when there is one (an undefined MultiFab has none)
-    MultiFab zero_eig;
-    if (!he) { zero_eig.define(ba, dm, 1, 0); zero_eig.setVal(0); }
-    auto const& ea = he ? eig.const_arrays() : zero_eig.const_arrays();
-    if (sig != nullptr || epsf != nullptr) {
-        MultiFab& outs = (sig != nullptr) ? *sig : *epsf;
-        auto const& sa = (sig != nullptr) ? sig->arrays() : outs.arrays();
-        auto const& ta = (epsf != nullptr) ? epsf->arrays() : outs.arrays();
-        const bool ws = sig != nullptr, wt = epsf != nullptr;
-        ParallelFor(outs, [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
-        {
-            const int m = la[b](i, j, k);
-            const Real th = al[m] * dT + ea[b](i, j, k);
-            Real eps[6], s[6];
-            element_state(xa[b], i, j, k, B, C + m * 36, th, Ev, eps, s);
-            for (int r = 0; r < 6; ++r) {
-                if (ws) { sa[b](i, j, k, r) = s[r]; }
-                if (wt) { ta[b](i, j, k, r) = eps[r] + Ev[r]; }
+    const FansGrid v = g;
+    T* q0 = real_of(0);
+    T* q1 = real_of(1);
+    T* q2 = real_of(2);
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<double> data(op);
+    op.eval(box, data, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept -> GpuTuple<double>
+    {
+        const auto b = v.nb(k, j, i);
+        const std::int64_t c = b.x[1] + b.y[1] + b.z[1];
+        const U c0 = u[c], c1 = u[v.N + c], c2 = u[2 * v.N + c];
+        U f0 = 0, f1 = 0, f2 = 0;
+        for (int o = 0; o < 8; ++o) {
+            const int ox = 1 - (o & 1), oy = 1 - ((o >> 1) & 1), oz = 1 - ((o >> 2) & 1);
+            const U* Km = K + static_cast<std::ptrdiff_t>(v.lab[b.x[ox] + b.y[oy] + b.z[oz]]) * 576 + 3 * o * 24;
+            for (int nn = 0; nn < 8; ++nn) {
+                if (nn == o) { continue; }        // the node itself
+                const std::int64_t t = b.x[ox + (nn & 1)] + b.y[oy + ((nn >> 1) & 1)] + b.z[oz + ((nn >> 2) & 1)];
+                const U u0 = u[t] - c0, u1 = u[v.N + t] - c1, u2 = u[2 * v.N + t] - c2;
+                const U* m = Km + 3 * nn;
+                f0 += m[0] * u0 + m[1] * u1 + m[2] * u2;
+                f1 += m[24] * u0 + m[25] * u1 + m[26] * u2;
+                f2 += m[48] * u0 + m[49] * u1 + m[50] * u2;
             }
+        }
+        q0[c] = static_cast<T>(f0);
+        q1[c] = static_cast<T>(f1);
+        q2[c] = static_cast<T>(f2);
+        return {static_cast<double>(f0) * static_cast<double>(c0) + static_cast<double>(f1) * static_cast<double>(c1)
+                + static_cast<double>(f2) * static_cast<double>(c2)};
+    });
+    return amrex::get<0>(data.value(op));
+}
+
+template <typename T>
+double FansSolver<T>::less_q ()
+{
+    const FansGrid v = g;
+    const T* q0 = real_of(0);
+    const T* q1 = real_of(1);
+    const T* q2 = real_of(2);
+    T* rp = r.data();
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<double> data(op);
+    op.eval(box, data, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept -> GpuTuple<double>
+    {
+        const std::int64_t c = v.at(i, j, k);
+        const double a = static_cast<double>(rp[c]) - static_cast<double>(q0[c]);
+        const double b = static_cast<double>(rp[v.N + c]) - static_cast<double>(q1[c]);
+        const double d = static_cast<double>(rp[2 * v.N + c]) - static_cast<double>(q2[c]);
+        rp[c] = static_cast<T>(a);
+        rp[v.N + c] = static_cast<T>(b);
+        rp[2 * v.N + c] = static_cast<T>(d);
+        return {a * a + b * b + d * d};
+    });
+    return amrex::get<0>(data.value(op));
+}
+
+// the reference medium's operator is one real symmetric 3 x 3 block per frequency (zero for the mean)
+template <typename T>
+void FansSolver<T>::precond ()
+{
+    const FansGrid v = g;
+    T* wp = w.data();
+    for (int c = 0; c < 3; ++c) {
+        const T* rp = r.data() + c * g.N;
+        ParallelFor(box, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept
+        {
+            const std::int64_t t = v.at(i, j, k);
+            wp[t] = rp[t];
+        });
+        Gpu::streamSynchronize();
+#ifdef AMREX_USE_CUDA
+        fwd[0].set_ptrs(w.data(), S[c].data());
+        fwd[0].template compute_r2c<FFT::Direction::forward>();
+#else
+        fwd[c].template compute_r2c<FFT::Direction::forward>();
+#endif
+    }
+    Cx* a0 = S[0].data();
+    Cx* a1 = S[1].data();
+    Cx* a2 = S[2].data();
+    const double* D = Sd.data();
+    const double* O = Sd.data() + 24;
+    const double* tx = cs[0].data();
+    const double* ty = cs[1].data();
+    const double* tz = cs[2].data();
+    const std::int64_t m1 = n[1], m2 = n[2] / 2 + 1;
+    const double f = 1.0 / static_cast<double>(g.N);
+    const Box spec(IntVect(0), IntVect(n[2] / 2, n[1] - 1, n[0] - 1));
+    ParallelFor(spec, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept
+    {
+        const std::int64_t t = (i * m1 + j) * m2 + k;
+        if (t == 0) {
+            a0[t] = Cx(T(0), T(0));
+            a1[t] = Cx(T(0), T(0));
+            a2[t] = Cx(T(0), T(0));
+            return;
+        }
+        const double cx = tx[2 * i], sx = tx[2 * i + 1], cy = ty[2 * j], sy = ty[2 * j + 1], cz = tz[2 * k],
+                     sz = tz[2 * k + 1];
+        double dg[3];
+        for (int a = 0; a < 3; ++a) {
+            const double* q = D + 8 * a;                  // q[4 p + 2 q + s]: cos(x)^p cos(y)^q cos(z)^s
+            dg[a] = q[0] + cz * q[1] + cy * (q[2] + cz * q[3]) + cx * (q[4] + cz * q[5] + cy * (q[6] + cz * q[7]));
+        }
+        const double xy = sx * sy * (O[4] + O[5] * cz), xz = sx * sz * (O[2] + O[3] * cy),
+                     yz = sy * sz * (O[0] + O[1] * cx);
+        const double m00 = dg[1] * dg[2] - yz * yz, m01 = xz * yz - xy * dg[2], m02 = xy * yz - xz * dg[1],
+                     m11 = dg[0] * dg[2] - xz * xz, m12 = xy * xz - dg[0] * yz, m22 = dg[0] * dg[1] - xy * xy;
+        const double h = f / (dg[0] * m00 + xy * m01 + xz * m02);
+        const double r0 = a0[t].real(), r1 = a1[t].real(), r2 = a2[t].real();
+        const double i0 = a0[t].imag(), i1 = a1[t].imag(), i2 = a2[t].imag();
+        a0[t] = Cx(T(h * (m00 * r0 + m01 * r1 + m02 * r2)), T(h * (m00 * i0 + m01 * i1 + m02 * i2)));
+        a1[t] = Cx(T(h * (m01 * r0 + m11 * r1 + m12 * r2)), T(h * (m01 * i0 + m11 * i1 + m12 * i2)));
+        a2[t] = Cx(T(h * (m02 * r0 + m12 * r1 + m22 * r2)), T(h * (m02 * i0 + m12 * i1 + m22 * i2)));
+    });
+    Gpu::streamSynchronize();
+    for (int c = 0; c < 3; ++c) {
+#ifdef AMREX_USE_CUDA
+        bwd[0].set_ptrs(w.data(), S[c].data());
+        bwd[0].template compute_r2c<FFT::Direction::backward>();
+#else
+        bwd[c].template compute_r2c<FFT::Direction::backward>();
+#endif
+        T* zp = real_of(c);
+        ParallelFor(box, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept
+        {
+            const std::int64_t t = v.at(i, j, k);
+            zp[t] = wp[t];
         });
         Gpu::streamSynchronize();
     }
-    const auto red = ParReduce(
-        TypeList<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum>{},
-        TypeList<Real, Real, Real, Real, Real, Real>{}, lab, IntVect(0),
-        [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept -> GpuTuple<Real, Real, Real, Real, Real, Real>
-        {
-            const int m = la[b](i, j, k);
-            const Real th = al[m] * dT + ea[b](i, j, k);
-            Real eps[6], s[6];
-            element_state(xa[b], i, j, k, B, C + m * 36, th, Ev, eps, s);
-            return {s[0], s[1], s[2], s[3], s[4], s[5]};
-        });
-    const Real nv = Real(n[0]) * Real(n[1]) * Real(n[2]);
-    sbar[0] = amrex::get<0>(red) / nv;
-    sbar[1] = amrex::get<1>(red) / nv;
-    sbar[2] = amrex::get<2>(red) / nv;
-    sbar[3] = amrex::get<3>(red) / nv;
-    sbar[4] = amrex::get<4>(red) / nv;
-    sbar[5] = amrex::get<5>(red) / nv;
 }
 
-void FansSolver::set_x0 (std::vector<double> const& h, MultiFab& x)
+template <typename T>
+double FansSolver<T>::rz ()
 {
-    Gpu::DeviceVector<Real> d(h.size());
-    Gpu::copyAsync(Gpu::hostToDevice, h.begin(), h.end(), d.begin());
-    Gpu::streamSynchronize();
-    auto const& xa = x.arrays();
-    const Real* dp = d.data();
-    const std::int64_t nx = n[0], ny = n[1], nz = n[2];
-    ParallelFor(x, [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
+    const FansGrid v = g;
+    const T* z0 = real_of(0);
+    const T* z1 = real_of(1);
+    const T* z2 = real_of(2);
+    const T* rp = r.data();
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<double> data(op);
+    op.eval(box, data, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept -> GpuTuple<double>
     {
-        for (int c = 0; c < 3; ++c) { xa[b](i, j, k, c) = dp[((c * nx + i) * ny + j) * nz + k]; }
+        const std::int64_t c = v.at(i, j, k);
+        return {static_cast<double>(rp[c]) * static_cast<double>(z0[c])
+                + static_cast<double>(rp[v.N + c]) * static_cast<double>(z1[c])
+                + static_cast<double>(rp[2 * v.N + c]) * static_cast<double>(z2[c])};
+    });
+    return amrex::get<0>(data.value(op));
+}
+
+template <typename T>
+void FansSolver<T>::direction (double beta)
+{
+    const FansGrid v = g;
+    const T* z0 = real_of(0);
+    const T* z1 = real_of(1);
+    const T* z2 = real_of(2);
+    T* pp = p.data();
+    ParallelFor(box, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept
+    {
+        const std::int64_t c = v.at(i, j, k);
+        pp[c] = static_cast<T>(static_cast<double>(z0[c]) + beta * static_cast<double>(pp[c]));
+        pp[v.N + c] = static_cast<T>(static_cast<double>(z1[c]) + beta * static_cast<double>(pp[v.N + c]));
+        pp[2 * v.N + c] = static_cast<T>(static_cast<double>(z2[c]) + beta * static_cast<double>(pp[2 * v.N + c]));
     });
     Gpu::streamSynchronize();
 }
 
-// a field to a float64 file in NumPy's order (component, x, y, z)
-void FansSolver::write (MultiFab const& mf, int ncomp, std::string const& file) const
+template <typename T>
+double FansSolver<T>::step (double a)
 {
-    FArrayBox fab(geom.Domain(), ncomp, The_Pinned_Arena());
-    mf.copyTo(fab, 0, 0, ncomp);
-    Gpu::streamSynchronize();
-    auto const& a = fab.const_array();
-    std::vector<double> out(static_cast<std::size_t>(ncomp) * n[0] * n[1] * n[2]);
-    std::size_t t = 0;
-    for (int c = 0; c < ncomp; ++c) {
-        for (int i = 0; i < n[0]; ++i) {
-            for (int j = 0; j < n[1]; ++j) {
-                for (int k = 0; k < n[2]; ++k) { out[t++] = a(i, j, k, c); }
+    const FansGrid v = g;
+    const T* q0 = real_of(0);
+    const T* q1 = real_of(1);
+    const T* q2 = real_of(2);
+    const T* pp = p.data();
+    T* rp = r.data();
+    double* xp = x.data();
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<double> data(op);
+    op.eval(box, data, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept -> GpuTuple<double>
+    {
+        const std::int64_t c = v.at(i, j, k);
+        const T* qs[3] = {q0, q1, q2};
+        double s = 0;
+        for (int d = 0; d < 3; ++d) {
+            const std::int64_t t = d * v.N + c;
+            xp[t] += a * static_cast<double>(pp[t]);
+            const double y = static_cast<double>(rp[t]) - a * static_cast<double>(qs[d][c]);
+            rp[t] = static_cast<T>(y);
+            s += y * y;
+        }
+        return {s};
+    });
+    return amrex::get<0>(data.value(op));
+}
+
+template <typename T>
+void FansSolver<T>::mean_stress (double const E[6], double dT, double sbar[6])
+{
+    const FansGrid v = g;
+    const double* up = x.data();
+    const double* B = Bd.data();
+    const double* C = Cd.data();
+    const double* al = Ad.data();
+    GpuArray<double, 6> Ev{};
+    for (int a = 0; a < 6; ++a) { Ev[a] = E[a]; }
+    ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum> op;
+    ReduceData<double, double, double, double, double, double> data(op);
+    op.eval(box, data, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept
+            -> GpuTuple<double, double, double, double, double, double>
+    {
+        double e[6], s[6];
+        v.strain(up, B, Ev, k, j, i, e);
+        v.stress(C, al, dT, v.at(i, j, k), e, s);
+        return {s[0], s[1], s[2], s[3], s[4], s[5]};
+    });
+    const auto h = data.value(op);
+    const double N = static_cast<double>(g.N);
+    sbar[0] = amrex::get<0>(h) / N;
+    sbar[1] = amrex::get<1>(h) / N;
+    sbar[2] = amrex::get<2>(h) / N;
+    sbar[3] = amrex::get<3>(h) / N;
+    sbar[4] = amrex::get<4>(h) / N;
+    sbar[5] = amrex::get<5>(h) / N;
+}
+
+// the stress and the total strain of every voxel (component, x, y, z), some slabs at a time through the host
+template <typename T>
+void FansSolver<T>::write_state (double const E[6], double dT, std::string const& sig, std::string const& eps)
+{
+    const FansGrid v = g;
+    const double* up = x.data();
+    const double* B = Bd.data();
+    const double* C = Cd.data();
+    const double* al = Ad.data();
+    GpuArray<double, 6> Ev{};
+    for (int a = 0; a < 6; ++a) { Ev[a] = E[a]; }
+    const std::int64_t plane = g.n1 * g.n2;
+    Gpu::DeviceVector<T> bd(6 * slab * plane);
+    Gpu::PinnedVector<T> bh(6 * slab * plane);
+    for (int what = 0; what < 2; ++what) {
+        std::string const& file = what == 0 ? sig : eps;
+        if (file.empty()) { continue; }
+        std::ofstream f(file, std::ios::binary);
+        for (std::int64_t i0 = 0; i0 < g.n0; i0 += slab) {
+            const std::int64_t ni = std::min(slab, g.n0 - i0), cells = ni * plane;
+            T* o = bd.data();
+            const Box part(IntVect(0, 0, static_cast<int>(i0)),
+                           IntVect(n[2] - 1, n[1] - 1, static_cast<int>(i0 + ni - 1)));
+            ParallelFor(part, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept
+            {
+                double e[6], s[6];
+                v.strain(up, B, Ev, k, j, i, e);
+                if (what == 0) { v.stress(C, al, dT, v.at(i, j, k), e, s); }
+                const std::int64_t t = v.at(i - i0, j, k);
+                for (int a = 0; a < 6; ++a) { o[a * cells + t] = static_cast<T>(what == 0 ? s[a] : e[a]); }
+            });
+            Gpu::streamSynchronize();
+            Gpu::copy(Gpu::deviceToHost, bd.begin(), bd.begin() + 6 * cells, bh.begin());
+            for (int a = 0; a < 6; ++a) {
+                f.seekp(static_cast<std::streamoff>((a * g.N + i0 * plane) * static_cast<std::int64_t>(sizeof(T))));
+                f.write(reinterpret_cast<const char*>(bh.data() + a * cells),
+                        static_cast<std::streamsize>(cells * static_cast<std::int64_t>(sizeof(T))));
             }
         }
     }
-    std::ofstream f(file, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size() * sizeof(double)));
 }
 
-void run_fans ()
+template <typename T>
+void FansSolver<T>::write_disp (std::string const& file)
+{
+    const std::int64_t len = 3 * g.N, step = std::min<std::int64_t>(len, 16LL << 20);
+    Gpu::PinnedVector<double> bh(step);
+    std::ofstream f(file, std::ios::binary);
+    for (std::int64_t a = 0; a < len; a += step) {
+        const std::int64_t m = std::min(step, len - a);
+        Gpu::copy(Gpu::deviceToHost, x.begin() + a, x.begin() + a + m, bh.begin());
+        f.write(reinterpret_cast<const char*>(bh.data()), static_cast<std::streamsize>(m * 8));
+    }
+}
+
+template <typename T>
+void solve_fans ()
 {
     const double t_start = amrex::second();
     ParmParse pp("fans");
-    std::string lab_file, kmat_f, bbar_f, cmat_f, ref_f, alpha_f, eig_f, out_prefix, result = "fans.json";
+    std::string lab_file, kmat_f, bbar_f, cmat_f, sym_f, alpha_f, eig_f, out_prefix, result = "fans.json";
     pp.get("labels", lab_file);
     Vector<int> nv;
     pp.getarr("n", nv);
     const int n[3] = {nv[0], nv[1], nv[2]};
     const std::size_t nvox = static_cast<std::size_t>(n[0]) * n[1] * n[2];
-    int nmat = 1, nload = 0, maxiter = 5000, verbose = 1, mgs = 64;
+    int nmat = 1, nload = 0, maxiter = 5000, verbose = 1;
     int keep_disp = 0, keep_stress = 0, keep_strain = 0;
-    Real tol = 1e-5;
+    Real tol = 1e-5, mem_gb = 0;
     pp.get("nmat", nmat);
     pp.get("kmat", kmat_f);
     pp.get("bbar", bbar_f);
     pp.get("cmat", cmat_f);
-    pp.get("ref", ref_f);
+    pp.get("symbol", sym_f);
     pp.query("alpha", alpha_f);
     pp.query("eig", eig_f);
     pp.get("nload", nload);
     pp.query("tol", tol);
     pp.query("maxiter", maxiter);
     pp.query("verbose", verbose);
-    pp.query("max_grid_size", mgs);
+    pp.query("mem_gb", mem_gb);
     pp.query("keep_disp", keep_disp);
     pp.query("keep_stress", keep_stress);
     pp.query("keep_strain", keep_strain);
@@ -442,74 +644,85 @@ void run_fans ()
     const auto Kh = read_f64(kmat_f, static_cast<std::size_t>(nmat) * 576);
     const auto Bh = read_f64(bbar_f, 144);
     const auto Ch = read_f64(cmat_f, static_cast<std::size_t>(nmat) * 36);
-    const auto Mh = read_f64(ref_f, 243);
+    const auto Sh = read_f64(sym_f, 30);
     const auto ah = alpha_f.empty() ? std::vector<double>(nmat, 0.0) : read_f64(alpha_f, nmat);
-    std::vector<double> eh;
-    if (!eig_f.empty()) { eh = read_f64(eig_f, nvox); }
 
     Labels labels;
     labels.load(lab_file, "", n);
-    FansSolver S;
-    S.init(n, mgs, labels.view(), nmat, Kh, Bh, Ch, Mh, ah, eig_f.empty() ? nullptr : &eh);
+    FansSolver<T> S;
+    S.init(labels, n, nmat, Kh, Bh, Ch, Sh, ah);
+    const bool fields = (keep_stress != 0 || keep_strain != 0) && !out_prefix.empty();
+    const double need = 1.02 * S.bytes(!eig_f.empty(), fields) + 64e6;
+#ifdef AMREX_USE_GPU
+    const double avail = static_cast<double>(Gpu::Device::freeMemAvailable());
+    const double lim = mem_gb > 0 ? std::min(mem_gb * 1e9, 0.95 * avail) : 0.95 * avail;
+    const char* dev = "gpu";
+#else
+    const double avail = mem_gb > 0 ? mem_gb * 1e9 : 1e300, lim = avail;
+    const char* dev = "cpu";
+#endif
+    amrex::Print() << "mpsim_amr: FANS on " << nvox << " voxels: about " << need / 1e9 << " GB\n";
+    if (need > lim) {
+        std::ofstream f(result);
+        f << "{\"method\": \"FANS\", \"device\": \"" << dev << "\", \"fits\": false, \"need_gb\": " << need / 1e9
+          << ", \"free_gb\": " << std::min(lim, avail) / 1e9 << "}\n";
+        return;
+    }
+    {
+        std::vector<double> eh;
+        if (!eig_f.empty()) { eh = read_f64(eig_f, nvox); }
+        S.alloc(eig_f.empty() ? nullptr : &eh);
+    }
     const double t_setup = amrex::second() - t_start;
-
-    MultiFab x(S.ba, S.dm, 3, 1), p(S.ba, S.dm, 3, 1), r(S.ba, S.dm, 3, 0), z(S.ba, S.dm, 3, 0),
-             q(S.ba, S.dm, 3, 0), b(S.ba, S.dm, 3, 0);
-    std::unique_ptr<MultiFab> sig, eps;
-    if (keep_stress) { sig = std::make_unique<MultiFab>(S.ba, S.dm, 6, 0); }
-    if (keep_strain) { eps = std::make_unique<MultiFab>(S.ba, S.dm, 6, 0); }
 
     std::ostringstream loads;
     for (int l = 0; l < nload; ++l) {
         const double tl = amrex::second();
         Vector<Real> ld;
         pp.getarr("load_" + std::to_string(l), ld);
-        Real E[6];
+        double E[6];
         for (int c = 0; c < 6; ++c) { E[c] = ld[c]; }
-        const Real dT = ld.size() > 6 ? ld[6] : Real(0);
+        const double dT = ld.size() > 6 ? ld[6] : 0.0;
         std::string x0f;
         pp.query("x0_" + std::to_string(l), x0f);
-        S.rhs(E, dT, b);
-        const Real bn = std::sqrt(MultiFab::Dot(b, 0, b, 0, 3, 0));
-        x.setVal(0);
+        const double bn = std::sqrt(S.rhs(E, dT));
         int its = 0;
-        Real res = 0;
+        double res = 0;
         bool conv = bn == 0;
         if (bn > 0) {
-            MultiFab::Copy(r, b, 0, 0, 3, 0);
             if (!x0f.empty()) {
-                S.set_x0(read_f64(x0f, 3 * nvox), x);
-                S.apply(x, q);
-                MultiFab::Saxpy(r, Real(-1), q, 0, 0, 3, 0);
+                const auto h = read_f64(x0f, 3 * nvox);
+                Gpu::copy(Gpu::hostToDevice, h.begin(), h.end(), S.x.begin());
+                S.template apply<double>(S.x.data(), S.Kd.data());
+                S.less_q();
             }
-            S.precond(r, z);
-            MultiFab::Copy(p, z, 0, 0, 3, 0);
-            Real rz = MultiFab::Dot(r, 0, z, 0, 3, 0);
+            S.precond();
+            S.direction(0.0);
+            double rz = S.rz();
             for (int it = 1; it <= maxiter; ++it) {
                 its = it;
-                S.apply(p, q);
-                const Real pq = MultiFab::Dot(p, 0, q, 0, 3, 0);
-                if (pq <= 0) { break; }
-                const Real a = rz / pq;
-                MultiFab::Saxpy(x, a, p, 0, 0, 3, 0);
-                MultiFab::Saxpy(r, -a, q, 0, 0, 3, 0);
-                res = std::sqrt(MultiFab::Dot(r, 0, r, 0, 3, 0)) / bn;
-                if (verbose > 0 && (it % 2 == 0 || res < tol)) {
-                    amrex::Print() << "fans: load " << l << " it " << it << " res " << res << "\n";
+                const double pq = S.template apply<T>(S.p.data(), S.Kt.data());
+                if (!(pq > 0)) { break; }
+                res = std::sqrt(std::max(S.step(rz / pq), 0.0)) / bn;
+                if (verbose > 0 && (it % 2 == 0 || res < tol || nvox > 100000000)) {
+                    amrex::Print() << "fans: load " << l << " it " << it << " res " << res << std::endl;
                 }
                 if (res < tol) { conv = true; break; }
-                S.precond(r, z);
-                const Real rzn = MultiFab::Dot(r, 0, z, 0, 3, 0);
-                MultiFab::Xpay(p, rzn / rz, z, 0, 0, 3, IntVect(0));
+                S.precond();
+                const double rzn = S.rz();
+                S.direction(rzn / rz);
                 rz = rzn;
             }
         }
-        Real sbar[6];
-        S.stress(x, E, dT, sbar, sig.get(), eps.get());
+        double sbar[6];
+        S.mean_stress(E, dT, sbar);
         const std::string base = out_prefix + "_" + std::to_string(l);
-        if (keep_disp && !out_prefix.empty()) { S.write(x, 3, base + "_disp.f64"); }
-        if (sig && !out_prefix.empty()) { S.write(*sig, 6, base + "_stress.f64"); }
-        if (eps && !out_prefix.empty()) { S.write(*eps, 6, base + "_strain.f64"); }
+        const std::string ext = std::is_same_v<T, float> ? ".f32" : ".f64";
+        if (keep_disp != 0 && !out_prefix.empty()) { S.write_disp(base + "_disp.f64"); }
+        if (fields) {
+            S.write_state(E, dT, keep_stress != 0 ? base + "_stress" + ext : std::string(),
+                          keep_strain != 0 ? base + "_strain" + ext : std::string());
+        }
         const double sec = amrex::second() - tl;
         amrex::Print() << "mpsim_amr: fans load " << l << "  iterations " << its << "  residual " << res
                        << (conv ? "" : "  NOT CONVERGED") << "  " << sec << " s\n";
@@ -518,18 +731,19 @@ void run_fans ()
               << "], \"iterations\": " << its << ", \"residual\": " << fnum(res) << ", \"converged\": "
               << (conv ? "true" : "false") << ", \"seconds\": " << fnum(sec) << "}";
     }
-    if (ParallelDescriptor::IOProcessor()) {
-        std::ofstream f(result);
-        f << "{\n  \"method\": \"FANS (AMReX " << amrex::Version() << ")\",\n  \"device\": \"" <<
-#ifdef AMREX_USE_GPU
-             "gpu"
-#else
-             "cpu"
-#endif
-          << "\",\n  \"n\": [" << n[0] << ", " << n[1] << ", " << n[2] << "],\n  \"loads\": [" << loads.str()
-          << "],\n  \"seconds\": {\"setup\": " << fnum(t_setup) << ", \"total\": " << fnum(amrex::second() - t_start)
-          << "},\n  \"fab_bytes_peak\": " << amrex::TotalBytesAllocatedInFabsHWM() << "\n}\n";
-    }
+    std::ofstream f(result);
+    f << "{\n  \"method\": \"FANS (AMReX " << amrex::Version() << ")\",\n  \"device\": \"" << dev
+      << "\", \"fits\": true, \"need_gb\": " << need / 1e9 << ",\n  \"n\": [" << n[0] << ", " << n[1] << ", " << n[2]
+      << "],\n  \"loads\": [" << loads.str() << "],\n  \"seconds\": {\"setup\": " << fnum(t_setup) << ", \"total\": "
+      << fnum(amrex::second() - t_start) << "}\n}\n";
+}
+
+void run_fans ()
+{
+    int single = 1;
+    ParmParse pp("fans");
+    pp.query("single", single);
+    if (single != 0) { solve_fans<float>(); } else { solve_fans<double>(); }
 }
 
 #endif  // AMREX_USE_FFT

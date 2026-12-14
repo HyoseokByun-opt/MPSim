@@ -3,16 +3,15 @@
 Everything here is computed by established open-source packages:
 
 * PoreSpy (PMEAL, Gostick et al., JOSS 2019)
-    local thickness / pore- and particle-size distribution, chord lengths,
-    two-point correlation
+    chord lengths; the definition of the local thickness (pore- and particle-size distribution), which MPSim computes on
+    every core (thickness.py)
 * NASA PuMA
     specific surface area (marching-cubes isosurface)
 * SciPy ndimage
     connected components
 
-PoreSpy filters are not periodic, while the RVE is. The local-thickness map is
-therefore computed on a copy padded by wrap-around by the largest inscribed
-radius and cropped back, so a pore cut by the box face is measured whole.
+The RVE is periodic, and so is the local-thickness map: a pore cut by the box
+face is measured whole.
 """
 from __future__ import annotations
 
@@ -62,23 +61,20 @@ def version():
 
 def local_thickness(mask):
     """Periodic local thickness (diameter of the largest inscribed sphere
-    covering each voxel), in voxels. Zero outside the mask."""
-    ps = _ps()
+    covering each voxel), in voxels. Zero outside the mask. PoreSpy's
+    definition on the periodic box, on every core (thickness.py)."""
+    from . import thickness as TH
     mask = np.asarray(mask, bool)
     if not mask.any():
         return np.zeros(mask.shape, np.float32)
-    dt = ndimage.distance_transform_edt(np.pad(mask, 2, mode="wrap"))[2:-2, 2:-2, 2:-2]
-    pad = int(min(math.ceil(float(dt.max())) + 2, min(mask.shape) // 2))
-    padded = np.pad(mask, pad, mode="wrap")
-    with _quiet():
-        lt = ps.filters.local_thickness(padded, method="dt", smooth=True)
-    sl = tuple(slice(pad, pad + s) for s in mask.shape)
-    # PoreSpy returns the inscribed radius measured between voxel centres,
-    # which sits half a voxel inside the real surface. Measured on voxelised
+    if mask.all():                      # no boundary: the box itself
+        return np.full(mask.shape, float(min(mask.shape)), np.float32)
+    lt = TH.radii(mask)
+    # The inscribed radius is measured between voxel centres, which sits
+    # half a voxel inside the real surface. Measured on voxelised
     # spheres of d = 12 / 20 / 30 voxels: raw 2r = 10.4 / 18.5 / 28.6,
     # with the half-voxel offset 11.4 / 19.5 / 29.6. Report the corrected
     # diameter.
-    lt = np.asarray(lt[sl], np.float32)
     return np.where(mask, 2.0 * (lt + 0.5), 0.0).astype(np.float32)
 
 
@@ -128,22 +124,31 @@ def chord_lengths(mask, voxel_um, bins=20):
 
 def two_point(mask, voxel_um, bins=60):
     """Two-point correlation S2(r) and the distance where it decays to within
-    1/e of phi^2 - a correlation length for the microstructure."""
-    ps = _ps()
-    with _quiet():
-        tpc = ps.metrics.two_point_correlation(np.asarray(mask, bool), voxel_size=voxel_um, bins=bins)
-    r = np.asarray(getattr(tpc, "distance", getattr(tpc, "bin_centers", [])), float)
-    p = np.asarray(getattr(tpc, "probability_scaled", getattr(tpc, "probability", [])), float)
-    if r.size == 0:
-        return None
+    1/e of phi^2 - a correlation length for the microstructure. S2 is the
+    periodic autocorrelation of the phase (FFT, every core), averaged over
+    shells of distance and given at each shell's mean distance."""
+    import numba
+    from scipy import fft as sfft
+    from . import thickness as TH
+    mask = np.asarray(mask, bool)
     phi = float(np.mean(mask))
+    nt = numba.get_num_threads()
+    F = sfft.rfftn(mask.astype(np.float32), workers=nt)
+    np.multiply(F, F.conj(), out=F)
+    C = sfft.irfftn(F, s=mask.shape, workers=nt, overwrite_x=True)
+    del F
+    half = min(mask.shape) // 2
+    r, p = TH.shells(C, half, max(int(math.ceil(half / bins)), 1))
+    p = p / mask.size
+    r = r * voxel_um
     s0, sinf = phi, phi * phi
     corr_len = None
     if p.size and s0 > sinf:
         target = sinf + (s0 - sinf) / math.e
         below = np.nonzero(p <= target)[0]
         if below.size:
-            corr_len = float(r[below[0]])
+            k = int(below[0])           # between the last shell above the target and the first below it
+            corr_len = float(np.interp(target, [p[k], p[k - 1]], [r[k], r[k - 1]])) if k else float(r[0])
     return {"r_um": r.tolist(), "s2": p.tolist(), "correlation_length_um": corr_len}
 
 

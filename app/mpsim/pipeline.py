@@ -36,6 +36,7 @@ from . import __version__
 from . import acoustics as AC
 from . import analytical as AN
 from . import generate as GEN
+from . import fieldops as FO
 from . import films as FL
 from . import geometry as G
 from . import morphology as MO
@@ -48,7 +49,7 @@ from . import materials as M
 from . import mechtest as MT
 from . import visual as V
 from .solvers import complex_cond as CC
-from .solvers import amr_fv as AF
+from .solvers import fv as FVS
 from .solvers import conduction as CD
 from .solvers import tetelast as TE
 from .solvers import tetfem as TF
@@ -1440,7 +1441,7 @@ def _moisture_solve(labels, table, spec, h_um, vf_labels, prog, log, event, shou
                              "Moisture", in_matrix=True)
             q = r.pop("q", None)
             if q is not None:
-                jm = np.sqrt((q ** 2).sum(-1))
+                jm = FO.norm3(q)
                 jm = jm / max(float(np.mean(jm)), 1e-300)
                 viewer.add_field(f"moist_{d}_j", jm, f"Moisture flux |j| / mean ({d.upper()} gradient)", "-",
                                  "Moisture")
@@ -1500,7 +1501,7 @@ def _shear_flow_layer(viewer, vel, h_um, n_lines=36):
     ny = vel.shape[1]
     vmax = 0.5 * ny
     v = (vel / vmax).astype(np.float32)
-    speed = np.sqrt((v ** 2).sum(-1))
+    speed = FO.norm3(v)
     grp = "Viscosity"
     viewer.add_field("visc_v", speed, "Resin speed |v| / wall speed (simple shear, xy)", "-", grp,
                      note="Layers slide in x; the fillers deflect and squeeze the resin between them",
@@ -3010,50 +3011,11 @@ def thermal_values(spec, gas_factor=None):
     return k
 
 
-FV_BUILTIN_BYTES = 120      # the built-in periodic finite volume per voxel (rve.memory_estimate)
-_GPU_NOTE = [False]
-
-
-def fv_amrex(spec, n_vox=None, log=None):
-    """Whether a periodic finite-volume solve runs on AMReX's adaptive grid (options.fv_solver, Simulation tab from
-    5.16.0).
-    "auto" (default): on the GPU whenever the AMReX GPU worker runs there (it is checked once against the built-in
-    solver); without one the built-in solver - the same values (to 1e-9), two to three times as fast on a CPU - unless its
-    uniform grid of n_vox voxels does not fit in the memory free now, when AMReX's adaptive grid takes the solve on
-    the CPU. "amrex": always AMReX's grid; "builtin": never."""
-    mode = spec["options"].get("fv_solver", "auto")
-    if mode == "builtin" or not AF.available():
-        return False
-    if mode == "amrex":
-        return True
-    if AF.on_gpu():
-        return True
-    if AF.gpu_note() and log is not None and not _GPU_NOTE[0]:
-        _GPU_NOTE[0] = True
-        log(f"    the AMReX GPU worker is not used here ({AF.gpu_note()}); the finite volume runs on the CPU")
-    if n_vox is None:
-        return False
-    try:
-        import psutil
-        return n_vox * FV_BUILTIN_BYTES > 0.8 * psutil.virtual_memory().available
-    except Exception:                                                   # noqa: BLE001
-        return False
-
-
-def _fv(spec, labels, vals, di, h_um, log=None, **kw):
-    """conduction.solve_direction, on AMReX's adaptive grid when fv_amrex(spec): the same discretisation; a structure
-    the worker does not take, or a failed worker, goes to the built-in solver with the reason in the log."""
-    if fv_amrex(spec, labels.size, log):
-        try:
-            r = AF.solve_direction(labels, vals, di, h_um=h_um, threads=_threads(), **kw)
-            r["solver"] = "amrex"
-            return r
-        except (AF.NotSupported, AF.WorkerFailed) as e:
-            if log is not None:
-                log(f"    {e} -> built-in periodic finite volume")
-    r = CD.solve_direction(labels, vals, di, **kw)
-    r["solver"] = "built-in"
-    return r
+def _fv(spec, labels, vals, di, h_um, log=None, name="", **kw):
+    """A periodic finite-volume solve where options.fv_solver puts it (solvers/fv.py): the GPU where one answers and
+    the grid fits in its memory, the CPU otherwise."""
+    return FVS.solve(labels, vals, di, mode=spec["options"].get("fv_solver", "auto"), log=log, name=name, h_um=h_um,
+                     threads=_threads(), **kw)
 
 
 def _threads():
@@ -3669,34 +3631,12 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                         except Exception as e:                       # noqa: BLE001
                             log(f"    (the cross-check FV solve failed: {e})")
                 else:
-                    r = None
-                    if fv_amrex(spec, labels.size, log):
-                        # the same finite volume on AMReX's adaptive grid (validated open-source solvers; the
-                        # grid coarsens the inside of uniform regions only, every interface stays a voxel)
-                        try:
-                            r = AF.solve_direction(labels, v_used, di, tol=tol, rpair=rpair, cmask=cmask,
-                                                   rcpair=rcpair, callback=cb_d, should_stop=should_stop,
-                                                   flux_h=(h_um * 1e-6) if first else None,
-                                                   film=bool(spec["rve"].get("film")), aniso=aniso, h_um=h_um,
-                                                   threads=_threads())
-                            a_ = r["amr"]
-                            log(f"    {info['title']} {d}: AMReX adaptive grid - {len(a_['levels'])} level(s), "
-                                f"{a_['cells']:,} cells for {int(a_['uniform_cells']):,} voxels"
-                                + (", on the GPU" if r.get("device") == "gpu" else ""))
-                        except (AF.NotSupported, AF.WorkerFailed) as e:
-                            log(f"    {info['title']}: {e} -> built-in periodic finite volume")
-                            r = None
-                    if r is None:
-                        r = CD.solve_direction(labels, v_used, di, tol=tol, rpair=rpair, cmask=cmask, rcpair=rcpair,
-                                               callback=cb_d,
-                                               should_stop=should_stop, flux_h=(h_um * 1e-6) if first else None,
-                                               film=bool(spec["rve"].get("film")), aniso=aniso)
-                        r["solver"] = "built-in"
-                    else:
-                        r["solver"] = "amrex"
-                    r["method"] = (("fv-film" if spec["rve"].get("film") else "fv-anisotropic" if aniso is not None
-                                    else ("fv-interface" if iface else "fv-periodic"))
-                                   + ("-amrex" if r["solver"] == "amrex" else ""))
+                    r = _fv(spec, labels, v_used, di, h_um, log=log, name=f"{info['title']} {d}", tol=tol, rpair=rpair,
+                            cmask=cmask, rcpair=rcpair, callback=cb_d, should_stop=should_stop,
+                            flux_h=(h_um * 1e-6) if first else None, film=bool(spec["rve"].get("film")), aniso=aniso)
+                    r["method"] = ("fv-film" if spec["rve"].get("film") else "fv-anisotropic" if aniso is not None
+                                   else ("fv-interface" if iface else "fv-periodic")
+                                   ) + FVS.METHOD_SUFFIX.get(r["solver"], "")
                 if check == "fe":
                     # PuMA's periodic finite elements on the same RVE, as the check
                     try:
@@ -3740,8 +3680,7 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                                                "memory_mb", "method", "crosscheck", "crosscheck_method")}})
         log(f"    {info['title']} {d}: {T[di, di]:.6g} {info['unit']}  "
             f"({r.get('seconds', 0):.1f} s, {r.get('iterations')} iterations"
-            + (", AMReX on the GPU" if r.get('device') == 'gpu' else ", AMReX on the CPU" if r.get('solver') == 'amrex'
-               else ", built-in FV on the CPU" if r.get('solver') == 'built-in' else "") + ")")
+            + FVS.ran_on(r) + ")")
         if first and viewer is not None and pot is not None:
             st_f = _cond_fields(key, viewer, labels, spec["labels"], vals, pot, flux, d, h_um,
                                 with_vectors=(d == dirs[0]))
@@ -4026,7 +3965,7 @@ def _cond_fields(key, viewer, labels, table, vals, pot, flux, d, h_um, with_vect
     if key == "thermal":
         viewer.add_field(f"thermal_{d}_T", pot, f"Temperature ({D} gradient, ΔT = 1 K)", "K", grp)
         if flux is not None:
-            qm = np.sqrt((flux ** 2).sum(-1))
+            qm = FO.norm3(flux)
             viewer.add_field(f"thermal_{d}_q", qm, f"Heat flux magnitude |q| ({D} gradient)", "W/m²", grp)
             stats["flux"] = _label_stats(qm, labels, table)
             stats["field_lines"] = _vector_layer(vec_viewer, f"thermal_{d}_q", flux, None, d, h_um,
@@ -4034,7 +3973,7 @@ def _cond_fields(key, viewer, labels, table, vals, pot, flux, d, h_um, with_vect
     elif key == "electrical":
         viewer.add_field(f"electrical_{d}_V", pot, f"Electric potential ({D} gradient, 1 V)", "V", grp)
         if flux is not None:
-            jm = np.sqrt((flux ** 2).sum(-1))
+            jm = FO.norm3(flux)
             viewer.add_field(f"electrical_{d}_J", jm, f"Current density magnitude |J| ({D} gradient)", "A/m²", grp, log=True)
             stats["flux"] = _label_stats(jm, labels, table)
             stats["field_lines"] = _vector_layer(vec_viewer, f"electrical_{d}_J", flux, None, d, h_um,
@@ -4046,7 +3985,7 @@ def _cond_fields(key, viewer, labels, table, vals, pot, flux, d, h_um, with_vect
         if flux is not None:
             vv = np.asarray(vals, float)[labels]
             evec = flux / vv[..., None] * L_m
-            enh = np.sqrt((evec ** 2).sum(-1))
+            enh = FO.norm3(evec)
             # The enhancement worth looking at is on the low-permittivity side of
             # each interface, where the field concentrates: the matrix around a
             # high-permittivity filler (measured on the 100^3 dielectric case,
@@ -4103,7 +4042,7 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     # memory of one solve of each kind, GB: rve.memory_estimate per voxel,
     # Stokes from a measurement (PuMA's matrix-free solve held 0.64 GB on an
     # 80^3 RVE, ~1.25 kB per voxel; the planner's 2.3 kB is its upper bound)
-    mem_of = {"fv": mem_est.get("conduction", n_vox * 230 / 1e9), "fe": mem_est.get("conduction", n_vox * 230 / 1e9),
+    mem_of = {"fv": mem_est.get("conduction", n_vox * 230 / 1e9), "fe": n_vox * 230 / 1e9,
               "elastic": n_vox * R.elastic_bytes(el_used) / 1e9, "stokes": n_vox * 1300 / 1e9,
               "tort": n_vox * 230 / 1e9, "emi": n_vox * 2 * 230 / 1e9, "radiation": n_vox * 16 / 1e9}
     for k in ("morph", "perc", "poros", "network", "grains"):
@@ -4120,7 +4059,7 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
         if first and fn is PAR.cond_task and _LIVE["dir"]:
             t["live_dir"] = _LIVE["dir"]
         if fn is PAR.cond_task:
-            t["amrex"] = fv_amrex(spec, n_vox, log)   # the finite volume on AMReX's grid, as in _cond_solve
+            t["fv_solver"] = opts.get("fv_solver", "auto")          # where the finite volume runs (solvers/fv.py)
         t["_units"] = units_of[kind] if units is None else units
         tasks.append((fn, t))
     for key in COND:
@@ -4344,9 +4283,7 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
         sec = (res.get("r", {}).get("worker_seconds") or res.get("r", {}).get("seconds")
                or (res.get("stats") or {}).get("seconds") or 0.0)
         rr = res.get("r") or {}
-        amr = rr.get("amr") if rr.get("solver") == "amrex" else None
-        how = (f", AMReX {len(amr['levels'])} level(s)" + (" on the GPU" if rr.get("device") == "gpu" else "")
-               if amr else "")
+        how = FVS.ran_on(rr)
         log(f"      {i}/{n} {what} ({sec:.1f} s{how})")
         if res.get("note"):
             log(f"        {res['note']}")
@@ -4547,7 +4484,7 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
         if first and _LIVE["dir"]:
             cbf.snapshot = LV.Multi(_LIVE["dir"], "elastic", "Elasticity, load", "Displacement fluctuation |u| (voxels)")
         rf = FA.homogenize(labels, E, nu, al, tol=tol, workers=workers, progress=cbf, should_stop=should_stop,
-                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th")
+                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th", log=log)
         stats = [dict(st, load=fnames[k]) for k, st in rf["stats"].items()]
         its = [st["iterations"] for st in rf["stats"].values()]
         log(f"    FANS: {len(its)} solves, {min(its)}-{max(its)} iterations each "

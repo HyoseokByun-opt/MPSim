@@ -147,7 +147,8 @@ def t_fe_parallel():
     return f"tables identical; converged k and C(xy) differ by {ek:.0e} and {eC:.0e}"
 
 
-@check("GPU finite volume (5.15.0): the CuPy path takes the CPU's steps - same conductivity and iterations")
+@check("GPU finite volume (5.15.0): the CuPy path gives the CPU's conductivity in as many iterations (the CPU's FFT is in "
+       "single precision since 5.17.0: up to a tenth more at a tight tolerance)")
 def t_gpu_fv():
     import os
     from mpsim.solvers import conduction as CD
@@ -172,7 +173,7 @@ def t_gpu_fv():
                 os.environ["MPSIM_GPU"] = old
         rel = abs(g["k_eff"] - ref["k_eff"]) / abs(ref["k_eff"])
         expect(g["device"] != "cpu", f"the GPU path was not taken ({g['device']})")
-        expect(rel < 1e-8 and abs(g["iterations"] - ref["iterations"]) <= 1,
+        expect(rel < 1e-8 and -1 <= ref["iterations"] - g["iterations"] <= 1 + 0.1 * g["iterations"],
                f"direction {d}: {g['k_eff']:.10g} in {g['iterations']} against {ref['k_eff']:.10g} in {ref['iterations']}")
         out.append(f"{g['k_eff']:.6g} ({g['iterations']} it, {rel:.0e})")
     dev = GPU.device_info()
@@ -215,26 +216,192 @@ def t_amr_fv():
     return f"{r['device']}, {len(r['amr']['levels'])} level(s): " + "; ".join(out)
 
 
-@check("Finite-volume solver choice (5.15.0): AMReX on the GPU, the built-in solver on a CPU unless its grid does "
-       "not fit in memory; 'amrex' and 'builtin' force one; a GPU worker is used only after its check")
+@check("Finite-volume solver routes (5.17.0): Auto takes the GPU's conjugate gradients where a GPU answers and its memory "
+       "suffices and the CPU's otherwise, with the reason in the log; On the CPU stays there; AMReX takes the worker and, "
+       "without the memory for it, goes the way of Auto; a check of the GPU that could not run is tried again", quick=True)
 def t_fv_choice():
-    from mpsim import pipeline as P
+    import tempfile
     from mpsim.solvers import amr_fv as AF
-    if not AF.available():
-        return "not run: the AMReX worker is not installed here"
-    spec = {"options": {"fv_solver": "auto"}}
-    gpu = AF.on_gpu()
-    small, huge = P.fv_amrex(spec, 1000), P.fv_amrex(spec, 10 ** 13)
-    expect(small == gpu and huge, f"auto: small grid {small}, too large a grid {huge}, GPU {gpu}")
-    expect(P.fv_amrex({"options": {"fv_solver": "amrex"}}, 1000), "'amrex' must force AMReX")
-    expect(not P.fv_amrex({"options": {"fv_solver": "builtin"}}, 10 ** 13), "'builtin' must keep the built-in solver")
-    out = [f"GPU {'used' if gpu else 'not used'}" + (f" ({AF.gpu_note()})" if AF.gpu_note() else "")]
+    from mpsim.solvers import fv as FVS
+    lab = (np.random.default_rng(2).random((10, 10, 10)) < 0.4).astype(np.uint8)
+    vals = np.array([0.2, 5.0])
+    keep = AF.cg_on_gpu, AF.solve_cg, AF.solve_direction, AF._CG_OK
+    lines = []
+
+    def run(mode, gpu, cg=None, amr=None):
+        def stub(what):
+            def f(*a, **k):
+                if isinstance(what, Exception):
+                    raise what
+                return dict(k_eff=1.0, solver=what, device="gpu", amr={"levels": [1], "cells": 1, "uniform_cells": 1})
+            return f
+        lines.clear()
+        AF.cg_on_gpu = lambda: gpu
+        AF.solve_cg, AF.solve_direction = stub(cg or "gpu-cg"), stub(amr or "amrex")
+        return FVS.solve(lab, vals, 2, mode, log=lines.append, name="k", tol=1e-6)["solver"]
+    try:
+        expect(run("auto", (True, "")) == "gpu-cg" and "on the GPU" in lines[0], f"auto with a GPU: {lines}")
+        expect(run("auto", (False, "")) == "built-in" and "not on the GPU" not in lines[-1], f"no GPU: {lines}")
+        expect(run("auto", (False, "CUDA error 2")) == "built-in" and "CUDA error 2" in lines[-1], f"GPU error: {lines}")
+        short = AF.NotSupported("1,000 voxels need 9.0 GB on the GPU, 4.0 GB can be used")
+        expect(run("auto", (True, ""), cg=short) == "built-in" and "9.0 GB" in lines[-1], f"memory short: {lines}")
+        expect(run("builtin", (True, "")) == "built-in", "On the CPU went to the GPU")
+        expect(run("amrex", (True, "")) == "amrex", "AMReX did not take its worker")
+        expect(run("amrex", (True, ""), amr=short) == "gpu-cg" and "9.0 GB" in lines[0], f"AMReX without memory: {lines}")
+    finally:
+        AF.cg_on_gpu, AF.solve_cg, AF.solve_direction, AF._CG_OK = keep
+    # the verdict of the GPU's check: an answer is kept, a wrong value is kept, a failure to run is not
+    old_tmp = tempfile.tempdir
+    with tempfile.TemporaryDirectory() as td:
+        tempfile.tempdir = td
+        try:
+            cmd = [sys.executable]
+            for ok, wrong, want in ((True, False, (True, "")), (False, True, (False, "x")), (False, False, None)):
+                AF._verdict_keep(cmd, "fv", ok, wrong, "" if ok else "x")
+                got = AF._verdict_kept(cmd, "fv")
+                expect(got == want, f"a verdict ok {ok}, wrong {wrong} was kept as {got}")
+        finally:
+            tempfile.tempdir = old_tmp
     cpu = AF.APP / "bin" / "mpsim_amr_cpu.exe"
-    if not gpu and cpu.exists():
-        # the check's plumbing on the CPU worker: it solves and compares, then declines (no GPU)
-        ok, why = AF._gpu_checked([str(cpu)])
+    if cpu.exists() and AF.available() and not AF._nvidia_present():
+        with tempfile.TemporaryDirectory() as td:
+            tempfile.tempdir = td
+            try:                                                # the check on the CPU worker: it solves, then declines
+                ok, why = AF._gpu_checked([str(cpu)], "amr")
+            finally:
+                tempfile.tempdir = old_tmp
         expect(not ok and "did not run on the GPU" in why, f"GPU check on the CPU worker: {ok}, {why}")
-        out.append("GPU check declines a CPU worker")
+    return "eight routes; verdicts of the GPU's check kept only when it ran"
+
+
+@check("The finite volume without its arrays (5.17.0, fvcg.py): columns, temperature, flux and energies of the array-based "
+       "solver, with interface and contact resistances, resin films and direction-dependent values", quick=True)
+def t_fv_lean():
+    from mpsim import films as FL
+    from mpsim.solvers import conduction as CD
+    from mpsim.solvers import gpu_fv as GF
+    rng = np.random.default_rng(1)
+    rp = np.array([[0, .5, .2], [.5, 0, .1], [.2, .1, 0]])
+    vals = np.array([0.2, 30.0, 5.0])
+    worst, n = 0.0, 0
+    usable = GF.usable
+    for shape, film in (((18, 14, 16), False), ((15, 16, 12), True)):
+        a = rng.random(shape) < 0.4
+        lab = a.astype(np.uint8) + 2 * ((rng.random(shape) < 0.15) & ~a).astype(np.uint8)
+        cm = np.zeros(shape, np.uint8)
+        for ax in range(3):
+            nb = np.roll(lab, -1, axis=ax)
+            cm |= ((lab > 0) & (nb > 0) & (rng.random(shape) < .5)).astype(np.uint8) << ax
+        rc = np.zeros((3, 3))
+        rc[1:, 1:] = [[0.3, 1.1], [1.1, 2.0]]
+        if film:
+            cls = rng.integers(0, FL.NCLS, shape).astype(np.uint8)
+            cm = cm | ((cls * (cm > 0)).astype(np.uint8) << np.uint8(3))
+            rc = FL.rc_table(rc, 3, 0.2)
+        axes = {"label_axes": {0: (0.2, 0.2, 0.5)}, "aid": None, "K": np.zeros((0, 3, 3))}
+        for d in range(3):
+            for kw in (dict(), dict(rpair=rp, cmask=cm, rcpair=rc), dict(rpair=rp, aniso=axes)):
+                new = CD.solve_direction(lab, vals, d, tol=1e-9, flux_h=1e-6, **kw)
+                GF.usable = lambda shape: np                    # the arrays of the CuPy path, on NumPy
+                try:
+                    old = CD.solve_direction(lab, vals, d, tol=1e-9, flux_h=1e-6, **kw)
+                finally:
+                    GF.usable = usable
+                e = max(np.abs(new["column"] - old["column"]).max() / old["k_eff"], np.abs(new["u"] - old["u"]).max(),
+                        np.abs(new["q"] - old["q"]).max() / np.abs(old["q"]).max(),
+                        np.abs(np.subtract(new["energy_frac"], old["energy_frac"])).max(),
+                        abs(new["energy_frac_interface"] - old["energy_frac_interface"]))
+                worst, n = max(worst, float(e)), n + 1
+                expect(e < 1e-6 and new["iterations"] <= old["iterations"] + 5,
+                       f"{shape} film {film} direction {d}: {e:.1e}, {new['iterations']} / {old['iterations']} iterations")
+    return f"{n} cells: largest difference {worst:.0e}"
+
+
+@check("The field files on every core (5.17.0, fieldops.py): a flux's magnitude to the last bit of NumPy's, the 16-bit "
+       "levels of a field as NumPy gives them, undefined voxels 0", quick=True)
+def t_fieldops():
+    from mpsim import fieldops as FO
+    rng = np.random.default_rng(11)
+    worst = 0
+    for dt in (np.float32, np.float64):
+        v = rng.lognormal(0.0, 2.0, (40, 43, 70, 3)).astype(dt)
+        v[3, 4, 5], v[7, 8], v[1, 1, 1, 0] = np.nan, 0.0, np.inf
+        mag = np.sqrt((v ** 2).sum(-1))
+        expect(np.array_equal(FO.norm3(v), mag, equal_nan=True), f"the magnitude differs from NumPy's ({dt.__name__})")
+        for log in (False, True):
+            x = mag.astype(np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                x = np.log10(np.where(x > 0, x, np.nan)) if log else x
+            ok = np.isfinite(x)
+            lo, hi = FO.value_range(mag, log)
+            expect(abs(lo - x[ok].min()) < 1e-12 and abs(hi - x[ok].max()) < 1e-12, "the range differs from NumPy's")
+            q = np.zeros(x.shape, np.uint16)
+            q[ok] = (1.0 + np.round((x[ok] - lo) / (hi - lo) * 65534.0)).astype(np.uint16)
+            got = np.concatenate([FO.levels(mag, k, k + 32, lo, hi, log).ravel() for k in range(0, 70, 32)])
+            off = np.abs(got.astype(int) - q.ravel(order="F"))
+            worst = max(worst, int(off.max()))
+            expect(off.max() <= int(log), f"levels of the file off by {off.max()} (log {log})")
+            expect(int((got == 0).sum()) == int((~ok).sum()), "undefined voxels are not 0")
+    return f"magnitudes equal, levels equal (log scale: within {worst} of 65,534)"
+
+
+@check("FANS in the element's modes (5.17.0, fanscg.py): the operator equals the assembled element matrices, the symbol the "
+       "reference stencil's Fourier series, standard and B-bar, on any number of threads; single precision gives the "
+       "stresses of double precision", quick=True)
+def t_fans_modes():
+    import numba
+    from mpsim.solvers import fans as FA
+    from mpsim.solvers import fanscg as FC
+    rng = np.random.default_rng(0)
+    out = []
+    for shape in ((6, 5, 8), (9, 7, 10)):
+        lab = rng.integers(0, 3, shape).astype(np.uint8)
+        lam, mu = np.array([3.0, 40.0, 900.0]), np.array([1.2, 60.0, 0.01])
+        u = rng.standard_normal((3,) + shape)
+        for bbar in (False, True):
+            sol = FA.FANS(lab, None, None, None, lam_mu=(lam, mu), bbar=bbar, worker=False)
+            ref = np.zeros_like(u)
+            ix = np.indices(shape)
+            nodes = [tuple((ix[a] + FA.NODE_OFF[m][a]) % shape[a] for a in range(3)) for m in range(8)]
+            ue = np.concatenate([np.stack([u[c][nodes[m]] for c in range(3)]) for m in range(8)])
+            fe = np.einsum("xyzrq,qxyz->rxyz", sol.Kmat[lab], ue)
+            for m in range(8):
+                for c in range(3):
+                    np.add.at(ref[c], nodes[m], fe[3 * m + c])
+            old = numba.get_num_threads()
+            try:
+                for t in sorted({1, 2, old}):
+                    numba.set_num_threads(t)
+                    e = float(np.abs(sol.K(u) - ref).max() / np.abs(ref).max())
+                    expect(e < 1e-13, f"K u on {shape}, B-bar {bbar}, {t} threads: {e:.1e}")
+            finally:
+                numba.set_num_threads(old)
+            # K0 (K0^-1 r) = r less its mean
+            z = sol.P(u)
+            M = sol.M
+            back = np.zeros_like(u)
+            for p in range(3):
+                for q in range(3):
+                    for s in range(3):
+                        back += np.einsum("ab,bxyz->axyz", M[p, q, s], np.roll(z, (1 - p, 1 - q, 1 - s), axis=(1, 2, 3)))
+            e = float(np.abs(back - (u - u.mean(axis=(1, 2, 3), keepdims=True))).max() / np.abs(u).max())
+            expect(e < 1e-11, f"the preconditioner on {shape}, B-bar {bbar}: {e:.1e}")
+    lab = (rng.random((20, 20, 20)) < 0.4).astype(np.uint8)
+    sol = FA.FANS(lab, [3.0, 70.0], [0.35, 0.2], [55e-6, 0.5e-6], worker=False)
+    single = FC.SINGLE_TOL
+    try:
+        a = sol.solve([0, 0, 1e-3, 0, 1e-3, 0], 10.0, 1e-6, keep_stress=True)
+        FC.SINGLE_TOL = 1.0
+        b = sol.solve([0, 0, 1e-3, 0, 1e-3, 0], 10.0, 1e-6, keep_stress=True)
+    finally:
+        FC.SINGLE_TOL = single
+    expect(a[2].dtype == np.float32 and b[2].dtype == np.float64, "the precisions were not single and double")
+    d = float(np.abs(a[0] - b[0]).max() / np.abs(b[0]).max())
+    f = float(np.abs(a[2] - b[2]).max() / np.abs(b[2]).max())
+    expect(d < 1e-6 and f < 1e-5 and a[1]["iterations"] == b[1]["iterations"],
+           f"single against double: mean stress {d:.1e}, field {f:.1e}, {a[1]['iterations']} / {b[1]['iterations']} iterations")
+    out.append(f"operator and preconditioner exact to 1e-11; single against double precision {d:.0e} (mean stress), "
+               f"{f:.0e} (field)")
     return "; ".join(out)
 
 
@@ -298,6 +465,7 @@ def t_gpu_slots():
        "that waits for a place takes the memory free then; and the generation gives its GPU memory back (Taichi's "
        "fields and program) once the structure is built, and starts again for the next packing", quick=True)
 def t_gpu_free_memory():
+    import json as _json
     import tempfile
     from mpsim import generate as GEN
     from mpsim import gpu_pack as GP
@@ -316,6 +484,20 @@ def t_gpu_free_memory():
             with AF._GpuSlot(1e9) as sl:
                 expect(sl.need == 1e9, "a 1 GB solve with 4 GB free did not keep its 1 GB")
             out.append(f"6 GB asked, 4 GB free: {need / 1e9:.2f} GB")
+            # (5.17.0) one whose need is known to the byte, alone on the card, may take nearly all that is free: the
+            # elasticity of 656^3 voxels on a 24 GB card
+            AF._GPU_TOTAL, AF._gpu_free_bytes = 25.76e9, lambda: 24.6e9
+            want = 656 ** 3 * AF.FANS_BYTES_PER_VOXEL + 3e8
+            with AF._GpuSlot(want, exact=True) as sl:
+                expect(sl.need == want, f"656³ elasticity on a 24 GB card: {sl.need / 1e9:.2f} of {want / 1e9:.2f} GB")
+                used = sum(_json.loads(sl.ledger.read_text()).values())
+                expect(used == want, "the place of the solve alone was not written down")
+            with AF._GpuSlot(want) as sl:
+                expect(sl.need < want, "a solve whose need is not exact took more than the share")
+            AF._gpu_free_bytes = lambda: 12e9                  # another program holds half of the card
+            with AF._GpuSlot(want, exact=True) as sl:
+                expect(abs(sl.need - AF.GPU_ALONE_SHARE * 12e9) < 1, "a solve took more than the memory free")
+            out.append(f"656³ elasticity ({want / 1e9:.1f} GB) fits a 24 GB card alone")
         finally:
             tempfile.tempdir, AF._GPU_TOTAL, AF._gpu_free_bytes = old_tmp, old_total, old_free
     # the release of the generation's memory (the kernels' CPU build standing for the GPU)
@@ -339,9 +521,8 @@ def t_gpu_free_memory():
     return "; ".join(out)
 
 
-@check("Finite-volume solves (5.16.0 update): the Simulation tab's choice reaches the input; Built-in keeps every "
-       "finite-volume solve off the GPU and the AMReX worker, AMReX always takes the worker, Auto takes the GPU where it "
-       "answers; both solvers give one value and name themselves", quick=True)
+@check("Finite-volume solves (5.16.0 update): the Simulation tab's choice reaches the input, and both solvers give one value "
+       "and name themselves", quick=True)
 def t_fv_solver_choice():
     from mpsim import spec as S
     from mpsim import pipeline as P
@@ -357,16 +538,6 @@ def t_fv_solver_choice():
         sp[v] = S.normalize(fill_props(dict(form, options={"fv_solver": v})))
     expect([sp[v]["options"]["fv_solver"] for v in ("auto", "builtin", "amrex", "gpu")]
            == ["auto", "builtin", "amrex", "auto"], "the choice did not reach the input as entered")
-    old_on = AF.on_gpu
-    AF.on_gpu = lambda: True                                   # as on a PC whose GPU worker answers
-    try:
-        if AF.available():
-            expect(P.fv_amrex(sp["auto"], 10 ** 6) and P.fv_amrex(sp["amrex"], 10 ** 6),
-                   "with a GPU, Auto or AMReX did not take the worker")
-        expect(not P.fv_amrex(sp["builtin"], 10 ** 6), "Built-in on the CPU took the worker on a GPU PC")
-    finally:
-        AF.on_gpu = old_on
-    out.append("Built-in stays on the CPU where a GPU answers")
     # one two-phase cell on both solvers (the AMReX worker's CPU build here)
     rng = np.random.default_rng(3)
     labels = (rng.random((16, 16, 16)) < 0.35).astype(np.uint8)
@@ -3087,6 +3258,27 @@ def t_morph():
     sd = MO.size_distribution(MO.local_thickness(sph), sph, 1.0)
     expect(abs(sd["d50_um"] / 20.0 - 1) < 0.05, f"D50 {sd['d50_um']}")
     corner = np.roll(np.roll(np.roll(sph, 24, 0), 24, 1), 24, 2)
+    # 5.17.0: PoreSpy's definition on every core (thickness.py) - periodic, and equal to scipy's exact distance
+    # transforms of the box with its 26 images
+    expect(np.array_equal(MO.local_thickness(corner), np.roll(MO.local_thickness(sph), (24, 24, 24), (0, 1, 2))),
+           "the local thickness of a sphere cut by the faces")
+    from scipy import ndimage
+    from mpsim import thickness as TH
+    g = ndimage.gaussian_filter(np.random.default_rng(3).standard_normal((18, 22, 16)), 2.0, mode="wrap")
+    for share in (0.4, 0.9):
+        m = g < np.quantile(g, share)
+        mid = tuple(slice(n, 2 * n) for n in m.shape)
+        dist2 = np.rint(ndimage.distance_transform_edt(np.tile(m, (3, 3, 3)))[mid] ** 2)
+        want = np.zeros(m.shape, np.float32)
+        for r in TH.sizes(dist2.max()):
+            near = ndimage.distance_transform_edt(~np.tile(dist2 >= r * r * (1 - 1e-12), (3, 3, 3)))[mid]
+            want[(want == 0) & (np.rint(near ** 2) < r * r * (1 - 1e-12))] = r
+        expect(np.array_equal(TH.radii(m), want), f"local thickness of a random phase ({share:g}) against scipy")
+    # the two-point correlation of a sphere alone: phi (1 - 1.5 r/D + 0.5 (r/D)^3)
+    tp = MO.two_point(corner, 1.0)
+    x = np.array(tp["r_um"]) / 20.0
+    dev = np.abs(np.array(tp["s2"]) / sph.mean() - np.where(x < 1, 1 - 1.5 * x + 0.5 * x ** 3, 0.0)).max()
+    expect(dev < 5e-3, f"two-point correlation of a sphere: {dev:.1e} off")
     cl = MO.clusters(corner)
     expect(cl["n_clusters"] == 1, f"clusters {cl}")
     box = np.zeros((40, 40, 40), bool)
@@ -3180,7 +3372,8 @@ def t_network_radiation():
             f"{100*spread:.1f} %; a second casting repeats it exactly")
 
 
-@check("Grain analysis: orientation of z-aligned rods from the particle list and from the PuMA structure tensor", quick=False)
+@check("Grain analysis: orientation of z-aligned rods from the particle list and from the structure tensor of the voxels, "
+       "which gives PuMA's value in blocks of any size")
 def t_grains():
     from mpsim import generate as GEN
     from mpsim import grains as GR
@@ -3197,6 +3390,20 @@ def t_grains():
     p = g["phases"]["1"]
     Azz = np.asarray(p["orientation_tensor_image"])[2, 2]
     expect(p["hermans"]["z"] > 0.9 and Azz > 0.85, f"Hermans z {p['hermans']['z']:.3f}, image A_zz {Azz:.3f}")
+    # 5.17.0: PuMA's structure tensor of the box with its 26 images, read in the middle, against the periodic blocks
+    from scipy import ndimage
+    from mpsim import orientation as OR
+    from mpsim.solvers import puma_backend as PB
+    g3 = ndimage.gaussian_filter(np.random.default_rng(3).standard_normal((20, 18, 22)), (1.5, 2, 4), mode="wrap")
+    m = g3 > np.quantile(g3, 0.6)
+    ws = PB._workspace(np.tile(m, (3, 3, 3)).astype(np.uint16), 1e-6)
+    with PB._tapped():
+        PB.require().compute_orientation_st(ws, (1, 1), sigma=OR.SIGMA, rho=OR.RHO, edt=True)
+    v = np.asarray(ws.orientation)[tuple(slice(s, 2 * s) for s in m.shape)][m]
+    for blk in (64, 9):
+        A, cnt = OR.structure_tensor_axes(m, block=blk)
+        dev = np.abs(A / cnt - v.T @ v / len(v)).max()
+        expect(cnt == m.sum() and dev < 1e-10, f"orientation tensor in blocks of {blk}: {dev:.1e} off PuMA's")
     return f"Hermans z {p['hermans']['z']:.3f}, structure tensor A_zz {Azz:.3f}, sphericity {p['sphericity']:.3f}"
 
 
@@ -4775,7 +4982,8 @@ def t_particle_gap():
     return "; ".join(out)
 
 
-@check("Built-in FV: PuMA's finite-volume operator to rounding, periodic instead of fixed end slices")
+@check("Built-in FV: PuMA's finite-volume operator to rounding, periodic instead of fixed end slices; on PuMA's own "
+       "problem the conductivity and the temperature field PuMA solves")
 def t_fv_vs_puma():
     import contextlib
     import io as _io
@@ -4821,7 +5029,35 @@ def t_fv_vs_puma():
         vp.append(PB.conductivity(l2, kk, "x", 1e-6, tol=1e-9, method="fv", keep_fields=False)["k_eff"])
         vo.append(CD.solve_direction(l2, kk, 0, tol=1e-10)["k_eff"])
     expect(abs(vo[1] - vo[0]) / vo[0] < 1e-8, f"periodic FV moved with a shift: {vo}")
-    return (f"operator ×(−2) vs PuMA FV, interior cells: {', '.join(out)}; a half-cell shift: PuMA FV "
+    # PuMA's own solve against the periodic solver on the same equations (5.17.0): mirrored about the centres of PuMA's
+    # two fixed slices the structure has a period of 2 (n - 1), and the antisymmetric fluctuation is zero on both - the
+    # fixed temperatures. PuMA hands scipy its tolerance as `atol` only, which leaves the relative one at 1e-5, so its
+    # solver is called here with a relative tolerance of 1e-12
+    import inspect
+    import pumapy.physics_models.utils.linear_solvers as LS
+    cg0 = LS.cg
+    rel_name = "rtol" if "rtol" in inspect.signature(cg0).parameters else "tol"
+    LS.cg = lambda A, b, **kw: cg0(A, b, **dict(kw, atol=0.0, callback=None, **{rel_name: 1e-12}))
+    worst = [0.0, 0.0]
+    try:
+        n = lab2.shape[2]
+        mir = np.ascontiguousarray(np.concatenate([lab2, lab2[:, :, -2:0:-1]], axis=2))
+        for kv in (np.array([0.2, 1.4]), kk):
+            cmap = pm.IsotropicConductivityMap()
+            for i, v in enumerate(kv):
+                cmap.add_material((i, i), float(v))
+            with contextlib.redirect_stdout(_io.StringIO()):
+                kp, Tp, _ = pm.compute_thermal_conductivity(PB._workspace(lab2, 1e-6), cmap, "z", side_bc="p", tolerance=1e-12,
+                                                            maxiter=20000, solver_type="cg", display_iter=False, method="fv")
+            m = CD.solve_direction(mir, kv, 2, tol=1e-11, flux_h=1e-6)
+            u = m["u"][:, :, :n]
+            dT = (u - u[0, 0, 0]) / (n - 1.0) - (np.asarray(Tp, float) - np.arange(n) / (n - 1.0))
+            worst = [max(worst[0], abs(m["k_eff"] / float(kp[2]) - 1.0)), max(worst[1], float(np.abs(dT).max()))]
+    finally:
+        LS.cg = cg0
+    expect(worst[0] < 1e-10 and worst[1] < 1e-8, f"PuMA's problem: k {worst[0]:.1e}, temperature {worst[1]:.1e} off PuMA's")
+    return (f"on PuMA's problem k is PuMA's to {worst[0]:.0e} and the temperature to {worst[1]:.0e} of the drop (contrasts 7 "
+            f"and 150); operator ×(−2) vs PuMA FV, interior cells: {', '.join(out)}; a half-cell shift: PuMA FV "
             f"{vp[0]:.4f} → {vp[1]:.4f}, built-in FV {vo[0]:.6f} → {vo[1]:.6f}")
 
 

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.16.0-0b62c4" alt="version 5.16.0">
+  <img src="https://img.shields.io/badge/version-5.17.0-0b62c4" alt="version 5.17.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
@@ -160,15 +160,25 @@ The main capabilities are listed below.
   films, alumina in epoxy at 0.40 / 0.267 µm voxels: spheres 40 vol% -3 / -5 %, spheres 60 vol% -13 / -12 %, cubes
   45 vol% -11 / -9 %, polyhedra 50 vol% -14 / -10 %, where faces joined at the touching voxels read +37 to +196 %. The
   GPU worker solves the same films.
+- **Large grids without paging (5.17.0).** The finite volume and FANS keep as little as they can: a face's conductance is
+  read from a table by the labels of its voxels, the stiffness acts in the modes of the voxel element (250 operations a
+  voxel instead of 1,150), and the preconditioner works in single precision, which steers the iterations and not the
+  result. A conduction solve takes 38 bytes per voxel (130 before, 280 and more on the adaptive grid it used on a GPU), a
+  FANS solve 70 (180 before): 11 and 20 GB at 656³, so a 64 GB PC holds both with room to spare. On a 256³
+  moulding compound of irregular polyhedra (14 cores) a conductivity takes 3.0 s instead of 7.0 s, an elastic load 17 s instead
+  of 101 s, with the same iterations and values. The GPU worker runs the same two algorithms in 44 and 70 bytes of the card's
+  memory, and a solve that does not fit goes to the CPU with the reason in the log. The local thickness, the two-point
+  correlation and the orientation tensor of the voxels are computed on every core in a fraction of the memory. On the same
+  problem the finite volume gives NASA PuMA's conductivity to twelve digits. The structure generation is that of 5.16.0.
 - **GPU and every core (5.15.0).** On a PC with an NVIDIA GPU of compute capability 6.0 or newer (Pascal to Blackwell;
   only the driver is needed) the periodic finite-volume solves and FANS - elasticity, thermal expansion and the creeping
   flow of a compression - run on the GPU through AMReX (Lawrence Berkeley National Laboratory, BSD-3-Clause), whose
   worker MPSim ships; the particle dynamics runs there with Taichi. Before its first solve the GPU worker is checked
   against MPSim's own solvers (the conduction to 1e-6, FANS to 1e-6) and is not used if it differs or cannot start; its
-  solves run side by side as far as the card's memory holds. AMReX's adaptive grid keeps every interface and contact at
-  voxel resolution and coarsens only the inside of uniform regions; it takes several levels when they need at most half
-  the cells or when the uniform grid would not fit in memory, and a grid of 256 voxels or more is rounded to a multiple
-  of 8 (16 from 512, at most 2.9 % longer) so that it halves into levels. Without a GPU MPSim's own solvers run on every
+  solves run side by side as far as the card's memory holds. AMReX's adaptive grid, an independent solver on request, keeps
+  every interface and contact at voxel resolution and coarsens only the inside of uniform regions;
+  a grid of 256 voxels or more is rounded to a multiple
+  of 8 (16 from 512, at most 2.9 % longer), which the FFT takes well. Without a GPU MPSim's own solvers run on every
   core. The Monte-Carlo equilibration of a packing moves a class of 2,000 spheres or more in blocks on every core (16,264
   spheres: 3.3 times faster, the same contacts within the scatter between random seeds, the same packing on any number
   of threads).
@@ -181,9 +191,8 @@ The main capabilities are listed below.
   solver's beside it. Since 5.15.0 the voxel solvers are the default again - the FEM took real cases on fine grids several
   times the time and memory - and the presets whose values were measured on the FEM choose it themselves.
 - **Conduction.** Thermal, electrical, dielectric and magnetic conduction by a periodic finite-volume solver on the
-  voxels (the default; NASA PuMA's finite-volume operator, with periodic instead of fixed faces): on an NVIDIA GPU on
-  the adaptive grid of AMReX, on a CPU by MPSim's own multi-core, FFT-preconditioned conjugate gradients - the same
-  discretisation and the same values to 1e-9 - with the fitted mesh and the finite elements of NASA PuMA as
+  voxels (the default; NASA PuMA's finite-volume operator, with periodic instead of fixed faces) by FFT-preconditioned
+  conjugate gradients, on an NVIDIA GPU or on every CPU core - the same algorithm and the same values - with the fitted mesh and the finite elements of NASA PuMA as
   alternatives.
   The **contacts between particles** (5.13.0) are taken from the particles' exact shapes and from the contacts of a cured
   composite - the closest pairs, Z = Z<sub>max</sub> φ / φ<sub>m</sub> per particle (Bueche 1972, Janzen 1975; φ<sub>m</sub>
@@ -910,15 +919,15 @@ package.
 |---|---|---|
 | Operating system | Windows 10 or 11, 64-bit | Windows 11 |
 | CPU | 4 cores | 16 or more cores (solvers and independent solutions run in parallel) |
-| Memory | 16 GB (grids up to about 240³ for conduction and elasticity) | 64 GB or more; 512 GB runs 500³ elasticity |
+| Memory | 16 GB (grids up to about 400³ for conduction and elasticity on the voxels) | 64 GB or more (656³ and beyond) |
 | Disk | 2 GB for the installation, plus the runs | SSD |
 | GPU | not required | NVIDIA GPU of compute capability 6.0 or newer (driver 527.41 or later) for the finite volume, FANS and the particle dynamics |
 | Browser | Chrome or Edge (WebGL 2) | same |
 
 The RVE grid limit is 500³ by default and can be changed per server. The planner estimates the peak memory of each
-solver before the run and warns with the estimate instead of refusing. Estimates per voxel: conduction on the voxels
-(the default) about 230 bytes (500³ ≈ 29 GB), on the FEM about 4.3 kB (128³ ≈ 9 GB); elasticity with FANS (the default)
-about 300 bytes (240³ measured at 3 GB, 500³ ≈ 38 GB), on the FEM about 10 kB (64³ 2.7 GB, 80³ 5.0 GB measured),
+solver before the run and warns with the estimate instead of refusing. Estimates per voxel of a solve: conduction on the
+voxels (the default) about 40 bytes (656³ ≈ 11 GB), on the FEM about 4.3 kB (128³ ≈ 9 GB); elasticity with FANS (the
+default) about 75 bytes (656³ ≈ 21 GB), on the FEM about 10 kB (64³ 2.7 GB, 80³ 5.0 GB measured),
 2.5 kB with PuMA FE; Stokes flow about 2.3 kB.
 
 ## Installation
@@ -1023,7 +1032,7 @@ app/
     spec.py              input validation and label table
     rve.py               RVE criteria, automatic sizing, memory estimate
     shapes.py, geometry.py, generate.py      shapes, size distributions, RVE generation (numba)
-    solvers/             conduction.py (periodic FV), fans.py and elastic.py (FANS mechanics),
+    solvers/             conduction.py, fv.py and fvcg.py (periodic FV), fans.py, fanscg.py and elastic.py (FANS mechanics),
                          viscosity.py (creeping flow), suspension.py (particle dynamics),
                          compress.py (compression of the RVE while its resin flows),
                          puma_backend.py (NASA PuMA), complex_cond.py and emi.py (EMI), fullwave.py (openEMS),

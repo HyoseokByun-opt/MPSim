@@ -16,6 +16,9 @@ constant-coefficient periodic Laplacian (FFT).
 
 Additions over the TIM solver:
 * numba stencil kernels (parallel) instead of np.roll temporaries;
+* the periodic cell of materials constant in each region without stored face
+  conductances and with a single-precision preconditioner (v5.17, fvcg.py):
+  the same steps and field at a third of the memory;
 * an interfacial resistance on faces between two phases,
       1/k_face = 1/(2k_a) + 1/(2k_b) + R/h ;
 * the energy of the converged field split by phase, which gives the loss
@@ -42,6 +45,7 @@ from numba import njit, prange
 from scipy import fft as sfft
 from scipy import ndimage
 
+from . import fvcg as FVCG
 from . import gpu_fv as GPU
 
 
@@ -599,6 +603,16 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     rc = _rc3(rcpair, nlab, scale, use_c)
     cm = np.ascontiguousarray(cmask, dtype=np.uint8) if use_c else np.zeros((1, 1, 1), np.uint8)
     shape = labels.shape
+    turned = aniso is not None and aniso.get("aid") is not None and len(aniso.get("K", []))
+    if not film and not turned and GPU.usable(shape) is None:
+        # (5.17.0) the periodic cell of materials constant in each region: the same steps without the arrays of the
+        # face conductances, about 38 bytes per voxel instead of 130 (fvcg.py)
+        vx = np.stack([v, v, v])
+        for li, ax in ((aniso or {}).get("label_axes") or {}).items():
+            vx[:, int(li)] = np.asarray(ax, float) / scale
+        return FVCG.solve(labels, vx, direction, scale, rp, rc if use_c else None, cm if use_c else None, tol=tol,
+                          maxiter=maxiter, callback=callback, should_stop=should_stop, workers=workers,
+                          threads=_threads, flux_h=flux_h)
     kf = [np.empty(shape) for _ in range(3)]
     aid = koff = Fx = kv = None
     if aniso is not None:

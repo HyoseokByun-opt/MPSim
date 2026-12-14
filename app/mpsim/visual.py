@@ -184,7 +184,7 @@ def _stats_full(a, cap=8_000_000):
     fin = np.isfinite(flat)
     if not fin.any():
         return (0.0, 1.0, 0.0, 1.0), None
-    vals = flat[fin]
+    vals = flat if fin.all() else flat[fin]
     mn, mx = float(vals.min()), float(vals.max())
     step = max(1, int(math.ceil(vals.size / cap)))
     smp = vals[::step]
@@ -466,32 +466,17 @@ class ViewWriter:
         is undefined. The 2D sections, the section planes and the voxel volume
         read it, so they show the solver's resolution, not the block means of
         the browser volume. Written in z slabs to bound the memory."""
+        from . import fieldops as FO
         nz = data.shape[2]
-
-        def tr(k0):
-            v = np.asarray(data[:, :, k0:k0 + 32], np.float64)
-            if log:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    v = np.log10(np.where(v > 0, v, np.nan))
-            return v
-        lo, hi = np.inf, -np.inf
-        for k0 in range(0, nz, 32):
-            v = tr(k0)
-            f = v[np.isfinite(v)]
-            if f.size:
-                lo, hi = min(lo, float(f.min())), max(hi, float(f.max()))
+        lo, hi = FO.value_range(data, log)
         if not np.isfinite(lo):
             lo, hi = 0.0, 1.0
         if hi <= lo:
             hi = lo + max(1e-12, 1e-9 * abs(lo))
         fn = f"full_{key}.u16"
         with open(os.path.join(self.dir, fn), "wb") as fh:
-            for k0 in range(0, nz, 32):
-                v = tr(k0)
-                m = np.isfinite(v)
-                q = np.zeros(v.shape, np.uint16)
-                q[m] = (1.0 + np.round((v[m] - lo) / (hi - lo) * 65534.0)).astype(np.uint16)
-                fh.write(q.ravel(order="F").astype("<u2").tobytes())
+            for k0 in range(0, nz, 64):
+                FO.levels(data, k0, k0 + 64, lo, hi, log).astype("<u2", copy=False).tofile(fh)
         return {"file": fn, "lo": lo, "hi": hi, "log": bool(log)}
 
     # ------------------------------------------------------------ fields
