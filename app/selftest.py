@@ -1605,7 +1605,8 @@ def t_contacts_all_properties():
 
 @check("Tetrahedral FE, films against the exact series sum: two slab particles stacked in z with films of 50 nm between "
        "them - the thermal R_c once per film (±1 %), and electrically a touching film a metallic contact with R_c,e in "
-       "series (±3 %), a wider film insulating (5.12.0)")
+       "series (±3 %), a wider film insulating (5.12.0); the films' own thermal strain, alpha_zz = alpha_p + "
+       "2 w alpha_m (1 + nu) / (1 - nu) / L (1e-5, 5.17.3)")
 def t_tet_slab_films():
     from mpsim.solvers import tetfem as TF
     L, g, km, kp = 4.0, 0.05, 0.2, 30.0
@@ -1639,7 +1640,14 @@ def t_tet_slab_films():
     k = float(TF.conductivity(m, [sm, sp], 2, tol=1e-12, maxiter=20000,
                               system=TF.assemble(m, [sm, sp], contact={"rc": np.zeros((2, 2)), "touch_um": 0.5 * g}))["k_eff"])
     expect(k < 1e-3 * sp, f"a film wider than a touch conducts {k:.3g}")
-    return "; ".join(out) + f"; wider film {k:.2g} S/m"
+    # the films' thermal strain (5.17.3): each film opens by w alpha_m (1 + nu) / (1 - nu) per kelvin between the slabs
+    from mpsim.solvers import tetelast as TE
+    Em, num, alm, alp = 3.0, 0.35, 60.0, 1.0
+    re = TE.homogenize(m, [Em, 70.0], [num, 0.2], [alm, alp], tol=1e-9, maxiter=4000, loads=["xx", "yy", "zz", "yz", "xz", "xy", "th"])
+    az = alp + 2 * g * alm * (1 + num) / (1 - num) / L
+    expect(abs(re["alpha"][2] / az - 1) < 1e-5 and abs(re["alpha"][0] - alp) < 1e-6,
+           f"film thermal strain: alpha {np.round(re['alpha'][:3], 6)} against zz {az:.6f}")
+    return "; ".join(out) + f"; wider film {k:.2g} S/m; film expansion alpha_zz {re['alpha'][2]:.5f}/{az:.5f}"
 
 
 @check("Tetrahedral FE with resistances and overlaps (5.12.0): one sphere with an interface resistance R_int against "
@@ -2228,6 +2236,81 @@ def t_fans_exact():
     mean = float(np.abs(s.mean(1)).max())
     expect(mean < 1e-6 * np.abs(s).max(), f"mean stress {mean:.3g} of a free composite")
     return f"homogeneous {e1:.0e} · laminate C33, C44 {e2:.0e} · free expansion mean stress {mean:.0e}"
+
+
+@check("Elasticity FANS with resin films (5.17.3, solvers/elfilm.py): elements of resin fraction 1 equal resin voxels "
+       "(normal on an axis and slanted; also with B-bar elements), half-voxel layers equal laminate elements on a grid twice as coarse, the "
+       "operator is symmetric, the stress field sums to the mean stress, the laminate turned onto an axis equals the "
+       "axis laminate")
+def t_fans_films():
+    from mpsim.solvers import elfilm as EF
+    from mpsim.solvers import fans as FA
+    E, nu, al = np.array([3.0, 380.0]), np.array([0.35, 0.22]), np.array([60.0, 7.0])
+
+    def geo(pv, phi, n):
+        k = len(pv)
+        nn = np.asarray(n, float) / np.linalg.norm(n)
+        z = np.zeros(0)
+        return {"p_v": np.asarray(pv, np.int64), "p_la": np.ones(k, np.int64), "p_lb": np.ones(k, np.int64),
+                "p_g": np.full(k, 2.0 * phi * np.abs(nn).sum()), "p_s": np.zeros(k), "p_n": np.tile(nn, (k, 1)),
+                "g_v": np.zeros(0, np.int64), "g_la": np.zeros(0, np.int64), "g_lb": np.zeros(0, np.int64), "g_g": z,
+                "g_s": z, "g_n": np.zeros((0, 3)), "stats": {}}
+
+    def hom(lab, films=None, bbar=False):
+        r = FA.homogenize(lab, E, nu, al, tol=1e-10, films=films, bbar=bbar)
+        return np.asarray(r["C"]), np.asarray(r["alpha"])
+
+    def rel(a, b):
+        a, b = np.ravel(a), np.ravel(b)
+        m = np.abs(b) > 1e-6 * np.abs(b).max()
+        return float(np.max(np.abs(a[m] - b[m]) / np.abs(b[m])))
+
+    lab = np.ones((12, 12, 12), np.uint8)
+    lab[4:6] = 0
+    lab[:, 2:4, 7:9] = 0
+    C0, a0 = hom(lab)
+    idx = np.flatnonzero(lab.reshape(-1) == 0)
+    e1 = 0.0
+    for nv in ((1, 0, 0), (0.3, -0.5, 0.8)):
+        C1, a1 = hom(np.ones_like(lab), EF.Films(geo(idx, 1.0, nv)))
+        e1 = max(e1, rel(C1, C0), rel(a1, a0))
+    expect(e1 < 1e-5, f"resin fraction 1 against resin voxels: {e1:.1e}")
+    # B-bar elements (the state above Tg): the films' operator takes the solver's elements
+    C0b, a0b = hom(lab, bbar=True)
+    C1b, a1b = hom(np.ones_like(lab), EF.Films(geo(idx, 1.0, (0.3, -0.5, 0.8))), bbar=True)
+    e1b = max(rel(C1b, C0b), rel(a1b, a0b))
+    expect(e1b < 1e-5, f"resin fraction 1 against resin voxels, B-bar: {e1b:.1e}")
+    nc = 8
+    labf = np.ones((2 * nc,) * 3, np.uint8)
+    labf[1::4] = 0
+    C0, a0 = hom(labf)
+    labc = np.ones((nc,) * 3, np.uint8)
+    idx = np.flatnonzero(np.broadcast_to((np.arange(nc) % 2 == 0)[:, None, None], labc.shape).reshape(-1))
+    C1, a1 = hom(labc, EF.Films(geo(idx, 0.5, (1, 0, 0))))
+    e2 = max(rel(C1, C0), rel(a1, a0))
+    expect(e2 < 1e-5, f"half-voxel layers against laminate elements: {e2:.1e}")
+    sol = FA.FANS(labc, E, nu, al, films=EF.Films(geo(idx, 0.3, (0.6, 0.8, 0.0))))
+    rng = np.random.default_rng(3)
+    u, w = rng.normal(size=(3,) + labc.shape), rng.normal(size=(3,) + labc.shape)
+    s1, s2 = float((w * sol.K(u)).sum()), float((u * sol.K(w)).sum())
+    e3 = abs(s1 - s2) / abs(s1)
+    expect(e3 < 1e-9, f"operator asymmetry {e3:.1e}")
+    sbar, info, sig = sol.solve(np.array([0.0, 0, 0, 0, 1.0, 0]), 1.0, 1e-9, 5000, keep_stress=True)
+    e4 = float(np.abs(sig.reshape(6, -1).mean(1) - sbar).max() / np.abs(sbar).max())
+    expect(e4 < 1e-6, f"stress field mean against mean stress {e4:.1e}")
+    lam, mu = (E * nu / ((1 + nu) * (1 - 2 * nu))), E / (2 * (1 + nu))
+    Cm, Cf = FA.iso_C(lam[0], mu[0]), FA.iso_C(lam[1], mu[1])
+    bm, bf = Cm @ EF.MV * al[0], Cf @ EF.MV * al[1]
+    e5 = 0.0
+    for ax in range(3):
+        nn = np.zeros((1, 3))
+        nn[0, ax] = 1.0
+        C1, b1 = EF.laminate_n(np.stack([Cf[None], Cm[None]]), np.stack([bf[None], bm[None]]), np.array([[0.7], [0.3]]), nn)
+        C2, b2 = EF.laminate(np.stack([Cf[None], Cm[None]]), np.stack([bf[None], bm[None]]), np.array([[0.7], [0.3]]), ax)
+        e5 = max(e5, np.abs(C1 - C2).max() / Cf.max(), np.abs(b1 - b2).max() / np.abs(bf).max())
+    expect(e5 < 1e-12, f"turned laminate {e5:.1e}")
+    return (f"resin fraction 1 = resin voxels {e1:.0e} (B-bar {e1b:.0e}) · half-voxel layers {e2:.0e} · symmetry {e3:.0e} · "
+            f"stress mean {e4:.0e} · turned laminate {e5:.0e}")
 
 
 @check("Elasticity FANS = PuMA's voxel FE (same elements, shear modulus as entered, shear axes mapped)")
@@ -5586,6 +5669,45 @@ def t_thermomech_film():
     expect(abs(s_held / s_ex - 1) < 1e-4, f"held film through Tg {s_held:.5f} MPa, exact {s_ex:.5f}")
     return (f"free κ {o['kappa_1_m']:.5g} (exact {k_exact:.5g}), bimetal κ {o2['kappa_1_m']:.5g} (Timoshenko {kt:.5g}), "
             f"held through Tg {s_held:.4f} MPa (exact {s_ex:.4f})")
+
+
+@check("Thermal stress with resin films (5.17.3): film elements of resin fraction 1 in a filler give the warpage, "
+       "in-plane stiffness and held stress of the same voxels drawn as resin, through a temperature gradient that "
+       "crosses the resin's Tg (glassy and rubbery layers), free and on a substrate")
+def t_thermomech_films():
+    from mpsim.solvers import elfilm as EF
+    from mpsim.solvers import thermomech as TM
+    resin = {"E": 3.0, "nu": 0.35, "alpha": 60.0, "tg": 120.0, "E_r": 0.03, "alpha2": 180.0, "k": 0.2}
+    filler = {"E": 380.0, "nu": 0.22, "alpha": 7.0, "k": 30.0}
+    table = [{"name": "resin", "props": resin}, {"name": "filler", "props": filler}]
+    n, nz, h = 6, 10, 1e-6
+    lab = np.ones((n, n, nz), np.uint8)
+    lab[1:3, :, 2:8] = 0
+    lab[:, 4, :] = 0
+    T = np.broadcast_to(np.linspace(150.0, 25.0, nz)[None, None, :], lab.shape).astype(np.float32)
+    idx = np.flatnonzero(lab.reshape(-1) == 0)
+    k = len(idx)
+    nn = np.tile(np.array([0.3, -0.5, 0.8]) / np.linalg.norm([0.3, -0.5, 0.8]), (k, 1))
+    z = np.zeros(0)
+    geo = {"p_v": idx.astype(np.int64), "p_la": np.ones(k, np.int64), "p_lb": np.ones(k, np.int64),
+           "p_g": np.full(k, 2.0 * np.abs(nn[0]).sum()), "p_s": np.zeros(k), "p_n": nn, "g_v": np.zeros(0, np.int64),
+           "g_la": np.zeros(0, np.int64), "g_lb": np.zeros(0, np.int64), "g_g": z, "g_s": z, "g_n": np.zeros((0, 3)),
+           "stats": {}}
+    worst, out = 0.0, []
+    sub = {"E": 160.0, "nu": 0.22, "alpha": 2.6, "thickness_um": 40.0}
+    for sup in ("free", "substrate"):
+        opts = {"T_ref": 175.0, "support": sup, "substrate": sub, "span_mm": 10, "T_bottom": 150.0, "T_top": 25.0}
+        args = (table, h, T, 175.0, opts, lambda *a: None, lambda *a: None, None, 1e-10, False)
+        a_ = TM._mechanics(lab, *args)
+        b_ = TM._mechanics(np.ones_like(lab), *args, None, EF.Films(geo))
+        e = max(abs(b_["kappa_1_m"] / a_["kappa_1_m"] - 1), abs(b_["eps0"] / a_["eps0"] - 1),
+                float(np.max(np.abs(np.array(b_["profile"]["Q_GPa"]) / np.array(a_["profile"]["Q_GPa"]) - 1))),
+                float(np.max(np.abs(np.array(b_["profile"]["s_held_MPa"]) - np.array(a_["profile"]["s_held_MPa"])))
+                      / np.max(np.abs(a_["profile"]["s_held_MPa"]))))
+        worst = max(worst, e)
+        out.append(f"{sup} κ {b_['kappa_1_m']:.5g} = {a_['kappa_1_m']:.5g}")
+    expect(worst < 1e-6, f"films against resin voxels: {worst:.2e} ({'; '.join(out)})")
+    return "; ".join(out) + f" (worst {worst:.0e})"
 
 
 @check("Joule heating: a uniform conductor at a set current against the 1D parabola, with a TCR against the 1D "

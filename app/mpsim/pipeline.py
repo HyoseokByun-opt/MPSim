@@ -1529,7 +1529,7 @@ def _moisture_solve(labels, table, spec, h_um, vf_labels, prog, log, event, shou
                                                               res=res, target=1e-6, progress=None))
         else:
             rf = FA.homogenize(labels, E, nu, eps * 1e6, tol=1e-6, workers=workers, should_stop=should_stop,
-                               C_known=C_known,
+                               C_known=C_known, films=_el_films(labels, log),
                                progress=lambda tag, it, res: event("solver", name=f"Swelling {tag}", it=it, res=res,
                                                                    target=1e-6, progress=None))
         e_h = np.asarray(rf["alpha"], float) * 1e-6
@@ -3213,6 +3213,9 @@ def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None, own=None, aid=No
 _VOXEL_FILMS = {"on": False, "rn": None}
 # the sub-voxel bridges of the current realisation's voxel conduction solves (voxel_bridges), or None
 _BRIDGES = {"B": None}
+# the resin films of the current realisation's voxel elasticity (voxel_elastic_films, 5.17.3): "ctx" what they are made
+# from (set by the realisation), "films" the films once made (elfilm.Films, False where there are none)
+_EL_FILMS = {"ctx": None, "films": None}
 
 
 def voxel_films_wanted(spec, need):
@@ -3285,6 +3288,103 @@ def voxel_bridges(spec, ginfo, labels, own, h, cmask, keep, aid=None, log=None):
     if B is not None and log is not None:
         log(f"    sub-voxel bridges of the voxel solves: {BR.describe(B)} ({time.time() - t:.1f} s)")
     return B
+
+
+def elastic_films_wanted(spec):
+    """Whether the voxel elasticity (FANS) of this run separates touching particles by resin films (5.17.3): the
+    overlap treatment "separate" (options.tet_overlap, the default; the FEM's and the voxel conduction's too)."""
+    return (spec.get("options") or {}).get("tet_overlap", "separate") == "separate"
+
+
+def voxel_elastic_films(spec, ginfo, gen_phases, labels, own, h, log, net=None):
+    """The resin films of the voxel elasticity (films.elastic_films, solvers/elfilm.py), as the FEM separates touching
+    particles: every element of a particle that shares a node with an element of another becomes a laminate of its
+    material and the resin film of the pair there (max(t0, gap), film_t0), layers normal to the film. Particles of a
+    phase whose overlap is permitted stay joined where they overlap, and so do the pairs the contact network joins
+    (bonded necks), as on the FEM; the contacts of the network of conductive fillers keep their films (the FEM adds
+    their spot's spring beside it; the voxels do not - a few per cent of the film's stiffness there). The film is the
+    matrix's resin (label 0) with the matrix's values in each solve. net: the contact network when the conduction's
+    films made it. Returns elfilm.Films or None."""
+    from .solvers import elfilm as EF
+    parts = (ginfo or {}).get("particles") or {}
+    n = len(parts.get("codes", []))
+    if n == 0:
+        return None
+    table = spec["labels"]
+    if not table or table[0]["kind"] != "matrix":
+        return None
+    gph = np.asarray(parts["phase"], np.int64)
+    nph = len(spec["phases"])
+    solid = np.array([q < nph and not spec["phases"][q].get("void") for q in gph], bool)
+    if not solid.any():
+        return None
+    t0_um, why = film_t0(spec, ginfo)
+    film = bool(ginfo.get("film"))
+    if net is None:
+        Lg = [own.shape[0] * h, own.shape[1] * h, own.shape[2] * h]
+        net = contact_network(spec, {"ginfo": ginfo, "gen_phases": gen_phases},
+                              {"L": Lg, "per": [True, True, not film], "t0_um": t0_um}, labels, log)
+    merged = set()
+    ja, jb = net.get("joined", (np.zeros(0), np.zeros(0), None))[:2]
+    for a, b in zip(ja, jb):
+        merged.add((int(min(a, b)), int(max(a, b))))
+    ovl = np.array([bool(gen_phases[q].get("overlap")) if q < len(gen_phases) else False for q in gph], bool)
+    t = time.time()
+    g = FL.elastic_films(own, labels, ginfo, h, t0_um, solid, res_label=0, merged_pairs=merged,
+                         merged_phase=np.where(ovl, gph, -1), zper=not film)
+    st = g["stats"]
+    if not st.get("entries"):
+        log("    resin films in the elasticity (voxels): no two particles share a voxel node - none needed")
+        return None
+    fl = EF.Films(g, res_label=0)
+    ne, _, _, _ = fl.counts()
+    log(f"    resin films in the elasticity (voxels, as on the FEM): {ne:,} elements beside another particle "
+        f"({100.0 * ne / labels.size:.1f} % of the voxels, {st['pairs']:,} pairs) take a laminate of their material "
+        f"and the film, the thinnest {1000 * t0_um:.3g} nm"
+        + (f", median {1000 * st['gap_median_um']:.3g} nm" if st.get("gap_median_um") is not None else "")
+        + (f"; {st['pairs_joined']:,} pairs joined (overlap permitted, bonded)" if st.get("pairs_joined") else "")
+        + f" ({time.time() - t:.1f} s)")
+    return fl
+
+
+def _films_summary(films, labels):
+    """What the resin films of a voxel elasticity solve were, for the result, or None."""
+    if films is None:
+        return None
+    ne, _, _, _ = films.counts()
+    st = films.stats
+    return {"elements": int(ne), "share": float(ne) / labels.size, "pairs": st.get("pairs"),
+            "pairs_joined": st.get("pairs_joined"), "t0_um": st.get("t0_um"), "gap_median_um": st.get("gap_median_um")}
+
+
+def _el_films(labels, log):
+    """The resin films of the realisation's voxel elasticity, made at the first solve that asks (voxel_elastic_films)
+    and kept for the others; None without them."""
+    got = _EL_FILMS.get("films")
+    if got is not None:
+        return got or None
+    ctx = _EL_FILMS.get("ctx")
+    if ctx is None:
+        return None
+    fl = None
+    try:
+        own = ctx.get("own")
+        if own is None:
+            own = full_owner(ctx["N"], ctx["Nz"], ctx["h"], ctx["ginfo"], ctx["gen_phases"])
+        if tuple(own.shape) == tuple(labels.shape):
+            fl = voxel_elastic_films(ctx["spec"], ctx["ginfo"], ctx["gen_phases"], labels, own, ctx["h"], log,
+                                     net=ctx.get("net"))
+        else:
+            log(f"    (the resin films of the elasticity were not drawn: the particles' grid {tuple(own.shape)} is "
+                f"not the solve's {tuple(labels.shape)})")
+        del own
+    except Exception as e:                                               # noqa: BLE001
+        log(f"   !! the resin films of the elasticity could not be drawn ({type(e).__name__}: {e}); touching "
+            f"particles are joined in the voxel elasticity of this run")
+        fl = None
+    _EL_FILMS["films"] = fl if fl is not None else False
+    _EL_FILMS["ctx"] = None
+    return fl
 
 
 def _rc_lab(spec, key):
@@ -4832,7 +4932,8 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
             except Exception:                                        # noqa: BLE001
                 workers = -1
             rc = FA.homogenize(labels, E, nu, al, tol=tol, workers=workers, should_stop=should_stop,
-                               keep_thermal_stress=bool(first), stress_bc="free" if free else "th")
+                               keep_thermal_stress=bool(first), stress_bc="free" if free else "th",
+                               films=_el_films(labels, log))
             if rc.get("thermal_stress") is not None:
                 ts = rc.pop("thermal_stress")
                 vm_vox = np.sqrt(0.5 * ((ts[0] - ts[1]) ** 2 + (ts[1] - ts[2]) ** 2 + (ts[2] - ts[0]) ** 2)
@@ -4889,8 +4990,9 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
             workers = -1
         if first and _LIVE["dir"]:
             cbf.snapshot = LV.Multi(_LIVE["dir"], "elastic", "Elasticity, load", "Displacement fluctuation |u| (voxels)")
+        films = _el_films(labels, log)
         rf = FA.homogenize(labels, E, nu, al, tol=tol, workers=workers, progress=cbf, should_stop=should_stop,
-                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th", log=log)
+                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th", log=log, films=films)
         stats = [dict(st, load=fnames[k]) for k, st in rf["stats"].items()]
         its = [st["iterations"] for st in rf["stats"].values()]
         log(f"    FANS: {len(its)} solves, {min(its)}-{max(its)} iterations each "
@@ -4906,7 +5008,7 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
         r = {"C": rf["C"], "alpha": rf["alpha"], "sigma_th": rf["sigma_th"], "asymmetry": rf["asymmetry"],
              "stats": stats, "fields": fields, "void_phases": rf["void_phases"], "E_used": rf["E_used"],
              "nu_used": rf["nu_used"], "void_ratio": 1e-4, "method": "fans",
-             "device": rf.get("device", "cpu")}
+             "device": rf.get("device", "cpu"), "films": _films_summary(films, labels)}
     elif backend in ("puma", "puma_fv") and method == "puma":
         free = spec["options"].get("thermal_bc") == "free"
         r = PB.thermo_elastic(labels, E, nu, al, h_um * 1e-6, tol=tol, progress=cb, should_stop=should_stop,
@@ -4980,7 +5082,7 @@ def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, vie
         if s.shape[1:] != labels.shape:
             raise ValueError(f"the mesh's grid {s.shape[1:]} is not the structure's {labels.shape}")
     else:
-        sol = FA.FANS(labels, E, nu, None, 1e-4, workers)
+        sol = FA.FANS(labels, E, nu, None, 1e-4, workers, films=_el_films(labels, log))
         sbar, info, s = sol.solve(Ev, 0.0, tol, 5000, cb, should_stop, keep_stress=True, keep_disp=True)
         u = sol.last_disp
         E_used, nu_used = np.asarray(sol.E_used, float), np.asarray(sol.nu_used, float)
@@ -5057,7 +5159,7 @@ def _thermomech_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact
     bri = (bridged_inputs(B, spec, "thermal", k_vals, rpair, rcpair)
            if B is not None and rcpair is not None and tuple(B["labels"].shape) == tuple(labels.shape) else None)
     out = TM.run(labels, table, h_um, tm, k_vals, rpair=rpair, cmask=contact_mask if rcpair is not None else None,
-                 thermal=bri,
+                 thermal=bri, films=_el_films(labels, log),
                  rcpair=rcpair, log=log, progress=pr, should_stop=should_stop, tol=tol, keep_fields=viewer is not None,
                  compare_uniform=tm["compare_uniform"], callback=cb)
     f = out.pop("fields", None)
@@ -5220,6 +5322,7 @@ def _above_tg(labels, table, prog, log, event, should_stop, mesh=None, elinks=No
         except Exception:                                                # noqa: BLE001
             workers = -1
         rf = FA.homogenize(labels, E, nu, al, tol=1e-6, workers=workers, should_stop=should_stop, bbar=True,
+                           films=_el_films(labels, log),
                            progress=lambda tag, it, res: event("solver", name=f"Above Tg {tag}", it=it, res=res,
                                                                target=1e-6, progress=None))
     c = EL.engineering_constants(rf["C"])
@@ -5784,26 +5887,41 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 checks.append({"id": "cte_conv", "group": "Thermo-mechanics", "label": "Linear solver convergence (7 load cases)",
                                "value": sum(conv), "target": len(conv), "unit": "load cases",
                                "status": "pass" if all(conv) else "fail", "note": ""})
-            # touching particles much stiffer than the matrix, on voxel elements: each contact is a whole voxel face
-            # bonded on both sides, so the particles carry load through it as a solid would - AlN spheres 8 um,
-            # 45 vol%, 60^3: in epoxy E 13.6 GPa against 10.0 on the FEM; in silicone (3 MPa) 0.18 GPa against
-            # 0.021, alpha 113 against 161 ppm/K
+            # touching particles much stiffer than the matrix, on voxel elements joined through their faces (PuMA FE,
+            # or FANS without films): each contact is a whole voxel face bonded on both sides, so the particles carry
+            # load through it as a solid would - AlN spheres 8 um, 45 vol%, 60^3: in epoxy E 13.6 GPa against 10.0 on
+            # the FEM; in silicone (3 MPa) 0.18 GPa against 0.021, alpha 113 against 161 ppm/K
             faces_ = int((realisations[0] if realisations else {}).get("contact_faces", 0) or 0)
             stiff_f = [float(E_l[i]) for i, t in enumerate(table) if t["kind"] in ("core", "shell") and float(E_l[i]) > 0]
             stiff_m = [float(E_l[i]) for i, t in enumerate(table) if t["kind"] == "matrix" and float(E_l[i]) > 0]
             ratio_ = (max(stiff_f) / min(stiff_m)) if (stiff_f and stiff_m) else 0.0
-            if faces_ > 0 and ratio_ >= 20.0 and not str(el.get("method") or "").startswith("tet"):
+            # (5.17.3) FANS carries the resin films between touching particles (solvers/elfilm.py): it reads stiff
+            # only where the matrix is very soft - AlN spheres 40 vol% (tim_aln), FEM against FANS at 10 / 20 voxels
+            # a diameter: in epoxy (contrast 100) E +25 / +11 %; in silicone (3 MPa, contrast 1e5) E 0.092 / 0.030
+            # GPa against 0.0196, alpha -8 / -4 %
+            filmed = bool(el.get("films"))
+            if (faces_ > 0 and not str(el.get("method") or "").startswith("tet")
+                    and ratio_ >= (1000.0 if filmed else 20.0)):
                 checks.append({"id": "cte_contacts", "group": "Thermo-mechanics",
                                "label": "Touching particles much stiffer than the matrix",
                                "value": faces_, "target": 0, "unit": "", "status": "warn",
-                               "note": f"{faces_:,} voxel faces of contact between particles up to {ratio_:.0f}x as stiff "
-                                       "as the matrix: on voxel elements each contact is a whole voxel face bonded on "
-                                       "both sides, so the particles carry load through it as one solid and the "
-                                       "stiffness comes out high, the expansion low - the more so the softer the "
-                                       "matrix (AlN spheres, 45 vol%: in epoxy E 13.6 GPa against 10.0 on the "
-                                       "tetrahedral FEM; in silicone 0.18 GPa against 0.021, CTE 113 against 161 "
-                                       "ppm/K). The FEM (Simulation - Solver settings - Elasticity and CTE) carries "
-                                       "the resin films between particles; it needs more memory and time."})
+                               "note": (f"{faces_:,} voxel faces of contact between particles up to {ratio_:.0f}x as "
+                                        "stiff as the matrix. The voxel elasticity carries the resin films between "
+                                        "them as laminate elements, which do not shear freely along a slanted film: "
+                                        "in a matrix this soft the stiffness comes out high (AlN spheres 40 vol% in "
+                                        "silicone: E 0.092 and 0.030 GPa at 10 and 20 voxels a diameter against "
+                                        "0.020 on the tetrahedral FEM, CTE -8 and -4 %; in epoxy +25 and +11 %). "
+                                        "The FEM (Simulation - Solver settings - Elasticity and CTE) meshes the films; "
+                                        "it needs more memory and time." if filmed else
+                                        f"{faces_:,} voxel faces of contact between particles up to {ratio_:.0f}x as "
+                                        "stiff as the matrix: this solver joins touching particles through the voxel "
+                                        "faces they share, so the particles carry load through it as one solid and "
+                                        "the stiffness comes out high, the expansion low - the more so the softer the "
+                                        "matrix (AlN spheres, 45 vol%: in epoxy E 13.6 GPa against 10.0 on the "
+                                        "tetrahedral FEM; in silicone 0.18 GPa against 0.021, CTE 113 against 161 "
+                                        "ppm/K). FANS with overlaps separated (the default) and the FEM (Simulation - "
+                                        "Solver settings - Elasticity and CTE) carry the resin films between "
+                                        "particles.")})
             props["cte"] = entry
 
         if "mechtest" in need and "mechtest" in results_first:
@@ -6247,10 +6365,11 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             log("   · " + n)
         # resin films between touching particles on the voxels (5.16.0): the voxel solves separate them as the FEM
         # does (films.py); the contact mask then carries the film of every face two particles share
-        own_r, film_stats = None, None
+        own_r, film_stats, el_net = None, None, None
         _VOXEL_FILMS["on"] = False
         _VOXEL_FILMS["rn"] = None
         _BRIDGES["B"] = None
+        _EL_FILMS["ctx"], _EL_FILMS["films"] = None, None
         tet_ok = not uses_tet(spec) or TF.supported(spec, ginfo, spec["labels"]) is None
         if voxel_films_wanted(spec, need) and _voxel_conduction(spec, backend, need, tet_ok=tet_ok):
             film_keep = {}
@@ -6274,7 +6393,13 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 except Exception as e:                               # noqa: BLE001
                     log(f"   !! the sub-voxel bridges (gap voxels, contact links) could not be drawn "
                         f"({type(e).__name__}: {e}); the voxel solves of this run go without them")
+            el_net = film_keep.get("net")
             del film_keep
+        # the resin films of the voxel elasticity (5.17.3): made when a voxel elasticity solve first asks (_el_films)
+        if elastic_films_wanted(spec) and any(k in need for k in ("cte", "mechtest", "moisture", "thermomech")):
+            _EL_FILMS["ctx"] = {"spec": spec, "ginfo": ginfo, "gen_phases": gen_phases, "N": N, "Nz": Nz, "h": h,
+                                "own": own_r if own_r is not None and tuple(own_r.shape) == tuple(labels.shape) else None,
+                                "net": el_net}
         counts = np.bincount(labels.ravel(), minlength=len(table))
         vf_labels = counts / labels.size
         rinfo = {"seed": seed, "route": ginfo["route"], "seconds": ginfo["seconds"],

@@ -404,3 +404,252 @@ def film_mask(owner, ginfo, h, t0_um, solid, no_film_pairs=None, merged_pairs=No
         stats["gap_median_um"] = float(np.median(gap[is_film]))
         stats["gap_min_um"] = float(np.min(gap[is_film]))
     return mask, stats
+
+
+# ------------------------------------------------------------------ the films of the voxel elasticity (5.17.3)
+@njit(cache=True)
+def _nb_owners(owner, labels, solid, i, j, k, zper, buf, lbuf):
+    """The distinct solid particles (owner numbers) among the 26 neighbours of voxel (i, j, k) into buf, the label of
+    one of their voxels into lbuf; returns how many."""
+    n0, n1, n2 = owner.shape
+    m = 0
+    for a in range(-1, 2):
+        ii = (i + a) % n0
+        for b in range(-1, 2):
+            jj = (j + b) % n1
+            for c in range(-1, 2):
+                if a == 0 and b == 0 and c == 0:
+                    continue
+                kk = k + c
+                if kk < 0 or kk >= n2:
+                    if not zper:
+                        continue
+                    kk = kk % n2
+                o = owner[ii, jj, kk]
+                if o <= 0 or solid[o - 1] == 0:
+                    continue
+                new = True
+                for q in range(m):
+                    if buf[q] == o:
+                        new = False
+                        break
+                if new:
+                    buf[m] = o
+                    lbuf[m] = labels[ii, jj, kk]
+                    m += 1
+    return m
+
+
+@njit(parallel=True, cache=True)
+def _count_band(owner, labels, solid, res_lab, zper, cnt):
+    """Per x-slab the entries of the films of the elasticity: (element of a solid particle, another solid particle
+    among its 26 neighbours) and (resin voxel, pair of solid particles among its 26 neighbours)."""
+    n0, n1, n2 = owner.shape
+    for i in prange(n0):
+        buf = np.empty(26, np.int64)
+        lbuf = np.empty(26, np.int64)
+        c = 0
+        for j in range(n1):
+            for k in range(n2):
+                a = owner[i, j, k]
+                if a > 0:
+                    if solid[a - 1] == 0:
+                        continue
+                    m = _nb_owners(owner, labels, solid, i, j, k, zper, buf, lbuf)
+                    for q in range(m):
+                        if buf[q] != a:
+                            c += 1
+                elif res_lab[labels[i, j, k]] == 1:
+                    m = _nb_owners(owner, labels, solid, i, j, k, zper, buf, lbuf)
+                    c += m * (m - 1) // 2
+        cnt[i] = c
+
+
+@njit(parallel=True, cache=True)
+def _list_band(owner, labels, solid, res_lab, zper, start, pv, pa, pb, pk, pla, plb):
+    n0, n1, n2 = owner.shape
+    for i in prange(n0):
+        buf = np.empty(26, np.int64)
+        lbuf = np.empty(26, np.int64)
+        q = start[i]
+        for j in range(n1):
+            for k in range(n2):
+                a = owner[i, j, k]
+                v = (i * n1 + j) * n2 + k
+                if a > 0:
+                    if solid[a - 1] == 0:
+                        continue
+                    m = _nb_owners(owner, labels, solid, i, j, k, zper, buf, lbuf)
+                    for r in range(m):
+                        if buf[r] != a:
+                            pv[q] = v
+                            pa[q] = a - 1
+                            pb[q] = buf[r] - 1
+                            pk[q] = 0
+                            pla[q] = labels[i, j, k]
+                            plb[q] = lbuf[r]
+                            q += 1
+                elif res_lab[labels[i, j, k]] == 1:
+                    m = _nb_owners(owner, labels, solid, i, j, k, zper, buf, lbuf)
+                    for r in range(m):
+                        for s in range(r + 1, m):
+                            pv[q] = v
+                            pa[q] = buf[r] - 1
+                            pb[q] = buf[s] - 1
+                            pk[q] = 1
+                            pla[q] = lbuf[r]
+                            plb[q] = lbuf[s]
+                            q += 1
+
+
+@njit(parallel=True, cache=True)
+def _centre_gaps(pv, pa, pb, n1, n2, h, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper, out, dif, nrm):
+    """Per entry: sd_a + sd_b (out) and sd_a - sd_b (dif) at the voxel's centre, and the unit normal of the film there
+    (nrm, the gradient of sd_a - sd_b by central differences: from a towards b)."""
+    d = 1e-4 * h
+    for f in prange(pv.shape[0]):
+        v = pv[f]
+        k = v % n2
+        j = (v // n2) % n1
+        i = v // (n1 * n2)
+        p0 = (i + 0.5) * h
+        p1 = (j + 0.5) * h
+        p2 = (k + 0.5) * h
+        a, b = pa[f], pb[f]
+        sa = _sd_world(p0, p1, p2, a, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+        sb = _sd_world(p0, p1, p2, b, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+        out[f] = sa + sb
+        dif[f] = sa - sb
+        g0 = ((_sd_world(p0 + d, p1, p2, a, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+               - _sd_world(p0 + d, p1, p2, b, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper))
+              - (_sd_world(p0 - d, p1, p2, a, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+                 - _sd_world(p0 - d, p1, p2, b, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)))
+        g1 = ((_sd_world(p0, p1 + d, p2, a, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+               - _sd_world(p0, p1 + d, p2, b, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper))
+              - (_sd_world(p0, p1 - d, p2, a, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+                 - _sd_world(p0, p1 - d, p2, b, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)))
+        g2 = ((_sd_world(p0, p1, p2 + d, a, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+               - _sd_world(p0, p1, p2 + d, b, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper))
+              - (_sd_world(p0, p1, p2 - d, a, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+                 - _sd_world(p0, p1, p2 - d, b, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)))
+        gn = math.sqrt(g0 * g0 + g1 * g1 + g2 * g2)
+        if gn > 0.0:
+            nrm[f, 0] = g0 / gn
+            nrm[f, 1] = g1 / gn
+            nrm[f, 2] = g2 / gn
+        else:
+            nrm[f, 0] = 1.0
+            nrm[f, 1] = 0.0
+            nrm[f, 2] = 0.0
+
+
+def elastic_films(owner, labels, ginfo, h, t0_um, solid, res_label=0, merged_pairs=None, merged_phase=None,
+                  zper=True, resin_voxels=False):
+    """The resin films of the voxel elasticity (solvers/elfilm.py): the elements of a solid particle that share a node
+    with an element of another solid particle and the resin voxels (label res_label) with two solid particles among
+    their 26 neighbours, each with the film of the pair at its centre - the gap g = max(t0, sd_a + sd_b + shift), the
+    shift the pair's overlap as in film_mask (on the line of the centres, at least the face centres'), the offset of
+    the centre from the film's middle s = (sd_a - sd_b) / 2 and the unit normal n from a towards b (the gradient of
+    sd_a - sd_b) - g and s in voxels. A resin voxel keeps the pair of least gap (resin_voxels: listed only on
+    request - elfilm's gap voxels, off). merged_pairs, merged_phase: as film_mask - pairs that are one solid keep no
+    film. Returns a dict for elfilm.Films: p_* the particles' elements
+    (v, la its label, lb the partner's, g, s, n), g_* the resin voxels (v, la, lb the two particles' labels, g, s,
+    n), stats."""
+    parts = ginfo["particles"]
+    n = len(parts["codes"])
+    n0, n1, n2 = owner.shape
+    z0 = np.zeros(0)
+    empty = {"p_v": np.zeros(0, np.int64), "p_la": np.zeros(0, np.int64), "p_lb": np.zeros(0, np.int64), "p_g": z0,
+             "p_s": z0, "p_n": np.zeros((0, 3)), "g_v": np.zeros(0, np.int64), "g_la": np.zeros(0, np.int64),
+             "g_lb": np.zeros(0, np.int64), "g_g": z0, "g_s": z0, "g_n": np.zeros((0, 3)),
+             "stats": {"entries": 0, "elements": 0, "resin_voxels": 0, "t0_um": float(t0_um)}}
+    if n == 0:
+        return empty
+    own = np.ascontiguousarray(owner)
+    lab = np.ascontiguousarray(labels)
+    sol = np.ascontiguousarray(np.asarray(solid, np.int8)[:n])
+    nlab = int(lab.max()) + 1
+    res_lab = np.zeros(max(nlab, res_label + 1), np.int8)
+    if resin_voxels:
+        res_lab[res_label] = 1
+    cnt = np.zeros(n0, np.int64)
+    _count_band(own, lab, sol, res_lab, bool(zper), cnt)
+    start = np.zeros(n0 + 1, np.int64)
+    start[1:] = np.cumsum(cnt)
+    m = int(start[-1])
+    if m == 0:
+        return empty
+    pv = np.empty(m, np.int64)
+    pa = np.empty(m, np.int64)
+    pb = np.empty(m, np.int64)
+    pk = np.empty(m, np.int8)
+    pla = np.empty(m, np.int64)
+    plb = np.empty(m, np.int64)
+    _list_band(own, lab, sol, res_lab, bool(zper), start, pv, pa, pb, pk, pla, plb)
+    planes, nfaces = ginfo["planes"]
+    Lx, Ly, Lz = n0 * h, n1 * h, n2 * h
+    codes = parts["codes"].astype(np.int64)
+    centers = np.ascontiguousarray(parts["centers"], float)
+    Rs = np.ascontiguousarray(parts["R"], float)
+    Ps = np.ascontiguousarray(parts["P"], float)
+    geo = np.empty(m)
+    dif = np.empty(m)
+    nrm = np.empty((m, 3))
+    _centre_gaps(pv, pa, pb, n1, n2, float(h), codes, centers, Rs, Ps, planes, nfaces, float(Lx), float(Ly), float(Lz),
+                 bool(zper), geo, dif, nrm)
+    # the pairs: their overlap on the line of the centres and at the face centres they share (film_mask's shift)
+    lo = np.minimum(pa, pb)
+    hi = np.maximum(pa, pb)
+    key = lo * (n + 1) + hi
+    uk, inv = np.unique(key, return_inverse=True)
+    dl = line_depths(ginfo, uk // (n + 1), uk % (n + 1), (Lx, Ly, Lz), zper)
+    pmin = np.full(len(uk), np.inf)
+    fcnt = np.zeros(n0, np.int64)
+    _count_faces(own, sol, bool(zper), fcnt)
+    fstart = np.zeros(n0 + 1, np.int64)
+    fstart[1:] = np.cumsum(fcnt)
+    mf = int(fstart[-1])
+    if mf:
+        fv = np.empty(mf, np.int64)
+        fax = np.empty(mf, np.int8)
+        fa = np.empty(mf, np.int64)
+        fb = np.empty(mf, np.int64)
+        _list_faces(own, sol, bool(zper), fstart, fv, fax, fa, fb)
+        fgeo = np.empty(mf)
+        fnax = np.ones(mf)
+        _face_gaps(fv, fax, fa, fb, n1, n2, float(h), codes, centers, Rs, Ps, planes, nfaces, float(Lx), float(Ly),
+                   float(Lz), bool(zper), fgeo, fnax)
+        fkey = np.minimum(fa, fb) * (n + 1) + np.maximum(fa, fb)
+        pos = np.searchsorted(uk, fkey)
+        ok = (pos < len(uk)) & (uk[np.minimum(pos, len(uk) - 1)] == fkey)
+        np.minimum.at(pmin, pos[ok], fgeo[ok])
+        del fv, fax, fa, fb, fgeo, fnax
+    shift = np.maximum(np.maximum(0.0, -np.where(np.isfinite(pmin), pmin, 0.0)), dl)
+    gap = np.maximum(float(t0_um), geo + shift[inv]) / float(h)
+    off = 0.5 * dif / float(h)
+    film_pair = np.ones(len(uk), bool)
+    if merged_pairs:
+        mg = np.array([a * (n + 1) + b for a, b in merged_pairs], np.int64)
+        film_pair &= ~np.isin(uk, mg)
+    if merged_phase is not None:
+        mp = np.asarray(merged_phase, np.int64)
+        ua, ub = uk // (n + 1), uk % (n + 1)
+        film_pair &= ~((mp[ua] >= 0) & (mp[ua] == mp[ub]) & ((pmin < 0) | (dl > 0)))
+    keep = film_pair[inv]
+    out = dict(empty)
+    bsel = np.flatnonzero(keep & (pk == 0))
+    out.update(p_v=pv[bsel], p_la=pla[bsel], p_lb=plb[bsel], p_g=gap[bsel], p_s=off[bsel], p_n=nrm[bsel])
+    gsel = np.flatnonzero(keep & (pk == 1))
+    if len(gsel):
+        o = np.lexsort((gap[gsel], pv[gsel]))
+        gs = gsel[o]
+        first = np.ones(len(gs), bool)
+        first[1:] = pv[gs][1:] != pv[gs][:-1]
+        gs = gs[first]
+        out.update(g_v=pv[gs], g_la=pla[gs], g_lb=plb[gs], g_g=gap[gs], g_s=off[gs], g_n=nrm[gs])
+    st = {"entries": int(len(bsel)), "elements": int(len(np.unique(pv[bsel]))) if len(bsel) else 0,
+          "resin_voxels": int(len(out["g_v"])), "pairs": int(film_pair.sum()),
+          "pairs_joined": int((~film_pair).sum()), "t0_um": float(t0_um),
+          "gap_median_um": float(np.median(gap[bsel]) * h) if len(bsel) else None}
+    out["stats"] = st
+    return out

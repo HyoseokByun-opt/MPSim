@@ -56,16 +56,19 @@ from . import geometry as G
 #
 # (guide 5.5). The same particles 3 % of their size apart, where PuMA's plain voxels converge at 100 voxels a
 # diameter: polyhedra -12 / -4 / -2 % at 10 / 20 / 30, spheres within 2 %.
-# The voxel elasticity (FANS, PuMA FE) joins touching particles through the voxel faces they share, a bond that
-# shrinks with the grid and makes the packing stiffer from above (guide 12.2); the same grid serves it. AlN spheres
-# 40 vol% in epoxy (the tim_aln preset) against the FEM's films (E 8.7 GPa, alpha 30.7 ppm/K):
+# The voxel elasticity (FANS) carries the same resin films since 5.17.3 (solvers/elfilm.py): the elements of a
+# particle beside another particle become a laminate of the particle and half the pair's film, as the FEM's
+# interface springs are. It approaches the FEM from above - a staircase of laminate elements does not shear freely
+# along a slanted film (guide 12.2) - and the same grid serves it. AlN spheres 40 vol% in epoxy (the tim_aln
+# preset) against the FEM's films (E 8.7 GPa, alpha 30.8 ppm/K), the faces joined up to 5.17.2 in brackets:
 #
-#   voxels a diameter     10      20      33      50
-#   E                    +77 %   +24 %   +12 %   +5 %
-#   alpha                -28 %   -11 %    -6 %   -3 %
+#   voxels a diameter     10             20             30
+#   E                    +25 % (+77)    +11 % (+24)    +5.5 % (+12)
+#   alpha                 -6 % (-28)     -4 % (-11)     -3 % (-6)
 #
-# and in dense packings, where every particle has several contacts, slower: alumina spheres 60 vol% E +230 / +140 /
-# +105 %, irregular polyhedra 55 vol% +370 / +215 / +150 % at 10 / 20 / 30 (guide 12.2: take the FEM for those).
+# and in dense packings, where every particle has several contacts: alumina spheres 60 vol% E +17 / +14 / +11 %
+# (were +230 / +140 / +105), irregular polyhedra 55 vol% +5 / +23 / +20 % (were +370 / +215 / +150) at 10 / 20 / 30.
+# PuMA's FE elasticity (elastic_method "puma") still joins touching particles through the faces they share.
 QUALITY = {
     "fast":     {"label": "Fast",     "res": 6,  "res_min": 4, "res_film": 10, "size": 4.0, "length": 1.5, "count": 20,  "seeds": 1, "vf_tol": 0.03},
     "standard": {"label": "Standard", "res": 10, "res_min": 6, "res_film": 20, "size": 7.0, "length": 2.0, "count": 50,  "seeds": 1, "vf_tol": 0.02},
@@ -80,15 +83,16 @@ def films_on_voxels(rve, props):
     """Whether touching particles meet on the voxels in this run, where the grid decides their contact: particles
     left touching (contacts "keep", the default) and separated by films on the FEM (tet_overlap "separate", the
     default), with a conduction-type property solved on the voxels through resin films (pipeline.voxel_films) or the
-    elasticity solved on the voxels (FANS, PuMA FE), which joins them through the faces they share (5.17.2: the
-    planner's res_film; before, a run of the CTE alone kept the coarser grid of res and read E +77 % above the FEM
-    for AlN 40 vol% where the same run with the thermal conductivity read +24 %)."""
+    elasticity solved on the voxels - FANS through resin films too (5.17.3, pipeline.voxel_elastic_films), PuMA FE
+    joining them through the faces they share (5.17.2: the planner's res_film; before, a run of the CTE alone kept
+    the coarser grid of res and read E +77 % above the FEM for AlN 40 vol% where the same run with the thermal
+    conductivity read +24 %)."""
     return bool(touch_props(rve, props))
 
 
 def touch_props(rve, props):
-    """The kinds of solve of films_on_voxels: a set of "films" (conduction through resin films) and "bonded" (the
-    voxel elasticity)."""
+    """The kinds of solve of films_on_voxels: a set of "films" (conduction through resin films), "elastic" (FANS
+    through resin films, 5.17.3) and "joined" (PuMA FE, touching particles joined through their shared faces)."""
     props = set(props or [])
     out = set()
     if rve.get("contacts", "keep") != "keep" or rve.get("tet_overlap", "separate") != "separate":
@@ -100,7 +104,7 @@ def touch_props(rve, props):
     if props & {"thermomech", "joule"}:
         out.add("films")
     if props & {"cte", "elastic"} and rve.get("elastic_method", "fans") != "tet":
-        out.add("bonded")
+        out.add("joined" if rve.get("elastic_method", "fans") == "puma" else "elastic")
     return out
 
 # Safety ceilings on the grid, not physics: they exist so that a mistyped voxel
@@ -400,11 +404,15 @@ def plan(phases, rve=None, props=None, limits=None):
                                + (f" · touching particles conduct through resin films, which the voxels approach from "
                                   f"below: about -3 % (spheres) and -9 % (polyhedra) at 20 voxels a diameter, -2 % and "
                                   f"-6 % at 30 (guide 5.5)" if r_t != q["res"] and "films" in touch else "")
-                               + (f" · the voxel elasticity joins touching particles through the faces they share and "
+                               + (f" · the voxel elasticity carries the resin films between touching particles and "
+                                  f"approaches the FEM from above: E about +11 % and α -4 % at 20 voxels a diameter "
+                                  f"for AlN 40 vol% in epoxy, +14 to +23 % in dense packings (alumina 55-60 vol%); "
+                                  f"for a soft matrix (silicone, gel) take the FEM (guide 12.2)"
+                                  if r_t != q["res"] and "elastic" in touch else "")
+                               + (f" · PuMA's FE elasticity joins touching particles through the faces they share and "
                                   f"reads stiff: E about +24 % and α -11 % at 20 voxels a diameter for AlN 40 vol% in "
-                                  f"epoxy, two to three times the FEM's E at 20-30 voxels in dense packings (alumina "
-                                  f"55-60 vol%); for dense, high-contrast fillers take the FEM (guide 12.2)"
-                                  if r_t != q["res"] and "bonded" in touch else "")})
+                                  f"epoxy, two to three times the FEM's E in dense packings; FANS carries the films "
+                                  f"(guide 12.2)" if r_t != q["res"] and "joined" in touch else "")})
         if f["shell"]:
             sv = f["shell"] / h
             checks.append({"id": f"shell_{f['index']}", "group": "Resolution",

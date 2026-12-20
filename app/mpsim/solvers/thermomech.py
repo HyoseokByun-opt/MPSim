@@ -28,6 +28,13 @@ The film (x and y periodic, z its real thickness) lies between a hot face
    curvature; the stress of every voxel is then that of the held film plus
    its stress per unit strain times the released strain (eps0 + kappa z).
 
+Touching particles (5.17.3): with films (pipeline.voxel_elastic_films) the
+elements of a particle beside another carry the resin film between them as a
+laminate, as the CTE's solve does (solvers/elfilm.py), every layer at the
+temperature of its voxel - glassy or rubbery, with its own thermal strain;
+without, the voxel elements join touching particles through the faces they
+share.
+
 In-plane isotropy is assumed for the release (x and y averaged). Elastic:
 no viscoelastic relaxation and no cure shrinkage. The mechanics do not act
 back on the heat (thermoelastic heating and the change of shape are
@@ -96,14 +103,15 @@ def laminate(Q, sT, h, z, substrate=None, support="free"):
 
 
 def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, log=None, progress=None,
-        should_stop=None, tol=1e-6, keep_fields=True, compare_uniform=True, callback=None, thermal=None):
+        should_stop=None, tol=1e-6, keep_fields=True, compare_uniform=True, callback=None, thermal=None, films=None):
     """labels: film labels (nx, ny, nz); table: label table (props E [GPa],
     nu, alpha [ppm/K], optional tg [C], E_r [GPa], alpha2 [ppm/K]); opts:
     T_ref, T_bottom, T_top (C), support ("free", "substrate", "held"),
     substrate {E, nu, alpha, thickness_um, name}, span_mm. k_vals,
     rpair, cmask, rcpair: the thermal analysis's conduction inputs. thermal:
     the heat flow's own inputs with the sub-voxel bridges (pipeline.bridged_inputs:
-    labels, vals, rpair, rcpair, axes) or None."""
+    labels, vals, rpair, rcpair, axes) or None. films: the resin films between
+    touching particles (elfilm.Films on these labels) or None."""
     log = log or (lambda *a: None)
     progress = progress or (lambda *a: None)
     t0 = time.time()
@@ -123,7 +131,7 @@ def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, 
     q_through = float(r["k_eff"]) * (Tb - Tt) / (nz * h)            # W/m^2
     k_eff = float(r["k_eff"])
     del r, u
-    out = _mechanics(labels, table, h, T, Tref, opts, log, progress, should_stop, tol, keep_fields, callback)
+    out = _mechanics(labels, table, h, T, Tref, opts, log, progress, should_stop, tol, keep_fields, callback, films)
     out.update({"heat": heat, "k_eff": k_eff, "q_W_m2": q_through, "T_min": float(T.min()), "T_max": float(T.max()),
                 "T_mean": float(T.mean())})
     if keep_fields:
@@ -133,13 +141,50 @@ def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, 
         progress("uniform", 0.9)
         u_out = _mechanics(labels, table, h, np.full(T.shape, out["T_mean"], np.float32), Tref, opts, log,
                            lambda *a: None, should_stop, tol, False,
-                           (lambda nm, it, res, tg: callback(nm + " (uniform temperature)", it, res, tg)) if callback else None)
+                           (lambda nm, it, res, tg: callback(nm + " (uniform temperature)", it, res, tg)) if callback else None,
+                           films)
         out["uniform"] = {k: u_out[k] for k in ("kappa_1_m", "warpage_um", "eps0", "stress_stats", "above_tg")}
     out["seconds"] = time.time() - t0
     return out
 
 
-def _mechanics(labels, table, h, T, Tref, opts, log, progress, should_stop, tol, keep_fields, callback=None):
+class _LayerFilms:
+    """The films of the warpage solve for FANS: FANS asks ops(C, alpha, labels) with its own label stiffnesses (the
+    glassy and rubbery variants and the void, on the padded labels); every layer of a film element takes the
+    material of its label at the temperature of the element's voxel and that voxel's thermal strain for the label
+    (_eig_of). The eigenstress the laminate's b_e holds is the laminate's own less what FANS already applies there
+    (C_e times the voxel's eigenstrain), so that a solve at dT = 1 with the eigenstrain field gives each film element
+    C_e eps - b_laminate."""
+
+    def __init__(self, films, shape, npad, T, eigp, hot_of, eig_of):
+        self.films, self.shape, self.npad = films, shape, npad
+        self.T, self.eigp, self.hot_of, self.eig_of = T, eigp, hot_of, eig_of
+
+    def ops(self, C, alpha, labp):
+        from . import elfilm as EF
+        if self.films is None or self.films.empty():
+            return None
+        nx, ny, nz = self.shape
+        nl = len(C) // 2
+        Tf = np.asarray(self.T, float).reshape(-1)
+
+        def at(lbl, vox):
+            t = Tf[vox]
+            ext = np.where(self.hot_of(lbl, t), lbl + nl, lbl)
+            Cl = C[ext]
+            return Cl, np.einsum("mij,j->mi", Cl, EF.MV) * self.eig_of(lbl, t)[:, None]
+        idx, Ce, be = self.films.materials(C, np.zeros((len(C), 6)), at=at)
+        if not len(idx):
+            return None
+        i, j, k = np.unravel_index(idx, (nx, ny, nz))
+        idp = (i * ny + j) * (nz + 2 * self.npad) + k + self.npad
+        el = np.asarray(labp).reshape(-1)[idp].astype(np.int64)
+        be = be - np.einsum("mij,j->mi", Ce, EF.MV) * self.eigp.reshape(-1)[idp][:, None]
+        return EF.FilmOps(labp.shape, idp, Ce, be, el, C, np.zeros((len(C), 6)))
+
+
+def _mechanics(labels, table, h, T, Tref, opts, log, progress, should_stop, tol, keep_fields, callback=None,
+               films=None):
     nx, ny, nz = labels.shape
     nlab = len(table)
     props = [t["props"] for t in table]
@@ -181,7 +226,29 @@ def _mechanics(labels, table, h, T, Tref, opts, log, progress, should_stop, tol,
     eigp = np.zeros(labp.shape)
     eigp[:, :, npad:npad + nz] = eig
     solid_E = np.array(E_ext)
-    sol = FA.FANS(labp, solid_E, np.array(nu_ext), None, 1e-4)
+    lf = None
+    if films is not None and not films.empty():
+        tg_a = np.array([np.inf if t is None else float(t) for t in tg])
+
+        def hot_of(lbl, t):
+            return t > tg_a[lbl]
+
+        def eig_of(lbl, t):
+            # the voxels' rule above, label by label: alpha2 where hot, alpha2 E_r / E for the path above Tg where cold
+            out = np.empty(len(lbl))
+            for i in np.unique(lbl):
+                m = lbl == i
+                if tg[i] is not None:
+                    a2 = float(props[i]["alpha2"])
+                    hot = t[m] > float(tg[i])
+                    out[m] = np.where(hot, thermal_strain(t[m], Tref, a1[i], a2, float(tg[i])),
+                                      thermal_strain(t[m], Tref, a1[i], a2 * float(props[i]["E_r"]) / max(E[i], 1e-30),
+                                                     float(tg[i])))
+                else:
+                    out[m] = thermal_strain(t[m], Tref, a1[i])
+            return out
+        lf = _LayerFilms(films, labels.shape, npad, T, eigp, hot_of, eig_of)
+    sol = FA.FANS(labp, solid_E, np.array(nu_ext), None, 1e-4, films=lf)
     # a unit equi-biaxial in-plane strain (stiffness per layer) and the held
     # film's thermal stress
     progress("stiffness", 0.2)
@@ -189,7 +256,9 @@ def _mechanics(labels, table, h, T, Tref, opts, log, progress, should_stop, tol,
     cb2 = (lambda it, res: callback("Thermal stress of the held film", it, res, tol)) if callback else None
     _, st1, sb = sol.solve(np.array([1.0, 1.0, 0, 0, 0, 0]), 0.0, tol, 20000, cb1, should_stop, keep_stress=True)
     progress("thermal stress", 0.5)
-    _, st2, sT = sol.solve(np.zeros(6), 0.0, tol, 20000, cb2, should_stop, keep_stress=True, eig=eigp)
+    # dT = 1 carries the film elements' eigenstresses (the labels have no alpha here: their strain is eig)
+    _, st2, sT = sol.solve(np.zeros(6), 1.0 if lf is not None else 0.0, tol, 20000, cb2, should_stop, keep_stress=True,
+                           eig=eigp)
     del sol
     sb = sb[:, :, :, npad:npad + nz] * 1e9                     # Pa per unit strain
     sT = sT[:, :, :, npad:npad + nz] * 1e9                     # Pa

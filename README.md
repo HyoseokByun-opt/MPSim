@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.17.2-0b62c4" alt="version 5.17.2">
+  <img src="https://img.shields.io/badge/version-5.17.3-0b62c4" alt="version 5.17.3">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
@@ -189,7 +189,7 @@ The main capabilities are listed below.
   the faces they share and reads stiff from above (before, a run of the CTE alone kept the coarser grid): AlN spheres
   40 vol% in epoxy E 15.4 / 10.8 / 9.7 GPa at 10 / 20 / 33 voxels a diameter against the FEM's 8.7. In dense packings the
   voxels stay two to three times too stiff at 20-30 voxels (alumina spheres 60 vol% 65 / 55 GPa against 27); take the
-  FEM for dense, high-contrast fillers.
+  FEM for dense, high-contrast fillers (from 5.17.3 the voxel elasticity carries resin films, below).
 - **The voxel finite volume against NASA PuMA (5.17.2).** On the same nine structures (random spheres and polyhedra,
   touching and apart, 10 to 40 voxels a diameter) the finite volume gives PuMA's own finite-volume conductivity to
   3e-12, 58 times faster at 160^3. Particles 3 % apart, where PuMA's plain voxels converge at 100 voxels a diameter
@@ -199,6 +199,21 @@ The main capabilities are listed below.
   finite volume with its films; up to 5.17.1 the fallback went without them (a turned square lattice of touching
   alumina spheres: 3.95 W/mK against 1.65). A contact whose spot is wider than the voxel faces of its patch can carry is
   marked in the log (-20 % for a spot 3.3 voxels across its radius against a neck resolved by PuMA).
+- **Resin films in the voxel elasticity (5.17.3).** FANS separates touching particles by the FEM's resin film, max(t0,
+  gap): every element of a particle that shares a node with an element of another particle becomes a laminate of its
+  own material and half the film, layers normal to the film (Backus averaging, the thermal stresses included). The
+  thermal expansion, the state above Tg, the moisture swelling, the mechanical test and the warpage of a film (each
+  layer at the temperature of its voxel) use the same elements. At 10 / 20 / 30 voxels a diameter, against the FEM on the
+  same particles: AlN spheres 40 vol% in epoxy E 10.9 / 9.7 / 9.2 GPa (FEM 8.7; up to 5.17.2 15.4 / 10.8 / 9.8) and
+  alpha 28.9 / 29.5 / 29.9 ppm/K (FEM 30.8); alumina spheres 60 vol% 31.2 / 30.5 / 29.8 GPa (FEM 26.7-27.0; 88 / 65 /
+  55); irregular polyhedra 55 vol% 21.4 / 25.0 / 24.3 (FEM 20.2-20.5; 96 / 64 / 50). A film slanted to the grid is a
+  staircase of trilinear elements, which does not shear along it as freely as the film (turned filler plates +21 to
+  +240 % in shear along the film, aligned plates exact), so the voxels stay 10-25 % stiffer where stiff particles touch
+  in a glassy resin and far stiffer in a soft one - AlN in silicone 1.5 times the FEM's E at 20 voxels a diameter
+  (3.0 times up to 5.17.2) - where the CTE's check says to take the FEM. Resin voxels taking the film as well, composite
+  voxels and wider bands were tried and read stiffer. On the FEM each film now expands with its resin (the opening
+  alpha (1 + nu) / (1 - nu) per width of a layer held in its plane), which raises alpha of dense packings by 3-5 %
+  (alumina spheres 60 vol% 16.5 -> 17.1 ppm/K, polyhedra 19.8 -> 20.6).
 - **Large grids without paging (5.17.0).** The finite volume and FANS keep as little as they can: a face's conductance is
   read from a table by the labels of its voxels, the stiffness acts in the modes of the voxel element (250 operations a
   voxel instead of 1,150), and the preconditioner works in single precision, which steers the iterations and not the
@@ -253,7 +268,8 @@ The main capabilities are listed below.
   periodic voxel finite elements of NASA PuMA solved with an FFT preconditioner whose iteration count does not grow with
   the grid (seven load cases on 96³ voxels in 49 s, 11 times faster than MINRES on the same discretisation; on an NVIDIA
   GPU through AMReX and cuFFT), or on the fitted mesh (the default from 5.13.0 to 5.14.0: within −7 to +5 % of Smith's
-  measured moduli of glass-filled epoxy, where voxel elements of the same grid are 15 to 35 % high), optionally above
+  measured moduli of glass-filled epoxy, where voxel elements of the same grid are 6 to 20 % high with the resin films
+  of 5.17.3 and were 15 to 35 % high before), optionally above
   the glass transition. A mechanical test in tension or compression, controlled by displacement, strain, force or pressure on a
   specimen of given length and area, with free or confined sides, gives the force-displacement line, the apparent
   modulus and Poisson's ratio, the stress and strain fields in the RVE and the load at which the matrix reaches its
@@ -473,9 +489,16 @@ stress concentrates in the fine filler and where particles touch: the mean von M
 (99th percentile 12 MPa), 12 MPa in the 15 µm silica (50 MPa) and 23 MPa in the 3 µm silica (85 MPa). These local
 stresses indicate where filler-matrix debonding is likely to start during temperature cycling.
 
-Properties above the glass transition are not reported in this example: in the rubbery state the particles that touch
-on the voxel grid form a rigid skeleton that the real compound, with resin films between the particles, does not have.
-The same run gives α2 of 7.7–11.5 ppm/K, below α1, and a hot modulus of 3.1–3.8 GPa (user guide, section 14.5).
+These values are those of the voxel elasticity up to 5.17.2, which joined touching particles through the voxel faces they
+share. From 5.17.3 it carries the resin films between them (user guide, section 12.2): the preset *MUF · from flow to the
+cured part* (another shear-flow realisation of the same compound) reads α 18.9 / 17.2 / 18.6 ppm/K and E 13.7 / 14.1 /
+13.8 GPa along x / y / z - the joined contacts held α 7-12 % low and E 8-11 % high.
+
+Properties above the glass transition are not reported in this example: in the rubbery state the particles that touched
+on the voxel grid formed a rigid skeleton that the real compound, with resin films between the particles, does not have
+(α2 of 7.7–11.5 ppm/K, below α1, and a hot modulus of 3.1–3.8 GPa up to 5.17.2). The films of 5.17.3 remove the skeleton,
+but the voxel laminate still reads a rubbery compound stiff (an EMC: α2 −8 %, hot modulus +45 % against the FEM); the
+tetrahedral FEM gives the values above Tg (user guide, section 14.5).
 
 ### Permittivity and dielectric loss
 
@@ -614,19 +637,19 @@ Spheres of 4 µm (35 vol%) with spheres of 0.8 µm (15 vol%), k 100 : 1:
   [doi:10.6028/jres.080A.008](https://doi.org/10.6028/jres.080A.008)) measured an epoxy (3.01 GPa, ν 0.394) filled with
   silane-coated glass spheres of 1 to 30 µm (76 GPa, ν 0.23) in tension. The same compounds, 48³ grid:
 
-  | Volume fraction | Measured E | FEM | Voxel elements | Voxel elements, 144³ |
+  | Volume fraction | Measured E | FEM | Voxel elements (resin films, 5.17.3) | Faces joined, 48³ / 144³ (up to 5.17.2) |
   |---|---|---|---|---|
-  | 0.2251 | 5.08 GPa | **5.12** (+0.7 %) | 5.82 (+15 %) | 5.22 |
-  | 0.3025 | 6.01 | **6.32** (+5.1 %) | 7.62 (+27 %) | 6.52 |
-  | 0.3960 | 7.94 | **8.15** (+2.6 %) | 10.68 (+35 %) | 8.61 |
-  | 0.4960 | 12.09 | **11.22** (−7.2 %) | 16.16 (+34 %) | 12.13 |
+  | 0.2251 | 5.08 GPa | **5.12** (+0.7 %) | 5.66 (+11 %) | 5.82 (+15 %) / 5.22 |
+  | 0.3025 | 6.01 | **6.32** (+5.1 %) | 7.14 (+19 %) | 7.62 (+27 %) / 6.52 |
+  | 0.3960 | 7.94 | **8.15** (+2.6 %) | 9.52 (+20 %) | 10.68 (+35 %) / 8.61 |
+  | 0.4960 | 12.09 | **11.22** (−7.2 %) | 12.85 (+6.3 %) | 16.16 (+34 %) / 12.13 |
 
   Spheres wetted by their resin meet at points with resin around them - the structure the FEM solves.
 
   **Bonded contacts (5.10.0).** Particles that were sintered or pressed together are joined over an area. *Solver settings →
   Bonded contacts: neck radius / particle radius* joins two particles where their surfaces come close: a neck of that radius
   where they touch, smaller where a gap is left, as material of the particles (conduction and elasticity, lattice and graded
-  mesh). AlSiC with 63 vol% SiC and a measured 8.21 ppm/K (Guo et al., the baseplate preset): 9.23 / 9.15 / 8.86 / 8.20 ppm/K
+  mesh). AlSiC with 63 vol% SiC and a measured 8.21 ppm/K (Guo et al., the baseplate preset): 9.28 / 9.19 / 8.89 / 8.22 ppm/K
   for a neck of 0 / 0.3 / 0.45 / 0.6, inside the Hashin–Shtrikman range of 8.05 (SiC a connected skeleton) to 9.51. The neck
   is fitted to one measurement and then predicts the material's other properties, as an interface resistance is.
 
@@ -691,7 +714,8 @@ Three presets show the coupled analyses of version 5.6.0; each was run as loaded
 A 300 µm moulded underfill (8 µm silica, 50 vol%, in epoxy) on a 300 µm Si die, stress-free at the cure temperature of
 175 °C, in operation with the die side at 125 °C and the top at 95 °C. The heat flowing through the film sets the
 temperature of every voxel, the thermal strain of every voxel follows from it, and laminate theory releases the film
-bonded to the die (70 × 70 × 375 voxels of 0.8 µm, 168 s).
+bonded to the die (70 × 70 × 375 voxels of 0.8 µm, 78 s; recomputed with 5.17.3, where the voxel elasticity
+carries the resin films between touching particles).
 
 <p align="center">
   <img src="docs/images/warpage_fields.png" alt="Temperature and largest principal stress in the film on its faces" width="72%">
@@ -702,12 +726,12 @@ bonded to the die (70 × 70 × 375 voxels of 0.8 µm, 168 s).
 
 | Quantity | Value |
 |---|---|
-| Warpage over 10 mm (κ) | −12.89 µm (−1.03 1/m), edges up |
-| The same film at its uniform mean temperature | −11.97 µm: the gradient adds −0.92 µm |
-| Heat through the film, k_z | 51.4 kW/m², 0.514 W/m·K |
-| Epoxy: largest principal / peeling stress (99.9 %) | 27.2 / 25.9 MPa |
-| Silica: von Mises (99.9 %) | 160 MPa |
-| Die: top / bottom face | −36.9 / +26.5 MPa |
+| Warpage over 10 mm (κ) | −15.38 µm (−1.23 1/m), edges up |
+| The same film at its uniform mean temperature | −14.31 µm: the gradient adds −1.07 µm |
+| Heat through the film, k_z | 50.3 kW/m², 0.503 W/m·K |
+| Epoxy: largest principal / peeling stress (99.9 %) | 25.7 / 23.9 MPa |
+| Silica: von Mises (99.9 %) | 87 MPa |
+| Die: top / bottom face | −43.9 / +31.8 MPa |
 
 Checks: a free film with a linear temperature bends without stress (κ −149.97 against αΔT/t = −150 1/m); a film on a
 substrate bends as Timoshenko's bimetal (−20.002 against −19.994 1/m); a film held flat and cooled through its Tg carries
@@ -799,7 +823,7 @@ in epoxy", about 8 min for the study with the thermal conductivity on the tetrah
 
 ## Verification
 
-`5_SELF_TEST.bat` solves **158 problems with known solutions** (96 in the quick set) and compares the results with the
+`5_SELF_TEST.bat` solves **160 problems with known solutions** (98 in the quick set) and compares the results with the
 reference values. A selection:
 
 | Check | Reference | Result |
@@ -824,6 +848,9 @@ reference values. A selection:
 | Sensitivity analysis of y = 2x₁ + 4(x₂ − 0.5)² + 6x₁x₃ with a dummy x₄ (40 runs, 25 measures) | x₁ first, the dummy last with S_T 0; x₁ × x₃ the interaction | order x₁, x₃, x₂, x₄; S_T 0.737 / 0.028 / 0.314 / 0.0; x₁ × x₃ by 4 of 5 measures |
 | Results drawn on the finite-element mesh (365,000 tetrahedra) | the six RVE faces covered exactly; the potential 0 and 1 on the faces, also across the periodic boundary | 100.05 % covered; 0.981 and −0.011 |
 | FANS elasticity against PuMA (corrected) | same discretisation | 3.5e-9 |
+| Resin films in FANS: film elements of resin fraction 1, slanted, plain and B-bar elements | the same voxels drawn as resin | 5e-8 |
+| Resin films in the warpage solve, through Tg, free and on a substrate | the same voxels drawn as resin | 6e-8 |
+| Films' own thermal strain on the FEM: two slabs with 50 nm films | α_p + 2 w α_m (1 + ν)/(1 − ν)/L | 3e-6 |
 | Dilute rigid sphere in a viscous liquid | Einstein [η] = 2.5 | within 15 % (voxelised sphere) |
 | Particle dynamics, frictionless spheres at 50 vol% | Krieger–Dougherty with random close packing, 11.4 | 12.6 (200 spheres, strain 2) |
 | Particle dynamics of cubes (rigid multi-sphere particles) | dissipated power = shear stress × rate | within 0.1 % |
@@ -876,9 +903,9 @@ reference values. A selection:
 
 | Preset | Quantity | Ref. | Measured | MPSim |
 |---|---|---|---|---|
-| Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy | Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% | [1] | 5.08 / 6.01 / 7.94 / 12.09 GPa | FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.83 / 7.62 / 10.68 / 16.16 (+14.7 %, +26.7 %, +34.6 %, +33.7 %); 48³ |
+| Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy | Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% | [1] | 5.08 / 6.01 / 7.94 / 12.09 GPa | FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.66 / 7.14 / 9.52 / 12.85 (+11.4 %, +18.7 %, +19.9 %, +6.3 %); 48³ |
 | Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%) | Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% | [2] | 7.4 / 31.9 / 145.0 | friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9 |
-| Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 194), 8.85 ppm/K (+8 %, voxel elements); FEM 9.23 ppm/K (+12 %) |
+| Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 194), FEM 9.28 ppm/K (+13 %); up to 5.17.2 the voxel elements, faces joined, 8.85 ppm/K |
 | mmWave substrate · PTFE + fused silica 60 wt% | Permittivity of PTFE with 60 wt% silica | [5] | Dk 2.9 | Dk 3.02 (+4.3 %) |
 | Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset) |
 
@@ -889,7 +916,7 @@ Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the 
 | Preset | Quantity | Ref. | Measured | MPSim |
 |---|---|---|---|---|
 | Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement) | Conductivity of Cu + diamond 50 vol% | [4] | 640 W/m·K | the paper's interface conductance 36–56 MW/m²K gives 767–794 W/m·K (+20 to +24 %); 10.6 MW/m²K reproduces the measurement (640) |
-| FEM · AlSiC, SiC 63 vol%: bonded contacts fitted to the measured expansion | Expansion of AlSiC with bonded contacts between the SiC | [3] | 8.21 ppm/K | 9.23 / 9.15 / 8.86 / 8.20 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: a neck of 0.6 reproduces the measurement |
+| FEM · AlSiC, SiC 63 vol%: bonded contacts fitted to the measured expansion | Expansion of AlSiC with bonded contacts between the SiC | [3] | 8.21 ppm/K | 9.28 / 9.19 / 8.89 / 8.22 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: a neck of 0.6 reproduces the measurement |
 
 *Published and exact solutions* (the presets with one particle per box are one cell of a periodic array: Domain → Periodic array)
 

@@ -24,7 +24,15 @@ Reductions: interfaces are bonded (no debonding, no sliding - a cured compound a
 tetrahedra are stiffer than quadratic ones in bending and lock for a nearly incompressible material: on the lattice
 mesh a matrix of nu 0.49 (silicone) converges from above as nu 0.35 does - one sphere of 10 vol%, C44 1.296 / 1.259
 MPa at 16^3 / 48^3 against 1.262 for the voxel elements at 96^3 (5.13.0) - beyond 0.49 use the voxel solver with
-B-bar elements; the film has no thermal strain of its own.
+B-bar elements.
+
+The film's thermal strain (5.17.3): a half-film of width w / 2, held at its faces by particles much stiffer than it,
+opens by (w / 2) beta_m dT / (lambda + 2 mu) along its normal at zero traction (beta_m = (3 lambda + 2 mu) alpha_m of
+the matrix; the opening alpha_m (1 + nu) / (1 - nu) dT per width of a layer constrained in its plane), so its spring
+carries the eigen-load A beta_m dT that pushes its two vertices apart (A the half-film's area, spring_a / 2). The
+film's volume is not in the mesh, its Poisson coupling to the faces' in-plane strain (a term of the same order,
+lambda / (lambda + 2 mu) of the in-plane strain per width) is left out, as in its stiffness. Two cuboid slabs with
+films of 50 nm between them (selftest): alpha_zz = alpha_p + 2 w alpha_m (1 + nu) / (1 - nu) / L to 3e-6.
 """
 from __future__ import annotations
 
@@ -126,6 +134,27 @@ def _springs(sp, sw, sn, Mn, Mt, indptr, indices, data):
                 data[pbb, i, j] += kij
                 data[pab, i, j] -= kij
                 data[pba, i, j] -= kij
+
+
+@njit(cache=True)
+def _film_eigen(sp, sa, sn, beta, F):
+    """The films' thermal strain as a load on the dT column of F (nv, 3, 7): each spring is half a film, the even
+    ones from the particle on the edge's first side to the film's vertex, the odd ones from the particle on its second
+    side; the normal points from the first side to the second (tetfem._tri_film), so a film that expands pushes the
+    film's vertex along +n from the first particle and along -n from the second, with the force A beta_m."""
+    for q in range(sp.shape[0]):
+        nx, ny, nz = sn[q, 0], sn[q, 1], sn[q, 2]
+        nr = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nr <= 0.0 or sa[q] <= 0.0:
+            continue
+        f = 0.5 * sa[q] * beta * (1.0 if q % 2 == 0 else -1.0) / nr
+        a, b = sp[q, 0], sp[q, 1]
+        F[b, 0, 6] += f * nx
+        F[b, 1, 6] += f * ny
+        F[b, 2, 6] += f * nz
+        F[a, 0, 6] -= f * nx
+        F[a, 1, 6] -= f * ny
+        F[a, 2, 6] -= f * nz
 
 
 @njit(cache=True)
@@ -326,6 +355,11 @@ def assemble(mesh, E, nu, alpha, void_ratio=1e-4, links=None):
         if sn is None:
             raise ValueError("this mesh carries no film normals")
         _springs(sp, mesh["spring_w"], sn, float(lam[0] + 2 * mu[0]), float(mu[0]), indptr, indices, data)
+        # the film's own thermal strain (5.17.3; up to 5.17.2 the films had none): a load A beta_m per half-film
+        sa_ = mesh.get("spring_a")
+        if sa_ is not None and len(sa_) == len(sp) and bt[0] != 0.0:
+            _film_eigen(np.asarray(sp, np.int64), np.asarray(sa_, float), np.ascontiguousarray(sn, float),
+                        float(bt[0]), F)
     if links is not None and len(links[0]):
         va, vb, kn, kt, nvec, la, lb = links
         pts = np.asarray(mesh["points"], float)

@@ -224,11 +224,15 @@ class FANS:
     E, nu, alpha: per label (alpha in 1/K). Phases with E <= 0 (pores) get
     void_ratio times the smallest positive modulus."""
 
-    def __init__(self, labels, E, nu, alpha=None, void_ratio=1e-4, workers=-1, lam_mu=None, bbar=False, worker=None):
+    def __init__(self, labels, E, nu, alpha=None, void_ratio=1e-4, workers=-1, lam_mu=None, bbar=False, worker=None,
+                 films=None):
         """lam_mu: (lambda, mu) per label in place of E and nu (the viscous
         problem: mu the shear viscosity, lambda a large bulk penalty); bbar:
         B-bar elements (see element). worker: None (Auto), True or False - the
-        solves on the AMReX worker on the GPU (_fans_worker)."""
+        solves on the AMReX worker on the GPU (_fans_worker). films: the resin
+        films between touching particles (elfilm.Films, 5.17.3) - the elements
+        that carry one take a laminate of their own; those solves run on the
+        CPU (the GPU worker has no such elements)."""
         if lam_mu is not None:
             lam, mu = (np.asarray(a, float).copy() for a in lam_mu)
             E = mu * (3 * lam + 2 * mu) / (lam + mu)
@@ -273,7 +277,12 @@ class FANS:
         # threads own x-slices; slices of one class share no node
         jj, kk = np.arange(self.shape[1]), np.arange(self.shape[2])
         self.passes = [(a, jj, kk) for a in _classes(self.shape[0])]
-        self.worker = _fans_worker(self.lab.size, worker)
+        # the elements that carry a resin film (elfilm.py): their correction of the operator, the loads and the stresses
+        self.films = films.ops(self.C, self.alpha, self.lab) if films is not None else None
+        if self.films is not None:
+            self.films.bbar = self.bbar
+            self.uniform = False
+        self.worker = _fans_worker(self.lab.size, worker) if self.films is None else None
         self.device = "cpu"
         self.worker_note = ""
 
@@ -286,16 +295,24 @@ class FANS:
                 return (f"on the GPU ({AF.gpu_name()}): {n:,} voxels, about {n * AF.FANS_BYTES_PER_VOXEL / 1e9:.1f} GB of "
                         "its memory")
             why = AF.fans_gpu_note() if n >= FANS_WORKER_MIN else ""
+            if self.films is not None and n >= FANS_WORKER_MIN and AF.fans_on_gpu():
+                why = "its solver has no film elements"
         except Exception:                                               # noqa: BLE001
             why = ""
         nt = self.workers if self.workers and self.workers > 0 else numba.get_num_threads()
-        return (f"on the CPU, {nt} threads: {n:,} voxels, about {n * FC.BYTES_PER_VOXEL / 1e9:.1f} GB"
+        fm = self.films
+        return (f"on the CPU, {nt} threads: {n:,} voxels, about {(n * FC.BYTES_PER_VOXEL + (fm.nbytes if fm else 0)) / 1e9:.1f} GB"
+                + (f", {fm.n:,} elements with a resin film ({100.0 * fm.n / n:.1f} %)" if fm is not None else "")
                 + (f" (not on the GPU: {why})" if why else ""))
 
     # ------------------------------------------------------------------
     def K(self, u):
         """K u of a nodal field (3, nx, ny, nz)."""
-        return FC.apply(np.ascontiguousarray(u), self.lab, self.modes)
+        u = np.ascontiguousarray(u)
+        q = FC.apply(u, self.lab, self.modes)
+        if self.films is not None:
+            self.films.apply_add(u, q[0], q[1], q[2])
+        return q
 
     def P(self, r):
         """The preconditioner K0^-1 r."""
@@ -324,6 +341,8 @@ class FANS:
             self.force_scale += float(np.abs(gmat).max()) * float(np.abs(ef).max()) if ef.size else 0.0
             for ii, jj, kk in self.passes:
                 _force_pass_eig(b, self.lab, gmat, ef, ii, jj, kk)
+        if self.films is not None:
+            self.force_scale += self.films.rhs_add(b, E_voigt, dT, eig)
         return b
 
     def solve(self, E_voigt, dT=0.0, tol=1e-5, maxiter=5000, callback=None, should_stop=None,
@@ -363,9 +382,11 @@ class FANS:
         # forces that cancel to round-off (a uniform material: no fluctuation) are no load
         floor = 16.0 * float(np.finfo(T).eps) * self.force_scale * math.sqrt(3.0 * self.lab.size)
         x, it, res, bn = FC.solve(self.lab, self.modes, pre, b, tol, maxiter, callback, should_stop, x0,
-                                  bn_floor=floor)
+                                  bn_floor=floor, extra=self.films)
         sbar, stress, self.last_strain = FC.stress(x, self.lab, self.C, self.alpha * dT, np.asarray(E_voigt, float),
                                                    eig, keep_stress, keep_strain, T)
+        if self.films is not None:
+            sbar = sbar + self.films.stress_add(x, E_voigt, dT, eig, stress) / self.lab.size
         self.last_disp = x if keep_disp else None
         info = {"iterations": it, "residual": float(res), "converged": bool(bn == 0 or res < tol),
                 "seconds": time.time() - t0}
@@ -396,14 +417,15 @@ class FANS:
 
 def homogenize(labels, E, nu, alpha, tol=1e-5, maxiter=5000, void_ratio=1e-4, workers=-1,
                progress=None, should_stop=None, keep_thermal_stress=False, loads=None, stress_bc="th",
-               C_known=None, bbar=False, log=None):
+               C_known=None, bbar=False, log=None, films=None):
     """C* (6 x 6), alpha* (6) and, on request, the thermal stress field for
     dT = 1 K (stress_bc "th": the RVE held at its size, "free": free to
     expand by alpha* dT, one more solve). progress(load, it, res) is called
     on the way. loads: subset of ("xx","yy","zz","yz","xz","xy","th").
     C_known: the stiffness of the same RVE and moduli from an earlier solve,
-    so an eigenstrain (another alpha) needs the "th" load only."""
-    sol = FANS(labels, E, nu, alpha, void_ratio, workers, bbar=bbar)
+    so an eigenstrain (another alpha) needs the "th" load only. films: the
+    resin films between touching particles (elfilm.Films, 5.17.3)."""
+    sol = FANS(labels, E, nu, alpha, void_ratio, workers, bbar=bbar, films=films)
     if log is not None:
         log(f"    FANS {sol.where()}")
     names = ["xx", "yy", "zz", "yz", "xz", "xy"]

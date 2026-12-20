@@ -682,6 +682,20 @@ def _prepare(job, base, unknowns, out_dir, limits, log, should_stop):
                                                aid=(aniso or {}).get("aid"), log=log if i == 0 else None)
                 except Exception as e:                                   # noqa: BLE001
                     log(f"   sample {i+1}: !! the sub-voxel bridges could not be drawn ({type(e).__name__}: {e})")
+        # the voxel elasticity as the run solves it (5.17.3): the resin films between touching particles in its
+        # elements (pipeline.voxel_elastic_films, the default)
+        el_films = None
+        if (tet is None and solver_ == "elastic" and PL.elastic_films_wanted(spec)
+                and len((ginfo.get("particles") or {}).get("codes", []))):
+            try:
+                own_e = PL.full_owner(plan["N"], int(plan["Nz"]) if film else None, plan["h_um"], ginfo, gen_phases)
+                if tuple(own_e.shape) == tuple(labels.shape):
+                    el_films = PL.voxel_elastic_films(spec, ginfo, gen_phases, labels, own_e, plan["h_um"],
+                                                      log if i == 0 else (lambda *a, **k: None))
+                del own_e
+            except Exception as e:                                       # noqa: BLE001
+                log(f"   sample {i+1}: !! the resin films of the elasticity could not be drawn ({type(e).__name__}: "
+                    f"{e}); touching particles are joined, as a run would")
         del kept
         log(f"   sample {i+1} ({m.get('label') or 'measurement ' + str(i + 1)}): grid {plan['N']}³, voxel "
             f"{plan['h_um']:.4g} µm, " + ", ".join(f"{t['name']} {100 * v:.1f}%" for t, v in zip(spec["labels"], vf))
@@ -690,7 +704,7 @@ def _prepare(job, base, unknowns, out_dir, limits, log, should_stop):
                         "lab_path": None, "cmask": cmask, "cm_path": None, "area_ratio": area_ratio,
                         "vf": vf.tolist(), "film": film, "theory_ok": _theory_k(spec) is not None, "tet": tet,
                         "films": films, "aniso": aniso, "aniso_path": None, "gas_factor": gas_factor,
-                        "bridges": bridges, "labc_path": None, "film_rn": film_rn,
+                        "bridges": bridges, "labc_path": None, "film_rn": film_rn, "el_films": el_films,
                         "ginfo": ginfo if aniso is not None else None,
                         "gen_phases": gen_phases if aniso is not None else None})
     return samples
@@ -930,7 +944,7 @@ def _elastic_value(sample, theta_form, tol, should_stop, log=None):
         r = TE.homogenize(tt["mesh"], E, nu, al, tol=tol, should_stop=should_stop,
                           links=ef(E, nu) if ef is not None else None)
     else:
-        r = FA.homogenize(sample["labels"], E, nu, al, tol=tol, should_stop=should_stop)
+        r = FA.homogenize(sample["labels"], E, nu, al, tol=tol, should_stop=should_stop, films=sample.get("el_films"))
     d = m.get("direction") or "iso"
     if m["property"] == "E":
         c = EL.engineering_constants(np.asarray(r["C"], float))

@@ -413,11 +413,13 @@ class Preconditioner:
         return z
 
 
-def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=None, bn_floor=0.0):
+def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=None, bn_floor=0.0, extra=None):
     """The displacement fluctuation x (float64) of the nodal forces b (three components in a list, emptied here), by
     preconditioned conjugate gradients: (x, iterations, relative residual, |b|). bn_floor: a load no larger is the
     round-off of forces that cancel (a uniform material) - x = 0, |b| reported as 0; up to 5.17.1 such a load ran the
-    whole maxiter on noise (a resin box compressed step by step took hours)."""
+    whole maxiter on noise (a resin box compressed step by step took hours). extra: the elements with a material of
+    their own beyond the labels' (elfilm.FilmOps, 5.17.3) - extra.apply_add(u, q0, q1, q2) adds their K u to q and
+    returns u . (their K u)."""
     shape = labels.shape
     n0 = shape[0]
     T = b[0].dtype
@@ -435,6 +437,8 @@ def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=N
         if x0 is not None and np.shape(x0) == x.shape:
             x[...] = x0
             _apply(x, labels, P, b[0], b[1], b[2], nch, a1)
+            if extra is not None:
+                extra.apply_add(x, b[0], b[1], b[2])
             _load_residual(r, b[0], b[1], b[2], -1.0, a1)
         b.clear()
         z = pre(r)
@@ -446,6 +450,8 @@ def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=N
         for it in range(1, maxiter + 1):
             _apply(p, labels, P, z[0], z[1], z[2], nch, a1)             # q = K p in z's memory
             pq = float(a1.sum())
+            if extra is not None:
+                pq += extra.apply_add(p, z[0], z[1], z[2])
             if not pq > 0:
                 break
             _axpy2(x, r, p, z[0], z[1], z[2], rz / pq, a1)

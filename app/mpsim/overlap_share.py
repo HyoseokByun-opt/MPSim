@@ -201,13 +201,14 @@ def auto_rule(spec, plan):
         # (5.16.0: the voxel conduction solvers separate them by resin films too - films.py, tet_overlap "separate")
         o_ = spec.get("options") or {}
         sep = o_.get("tet_overlap", "separate") != "merged"
-        el_vox = bool(an & {"cte", "thermomech"}) and o_.get("elastic_method", "fans") != "tet"
+        # (5.17.3: the voxel elasticity - FANS, the CTE's and the warpage's - carries the films too; PuMA's FE does not)
+        el_vox = "cte" in an and o_.get("elastic_method", "fans") == "puma"
         if sep:
             how = ("each pair moved apart by its overlap and separated by the thinnest resin film, on the tetrahedral "
-                   "FEM and on the voxel conduction solvers (a film on every voxel face the two share; between "
-                   "conductive fillers the contact spot conducts beside it)")
+                   "FEM and on the voxel solvers (a film on every voxel face the two share; between conductive "
+                   "fillers the contact spot conducts beside it)")
             if el_vox:
-                how += "; the voxel elasticity solver joins them through those faces"
+                how += "; PuMA's voxel elasticity joins them through those faces"
         else:
             how = "joined through the voxel faces the two share on the voxel solvers"
         text = (f"no overlap where the loading packs; a packing that stops within {gp:g} % of its size is drawn at "
