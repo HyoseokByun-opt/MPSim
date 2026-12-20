@@ -296,6 +296,17 @@ def size_report(spec_phases, gen_phases, ginfo, n_input=100000):
                                              gp.get("size_basis") or "shape", n=n_input, poly_meta=meta if ids else None,
                                              ids=ids)
         inp = SH.particle_dims(shape, c_in, P_in, meta_in)
+        # the input by volume from draws weighted by volume (geometry.volume_tilted, 5.17.1): its tail of few large
+        # particles as well sampled as its body
+        tilt = G.volume_tilted(gp.get("dist") or {})
+        inv, wv = None, None
+        if tilt is not None:
+            c_v, P_v, meta_v, s_v = SH.draw_sample(shape, gp["size_um"], tilt[0], gp.get("dists"),
+                                                   gp.get("size_basis") or "shape", n=n_input, seed=20261216,
+                                                   poly_meta=meta if ids else None, ids=ids, return_scale=True)
+            inv = SH.particle_dims(shape, c_v, P_v, meta_v)
+            kb = np.clip(np.searchsorted(tilt[1], s_v, side="right") - 1, 0, len(tilt[2]) - 1)
+            wv = np.asarray(inv["volume"], float) * tilt[2][kb]
         dims = [(k, lab, u) for k, lab, u in SH.DIMENSIONS.get(shape, [("d", "Size d", "um")]) if k in real]
         dims.append(("eqd", QTY_LABEL["eqd"][0], "um"))
         sp = spec_phases[i] if i < len(spec_phases) else {}
@@ -316,9 +327,15 @@ def size_report(spec_phases, gen_phases, ginfo, n_input=100000):
                 edges = np.array([lo * 0.999 - 1e-12, hi * 1.001 + 1e-12])
             rn, rv, rcn, rcv = _hist(xr, real["volume"], edges)
             in_, iv, icn, icv = _hist(xi, inp["volume"], edges)
+            st_in = size_stats(xi, inp["volume"])
+            if inv is not None:
+                xv = np.clip(inv[key], edges[0], edges[-1])
+                _, iv, _, icv = _hist(xv, wv, edges)
+                stv = size_stats(inv[key], wv)
+                st_in.update({k: stv[k] for k in ("volume_mean", "d10v", "d50v", "d90v")})
             entry["dimensions"].append({
                 "key": key, "label": lab, "unit": unit,
-                "real": size_stats(xr, real["volume"]), "input": size_stats(xi, inp["volume"]),
+                "real": size_stats(xr, real["volume"]), "input": st_in,
                 "ks": _ks(xr, xi),
                 "bins": {"edges": edges.tolist(), "mid": np.sqrt(edges[1:] * edges[:-1]).tolist() if edges[0] > 0
                          else (0.5 * (edges[1:] + edges[:-1])).tolist(),

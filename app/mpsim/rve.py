@@ -44,11 +44,64 @@ from . import geometry as G
 # loadings, and Accurate (10 d) is the level for dense, high-contrast fillers;
 # three realisations of it give 2 x 1.9 % / sqrt 3 = 1.1 % at 50 vol%. Every
 # level builds one structure unless more are asked for (Realisations).
+#
+# res_film (5.17.2): the voxels across a particle where touching particles conduct through the resin films drawn on
+# the voxels (films_on_voxels). The films follow each face's own gap, but the thin resin beside a contact is drawn
+# by whole voxels, and the finite volume approaches the converged value from below. Measured (touching, t0 5 nm,
+# alumina in epoxy; k against the value the finite volume rises to and the FEM falls to, about 2.15 and 1.70 W/mK):
+#
+#   voxels a diameter     10      15      20      30      45
+#   spheres 60 vol%      -7 %    -5 %    -3 %    -2 %    -1.5 %
+#   polyhedra 55 vol%   -18 %   -12 %    -9 %    -6 %    -4 %
+#
+# (guide 5.5). The same particles 3 % of their size apart, where PuMA's plain voxels converge at 100 voxels a
+# diameter: polyhedra -12 / -4 / -2 % at 10 / 20 / 30, spheres within 2 %.
+# The voxel elasticity (FANS, PuMA FE) joins touching particles through the voxel faces they share, a bond that
+# shrinks with the grid and makes the packing stiffer from above (guide 12.2); the same grid serves it. AlN spheres
+# 40 vol% in epoxy (the tim_aln preset) against the FEM's films (E 8.7 GPa, alpha 30.7 ppm/K):
+#
+#   voxels a diameter     10      20      33      50
+#   E                    +77 %   +24 %   +12 %   +5 %
+#   alpha                -28 %   -11 %    -6 %   -3 %
+#
+# and in dense packings, where every particle has several contacts, slower: alumina spheres 60 vol% E +230 / +140 /
+# +105 %, irregular polyhedra 55 vol% +370 / +215 / +150 % at 10 / 20 / 30 (guide 12.2: take the FEM for those).
 QUALITY = {
-    "fast":     {"label": "Fast",     "res": 6,  "res_min": 4, "size": 4.0, "length": 1.5, "count": 20,  "seeds": 1, "vf_tol": 0.03},
-    "standard": {"label": "Standard", "res": 10, "res_min": 6, "size": 7.0, "length": 2.0, "count": 50,  "seeds": 1, "vf_tol": 0.02},
-    "accurate": {"label": "Accurate", "res": 14, "res_min": 8, "size": 10.0, "length": 2.5, "count": 100, "seeds": 1, "vf_tol": 0.01},
+    "fast":     {"label": "Fast",     "res": 6,  "res_min": 4, "res_film": 10, "size": 4.0, "length": 1.5, "count": 20,  "seeds": 1, "vf_tol": 0.03},
+    "standard": {"label": "Standard", "res": 10, "res_min": 6, "res_film": 20, "size": 7.0, "length": 2.0, "count": 50,  "seeds": 1, "vf_tol": 0.02},
+    "accurate": {"label": "Accurate", "res": 14, "res_min": 8, "res_film": 30, "size": 10.0, "length": 2.5, "count": 100, "seeds": 1, "vf_tol": 0.01},
 }
+
+# the properties that solve their touching particles with the films on the voxels (pipeline.voxel_films_wanted)
+FILM_PROPS = ("thermal", "electrical", "dielectric", "magnetic", "thermomech", "joule")
+
+
+def films_on_voxels(rve, props):
+    """Whether touching particles meet on the voxels in this run, where the grid decides their contact: particles
+    left touching (contacts "keep", the default) and separated by films on the FEM (tet_overlap "separate", the
+    default), with a conduction-type property solved on the voxels through resin films (pipeline.voxel_films) or the
+    elasticity solved on the voxels (FANS, PuMA FE), which joins them through the faces they share (5.17.2: the
+    planner's res_film; before, a run of the CTE alone kept the coarser grid of res and read E +77 % above the FEM
+    for AlN 40 vol% where the same run with the thermal conductivity read +24 %)."""
+    return bool(touch_props(rve, props))
+
+
+def touch_props(rve, props):
+    """The kinds of solve of films_on_voxels: a set of "films" (conduction through resin films) and "bonded" (the
+    voxel elasticity)."""
+    props = set(props or [])
+    out = set()
+    if rve.get("contacts", "keep") != "keep" or rve.get("tet_overlap", "separate") != "separate":
+        return out
+    if "thermal" in props and rve.get("thermal_method", "fv") != "tet":
+        out.add("films")
+    if props & {"electrical", "dielectric", "magnetic"} and rve.get("cond_method", "fv") != "tet":
+        out.add("films")
+    if props & {"thermomech", "joule"}:
+        out.add("films")
+    if props & {"cte", "elastic"} and rve.get("elastic_method", "fans") != "tet":
+        out.add("bonded")
+    return out
 
 # Safety ceilings on the grid, not physics: they exist so that a mistyped voxel
 # size cannot start a run that exhausts the machine. They are deliberately
@@ -172,11 +225,20 @@ def plan(phases, rve=None, props=None, limits=None):
     active = [p for p in phases if float(p["vf"]) > 0]
     feats = feature_stats(active)
     notes = []
+    touch = touch_props(rve, props)
+    films = bool(touch)
+
+    def res_of(f):
+        """The voxels a particle of this phase needs across: res_film where its contacts are resin films on the
+        voxels (particles that may touch: not a network, not a phase whose overlap is permitted)."""
+        if films and not f["network"] and not active[f["index"]].get("overlap"):
+            return q["res_film"]
+        return q["res"]
 
     # ---- recommended voxel size ------------------------------------------
     shell_vox = shell_voxels(props)
     if feats:
-        h_res = min(f["min_dim"] / q["res"] for f in feats)
+        h_res = min(f["min_dim"] / res_of(f) for f in feats)
         for f in feats:
             if f["shell"]:
                 h_res = min(h_res, f["shell"] / shell_vox)
@@ -328,12 +390,21 @@ def plan(phases, rve=None, props=None, limits=None):
     for f in feats:
         nm = f["name"]
         res_v = f["min_dim"] / h
+        r_t = res_of(f)
         checks.append({"id": f"res_{f['index']}", "group": "Resolution",
                        "label": f"{nm}: voxels across the smallest dimension",
-                       "value": res_v, "target": q["res"], "unit": "voxel",
-                       "status": ("pass" if res_v >= q["res"] - 1e-9 else
+                       "value": res_v, "target": r_t, "unit": "voxel",
+                       "status": ("pass" if res_v >= r_t - 1e-9 else
                                   "warn" if res_v >= q["res_min"] - 1e-9 else "fail"),
-                       "note": f"smallest dimension (P10) {f['min_dim']:.3g} µm / voxel {h:.3g} µm"})
+                       "note": f"smallest dimension (P10) {f['min_dim']:.3g} µm / voxel {h:.3g} µm"
+                               + (f" · touching particles conduct through resin films, which the voxels approach from "
+                                  f"below: about -3 % (spheres) and -9 % (polyhedra) at 20 voxels a diameter, -2 % and "
+                                  f"-6 % at 30 (guide 5.5)" if r_t != q["res"] and "films" in touch else "")
+                               + (f" · the voxel elasticity joins touching particles through the faces they share and "
+                                  f"reads stiff: E about +24 % and α -11 % at 20 voxels a diameter for AlN 40 vol% in "
+                                  f"epoxy, two to three times the FEM's E at 20-30 voxels in dense packings (alumina "
+                                  f"55-60 vol%); for dense, high-contrast fillers take the FEM (guide 12.2)"
+                                  if r_t != q["res"] and "bonded" in touch else "")})
         if f["shell"]:
             sv = f["shell"] / h
             checks.append({"id": f"shell_{f['index']}", "group": "Resolution",

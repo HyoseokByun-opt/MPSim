@@ -96,12 +96,14 @@ def laminate(Q, sT, h, z, substrate=None, support="free"):
 
 
 def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, log=None, progress=None,
-        should_stop=None, tol=1e-6, keep_fields=True, compare_uniform=True, callback=None):
+        should_stop=None, tol=1e-6, keep_fields=True, compare_uniform=True, callback=None, thermal=None):
     """labels: film labels (nx, ny, nz); table: label table (props E [GPa],
     nu, alpha [ppm/K], optional tg [C], E_r [GPa], alpha2 [ppm/K]); opts:
     T_ref, T_bottom, T_top (C), support ("free", "substrate", "held"),
     substrate {E, nu, alpha, thickness_um, name}, span_mm. k_vals,
-    rpair, cmask, rcpair: the thermal analysis's conduction inputs."""
+    rpair, cmask, rcpair: the thermal analysis's conduction inputs. thermal:
+    the heat flow's own inputs with the sub-voxel bridges (pipeline.bridged_inputs:
+    labels, vals, rpair, rcpair, axes) or None."""
     log = log or (lambda *a: None)
     progress = progress or (lambda *a: None)
     t0 = time.time()
@@ -110,8 +112,10 @@ def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, 
     Tref, Tb, Tt = float(opts["T_ref"]), float(opts["T_bottom"]), float(opts["T_top"])
     # 1. heat: the unit drop's field, scaled to the face temperatures
     progress("heat", 0.0)
-    r = CD.solve_film_z(labels, np.asarray(k_vals, float), rpair=rpair, cmask=cmask, rcpair=rcpair, tol=1e-8,
-                        should_stop=should_stop,
+    th = thermal or {"labels": labels, "vals": k_vals, "rpair": rpair, "rcpair": rcpair, "axes": None}
+    r = CD.solve_film_z(th["labels"], np.asarray(th["vals"], float), rpair=th["rpair"], cmask=cmask,
+                        rcpair=th["rcpair"], tol=1e-8, should_stop=should_stop, label_axes=th.get("axes") or None,
+                        links=th.get("edges"),
                         callback=(lambda it, res: callback("Heat flow through the film", it, res, 1e-8)) if callback else None)
     heat = {"iterations": int(r["iterations"]), "residual": float(r["residual"]), "converged": bool(r["converged"])}
     u = r["u"]

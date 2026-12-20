@@ -413,9 +413,11 @@ class Preconditioner:
         return z
 
 
-def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=None):
+def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=None, bn_floor=0.0):
     """The displacement fluctuation x (float64) of the nodal forces b (three components in a list, emptied here), by
-    preconditioned conjugate gradients: (x, iterations, relative residual)."""
+    preconditioned conjugate gradients: (x, iterations, relative residual, |b|). bn_floor: a load no larger is the
+    round-off of forces that cancel (a uniform material) - x = 0, |b| reported as 0; up to 5.17.1 such a load ran the
+    whole maxiter on noise (a resin box compressed step by step took hours)."""
     shape = labels.shape
     n0 = shape[0]
     T = b[0].dtype
@@ -424,6 +426,8 @@ def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=N
     r = np.zeros((3,) + shape, T)
     _load_residual(r, b[0], b[1], b[2], 1.0, a1)
     bn = math.sqrt(float(a1.sum()))
+    if bn <= bn_floor:
+        bn = 0.0
     x = np.zeros((3,) + shape)
     it, res = 0, 0.0
     snap = getattr(callback, "snapshot", None)                          # the live view (mpsim/live.py)

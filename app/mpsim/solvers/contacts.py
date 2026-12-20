@@ -306,9 +306,13 @@ def spot_radius(ra, rb, t0_um):
 def patches(mesh, ginfo, pr, sel, t0_um, patch_h=None):
     """Per contact (the pairs sel), where it joins the mesh: (the vertices of a near the contact point, those of b,
     the patch radius rp in um), or None where a side found no vertex. The patch of a particle is its vertices within
-    rp of the contact point - 0.3 of the smaller particle's radius (where the spreading of a hemisphere meets the
-    exact result of touching spheres within 2 %, self-test), at least 2.5 lattice spacings and 1.5 spot radii -
-    inside the particle and on its side of the contact point. The same for every property: kept with the mesh."""
+    rp of its own surface point of the contact - the contact point (the middle of the gap on the line of the
+    centres) moved half the gap towards the particle - 0.3 of the smaller particle's radius (where the spreading of a
+    hemisphere meets the exact result of touching spheres within 2 %, self-test), at least 2.5 lattice spacings and
+    1.5 spot radii - inside the particle and on its side of the contact point. The same for every property: kept
+    with the mesh. (Up to 5.17.1 both sides were looked for around the middle of the gap: a contact of the network
+    across a gap wider than about 2 rp found no vertex there, depending on the mesh - nickel rods 12 vol% kept 28 of
+    their 29 contacts on cells of 0.3 um and 16 on cells of 0.2 um, an insulator of 1.3 S/m against 3e4.)"""
     from scipy.spatial import cKDTree
     pts = np.asarray(mesh["points"], float)
     per, L = mesh["per"], np.asarray(mesh["L"], float)
@@ -333,14 +337,16 @@ def patches(mesh, ginfo, pr, sel, t0_um, patch_h=None):
                  1.5 * aa)
         dv = np.asarray(pr["dvec"][q], float)
         u_ = dv / max(float(np.linalg.norm(dv)), 1e-300)
-        near = tree.query_ball_point(np.mod(x, box), rp)
         margin = max(3.0 * t0_um, 0.05 * h)
+        half = 0.5 * max(float(pr["gap"][q]), 0.0)
         sides = []
         for m, sgn in ((a, -1.0), (b, 1.0)):
             # the vertices of this side of the contact: in the particle, on its side of the contact point (a
-            # particle can meet its own periodic image); a point on the surface counts, tested a hair inwards
+            # particle can meet its own periodic image); a point on the surface counts, tested a hair inwards.
+            # Looked for around the particle's own surface point, half the gap from the contact point.
+            xs = x + sgn * u_ * half
             mine = []
-            cand = near
+            cand = tree.query_ball_point(np.mod(xs, box), rp)
             for attempt in range(2):
                 for v in cand:
                     y = pts[v]
@@ -357,7 +363,7 @@ def patches(mesh, ginfo, pr, sel, t0_um, patch_h=None):
                         mine.append(int(v))
                 if mine or attempt:
                     break
-                _, vv = tree.query(np.mod(x + sgn * u_ * rp, box), k=min(64, len(pts)))
+                _, vv = tree.query(np.mod(xs + sgn * u_ * rp, box), k=min(64, len(pts)))
                 cand = [int(v) for v in np.atleast_1d(vv)]
             sides.append(np.asarray(mine[:1] if attempt and mine else mine, np.int64))
         out.append((sides[0], sides[1], rp) if len(sides[0]) and len(sides[1]) else None)

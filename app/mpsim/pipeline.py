@@ -35,6 +35,7 @@ import numpy as np
 from . import __version__
 from . import acoustics as AC
 from . import analytical as AN
+from . import bridges as BR
 from . import generate as GEN
 from . import fieldops as FO
 from . import films as FL
@@ -895,6 +896,58 @@ CONDUCTOR_SIGMA = 1e2
 CONTACT_CONTRAST_DEFAULT = 2.0
 
 
+_JAM_MEMO = {}
+
+
+def jammed_packing(phases, log=None, should_stop=None):
+    """generate.jamming_fraction of these particle phases, kept: the packing is deterministic (its own seed) and takes
+    minutes for flakes, rods and polyhedra (silver flakes 20 vol%: 7 to 20 min of a run whose solves took seconds), so
+    each combination of shapes, sizes and relative amounts is packed once on a machine (mpsim_jamming.json in the temp
+    folder, keyed by the phases and the source of the packing). Returns (phi_m, info)."""
+    import inspect
+    import tempfile
+    tot = sum(float(p.get("vf", 0) or 0) for p in phases) or 1.0
+    skip = {"vf", "fraction", "name", "color", "colour", "material_id", "props", "label"}
+    desc = [dict({k: v for k, v in p.items() if k not in skip}, vf_rel=round(float(p.get("vf", 0) or 0) / tot, 6))
+            for p in phases]
+    try:
+        src = inspect.getsource(GEN.jamming_fraction) + inspect.getsource(GEN.clump_pack)
+    except (OSError, TypeError):
+        src = __version__
+    key = hashlib.sha1((json.dumps(desc, sort_keys=True, default=str) + src).encode("utf-8")).hexdigest()
+    if key in _JAM_MEMO:
+        return _JAM_MEMO[key]
+    path = os.path.join(tempfile.gettempdir(), "mpsim_jamming.json")
+
+    def stored():
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+    hit = stored().get(key)
+    if hit is not None:
+        phi, info = float(hit["phi_m"]), dict(hit["info"], cached=True)
+        if log:
+            log(f"    maximum packing fraction: {phi:.4f} (the jammed packing of these particles, packed before on this "
+                "machine)")
+        _JAM_MEMO[key] = (phi, info)
+        return phi, info
+    phi, info = GEN.jamming_fraction(phases, log=log, should_stop=should_stop)
+    phi, info = float(phi), json.loads(json.dumps(info, default=float))
+    _JAM_MEMO[key] = (phi, info)
+    try:
+        st = stored()
+        st[key] = {"phi_m": phi, "info": info}
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return phi, info
+
+
 def contact_network(spec, geo, mesh, labels, log):
     """The contacts between particles on the tetrahedral mesh (solvers/contacts.py, 5.13.0): one network of the
     structure for every property solved there - the thermal and electrical conductivity, the permittivity, the
@@ -980,7 +1033,7 @@ def contact_network(spec, geo, mesh, labels, log):
             phi_m, phi_m_how = float(VI.rcp_farr_groot(*sd)), "random close packing of the spheres (Farr-Groot)"
         else:
             sol = [p for p in net_phases if not p.get("void") and p["shape"] not in G.NON_PARTICLE]
-            phi_m = float(GEN.jamming_fraction(sol)[0])
+            phi_m = float(jammed_packing(sol)[0])
             phi_m_how = "jammed packing of these particles"
     except Exception as e:                                               # noqa: BLE001
         log(f"    (the maximum packing of the filler was not found ({e}); equal spheres' 0.637 is used)")
@@ -1320,7 +1373,7 @@ def max_packing(phases, vo, log, should_stop):
     else:
         solid = [p for p in phases if not p.get("void") and p["shape"] not in G.NON_PARTICLE]
         try:
-            vx["phi_m_rcp"], vx["jamming"] = GEN.jamming_fraction(solid, log=log, should_stop=should_stop)
+            vx["phi_m_rcp"], vx["jamming"] = jammed_packing(solid, log=log, should_stop=should_stop)
             vx["phi_m_basis"] = "jammed packing of these particles"
         except InterruptedError:
             raise
@@ -3035,6 +3088,10 @@ def tet_unsupported(spec):
         return "a structure from an image has no particle shapes to mesh"
     if spec["rve"].get("arrangement") == "pressed" or spec.get("matrix_regions"):
         return "a compressed structure or sections live on their voxels"
+    pin = spec.get("particles_in")
+    if pin and pin.get("shape") and len(set(pin["shape"])) > 1 and not pin.get("film"):
+        # a particle list in a box that is not a cube (particle_input.structure: drawn as a compressed box)
+        return "a box that is not a cube lives on its voxels"
     table = spec["labels"]
     if any(t["kind"] == "shell" for t in table):
         return "coated and hollow particles are not meshed yet"
@@ -3056,9 +3113,10 @@ def methods_used(spec):
     FEM it never built) and a BN-stack DOE case by 18 GB."""
     o = spec["options"]
     th, co, el = o.get("thermal_method", "tet"), o.get("cond_method", "tet"), o.get("elastic_method", "tet")
+    ov = o.get("tet_overlap", "separate")            # the planner's films_on_voxels (5.17.2)
     if tet_unsupported(spec):
         return {"thermal_method": "fv" if th == "tet" else th, "cond_method": "fv" if co == "tet" else co,
-                "elastic_method": "fans" if el == "tet" else el}
+                "elastic_method": "fans" if el == "tet" else el, "tet_overlap": ov}
     if th == "tet":
         for t in spec["labels"]:
             ph_ = spec["phases"][t["phase"]] if t["kind"] == "core" and t["phase"] is not None else None
@@ -3067,10 +3125,10 @@ def methods_used(spec):
                 break
     if el == "tet" and spec["rve"].get("film"):
         el = "fans"
-    return {"thermal_method": th, "cond_method": co, "elastic_method": el}
+    return {"thermal_method": th, "cond_method": co, "elastic_method": el, "tet_overlap": ov}
 
 
-def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None):
+def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None, own=None, aid=None):
     """Anisotropic thermal conductivities for the FV solve (conduction.
     solve_direction's `aniso`), or None when every material is isotropic.
     A particle phase's k_x, k_y, k_z act along each particle's own axes,
@@ -3079,7 +3137,10 @@ def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None):
     scalar k. A phase of stacked platelets (stack_layers n > 1) has, through
     each particle's thickness, its n layers and the n - 1 plate-plate
     contact resistances R_c in series: k_z = t / (t / k_z + (n - 1) R_c),
-    t the particle's own thickness."""
+    t the particle's own thickness.
+
+    own: the particle number of every voxel where the caller has it already; aid: the particles' cells of an
+    earlier call on the same structure - only the tensors are made then (a calibration's parameter sets)."""
     table = spec["labels"]
     label_axes, core_of = {}, {}
     for li, t in enumerate(table):
@@ -3098,10 +3159,13 @@ def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None):
     out = {"label_axes": label_axes, "aid": None, "K": np.zeros((0, 3, 3))}
     parts = (ginfo or {}).get("particles")
     if core_of and parts is not None and len(parts["codes"]):
-        own, _ = GEN.rasterize_owner(labels.shape[0], h, ginfo, gen_phases, labels.shape[2])
+        given = aid is not None
+        if not given and (own is None or tuple(own.shape) != tuple(labels.shape)):
+            own, _ = GEN.rasterize_owner(labels.shape[0], h, ginfo, gen_phases, labels.shape[2])
         ph_of = np.asarray(parts["phase"])
         Rp = np.asarray(parts["R"], float)
-        aid = np.full(labels.shape, -1, np.int32)
+        if not given:
+            aid = np.full(labels.shape, -1, np.int32)
         Ks, row = [], 0
         for li, (ip, ax) in core_of.items():
             sel = np.flatnonzero(ph_of == ip)
@@ -3120,11 +3184,13 @@ def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None):
                         f"k {float(np.median(d[:, 2])):.3g} W/m·K ({nl} layers of {ax[2]:g} and {nl - 1} contacts of "
                         f"{rc:g} m²K/W in series), in the plane {ax[0]:g} / {ax[1]:g}")
             Ks.append(np.einsum("nj,nji,njl->nil", d, Rp[sel], Rp[sel]))
+            row += len(sel)
+            if given:
+                continue
             lut = np.full(len(ph_of) + 1, -1, np.int32)
-            lut[sel + 1] = row + np.arange(len(sel))
+            lut[sel + 1] = row - len(sel) + np.arange(len(sel))
             m = labels == li
             aid[m] = lut[own[m]]
-            row += len(sel)
             if log:
                 cover = float(np.mean(aid[m] >= 0)) if m.any() else 0.0
                 log(f"   anisotropic thermal conductivity: {spec['phases'][ip]['name']} k {ax[0]:g} / {ax[1]:g} / "
@@ -3144,7 +3210,9 @@ def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None):
 
 # Resin films between touching particles on the voxels (films.py, 5.16.0): on while a realisation's contact mask
 # carries them; every conduction-type solve then takes the contact table with its film classes
-_VOXEL_FILMS = {"on": False}
+_VOXEL_FILMS = {"on": False, "rn": None}
+# the sub-voxel bridges of the current realisation's voxel conduction solves (voxel_bridges), or None
+_BRIDGES = {"B": None}
 
 
 def voxel_films_wanted(spec, need):
@@ -3155,11 +3223,14 @@ def voxel_films_wanted(spec, need):
     return any(k in need for k in ("thermal", "electrical", "dielectric", "magnetic", "thermomech", "joule"))
 
 
-def voxel_films(spec, ginfo, gen_phases, labels, own, h, log):
+def voxel_films(spec, ginfo, gen_phases, labels, own, h, log, keep=None):
     """The contact mask with the resin films of every pair of touching particles (films.film_mask), as the FEM
-    separates them: the thinnest film t0 (film_t0) at the closest point, the gap of the surfaces beside it; the
-    contacts of the network of conductive fillers (contact_network, as on the FEM) stay true contacts with their
-    R_c, and particles of a phase whose overlap is permitted stay joined. Returns (mask, stats) or None."""
+    separates them: the thinnest film t0 (film_t0) at the closest point, the gap of the surfaces beside it (never
+    below t0); particles of a phase whose overlap is permitted stay joined where they overlap. The contacts of the network of conductive
+    fillers (contact_network, as on the FEM) keep their films too, as the FEM's mesh keeps them: their spots are added
+    beside them by the contact links (voxel_bridges, 5.17.2). keep: a dict that receives what voxel_bridges needs
+    (the network, the solid particles, t0) and "rn", per film class the factor of the resistances in series with
+    its films (films.rc_table). Returns (mask, stats) or None."""
     parts = (ginfo or {}).get("particles") or {}
     n = len(parts.get("codes", []))
     if n == 0:
@@ -3181,28 +3252,167 @@ def voxel_films(spec, ginfo, gen_phases, labels, own, h, log):
     ja, jb = net.get("joined", (np.zeros(0), np.zeros(0), None))[:2]
     for a, b in zip(ja, jb):
         merged.add((int(min(a, b)), int(max(a, b))))
-    # particles of one phase whose overlap is permitted are joined wherever they meet
+    # particles of one phase whose overlap is permitted are joined where they overlap (film_mask)
     ovl = np.array([bool(gen_phases[q].get("overlap")) if q < len(gen_phases) else False for q in gph], bool)
     t = time.time()
-    mask, st = FL.film_mask(own, ginfo, h, t0_um, solid, no_film_pairs=contacts, merged_pairs=merged,
+    mask, st = FL.film_mask(own, ginfo, h, t0_um, solid, merged_pairs=merged,
                             merged_phase=np.where(ovl, gph, -1), zper=not film)
     st["contacts"] = len(contacts)
+    rn = st.pop("rn", None)
+    if keep is not None:
+        keep.update({"net": net, "solid": solid, "t0": float(t0_um), "film": film,
+                     "rn": None if rn is None else [float(x) for x in rn]})
     log(f"    resin films between touching particles (Separated, as on the FEM): {st['film_pairs']:,} pairs on "
         f"{st['film_faces']:,} voxel faces, the thinnest film {1000 * t0_um:.3g} nm ({why.split(':')[0]})"
         + (f", median film {1000 * st['gap_median_um']:.3g} nm" if st.get("gap_median_um") is not None else "")
         + (f"; {st['overlap_pairs']:,} overlapping pairs moved apart by their overlap" if st.get("overlap_pairs") else "")
-        + (f"; {len(contacts):,} true contacts of conductive fillers keep R_c" if contacts else "")
+        + (f"; {len(contacts):,} contacts of conductive fillers keep their films and conduct through their spots "
+           f"(contact links)" if contacts else "")
         + f" ({time.time() - t:.1f} s)")
     return mask, st
 
 
-def _film_rc(rcpair, vals, nlab=None):
+def voxel_bridges(spec, ginfo, labels, own, h, cmask, keep, aid=None, log=None):
+    """The sub-voxel bridges of the voxel conduction solves (bridges.py, 5.17.2): the gap voxels between particles
+    closer than a voxel and the contact links of the network of conductive fillers, from what voxel_films kept.
+    Returns the bridges or None."""
+    from . import bridges as BR
+    if not keep or keep.get("solid") is None:
+        return None
+    t = time.time()
+    B = BR.build(own, labels, spec["labels"], ginfo, h, keep["t0"], keep["solid"], net=keep.get("net"), cmask=cmask,
+                 zper=not keep.get("film"), aid=aid, log=log)
+    if B is not None and log is not None:
+        log(f"    sub-voxel bridges of the voxel solves: {BR.describe(B)} ({time.time() - t:.1f} s)")
+    return B
+
+
+def _rc_lab(spec, key):
+    """The contact resistance per area (m²K/W thermal, ohm m² electrical) between two material labels of particles,
+    for the contact links, or None."""
+    table = spec["labels"]
+    ph_of = [t["phase"] if t["kind"] in ("core", "shell") and t["phase"] is not None else None for t in table]
+    if key == "thermal" and wants_thermal_contacts(spec):
+        def rc_lab(la, lb):
+            pa, pb = ph_of[la], ph_of[lb]
+            return contact_resistance(spec, pa, pb) if pa is not None and pb is not None else 0.0
+        return rc_lab
+    if key == "electrical" and any((p.get("rc_elec") or 0) > 0 for p in spec["phases"]):
+        def rc_lab(la, lb):
+            pa, pb = ph_of[la], ph_of[lb]
+            if pa is None or pb is None:
+                return 0.0
+            return 0.5 * (float(spec["phases"][pa].get("rc_elec") or 0.0) + float(spec["phases"][pb].get("rc_elec") or 0.0))
+        return rc_lab
+    return None
+
+
+def _gap_film_r(spec, key, h_um):
+    """What a resin film adds in series on the FEM (tetfem.assemble), per pair of material labels: R_c + R_int,a +
+    R_int,b (m²K/W) - thermal solves; None where nothing (and for the other properties, whose films stay resin)."""
+    if key != "thermal":
+        return None
+    nlab = len(spec["labels"])
+    fr = np.zeros((nlab, nlab))
+    ri = film_rint(spec, h_um)
+    if ri is not None:
+        fr += np.asarray(ri, float) * (h_um * 1e-6)
+    rcl = _rc_lab(spec, "thermal")
+    if rcl is not None:
+        for a in range(nlab):
+            for b in range(nlab):
+                fr[a, b] += float(rcl(a, b) or 0.0)
+    return fr if np.any(fr > 0) else None
+
+
+def bridged_inputs(B, spec, key, vals, rpair, rcpair, aniso=None):
+    """The inputs of a voxel conduction solve with the bridges B (voxel_bridges): {"labels", "vals" (per label, a
+    bridge label's along its axis), "axes" (label_axes), "links" (the link labels this property uses), "sat",
+    "rpair", "rcpair", "aniso", "edges" (the links from voxel to voxel this property uses, or None),
+    "edge_contacts"} - or None without bridges. vals are the base labels' values before the contrast
+    policy (bridges.contrast applies it)."""
+    from . import bridges as BR
+    if B is None or key not in COND:
+        return None
+    bv = BR.values(B, vals, rc_lab=_rc_lab(spec, key), contrast=CONTACT_CONTRAST.get(key, CONTACT_CONTRAST_DEFAULT),
+                   aniso=aniso, rcpair=rcpair, film_r=_gap_film_r(spec, key, B["h_um"]))
+    rp, rc = BR.extend_pairs(B, rpair, rcpair, bv["links"], bv["patch_rc"], bv["gaps"])
+    an = {"label_axes": bv["axes"], "K": np.zeros((0, 3, 3)), "aid": None}
+    if aniso is not None:
+        an.update({"K": aniso.get("K", an["K"]), "aid": aniso.get("aid")})
+    return {"labels": B["labels"], "vals": bv["vals"], "axes": bv["axes"], "links": bv["links"], "sat": bv["sat"],
+            "rpair": rp, "rcpair": rc, "aniso": an, "edges": bv["edges"], "edge_contacts": bv["edge_contacts"]}
+
+
+def bridged_note(B, key, bi):
+    """One line on the bridges a property uses."""
+    if B is None or bi is None:
+        return ""
+    st = B["stats"]
+    nl = len({q for i, d in enumerate(B["desc"]) if B["nbase"] + i in bi["links"] and d["kind"] in ("patch", "chain")
+              for q in d.get("lids", ())}) + int(bi.get("edge_contacts") or 0)
+    parts = []
+    if st.get("links"):
+        parts.append(f"{nl:,} of {st['links']:,} contact links take part" if nl else "no contact link takes part")
+        if bi.get("edge_contacts"):
+            parts[-1] += f", {bi['edge_contacts']:,} of them from voxel to voxel across the resin"
+        if bi["sat"]:
+            # a spot wider than its patch's filler voxel faces carry: capped, low (5.17.2: against a neck of 0.2 R
+            # resolved by PuMA's voxels, spots of 1.2 / 2.2 / 3.3 voxels across their radius read +6 / +9 / -20 %; the
+            # FEM carries it in full, guide 8.10)
+            parts[-1] += (f" (!! {bi['sat']:,} at the cap of a filler voxel face per face: spots wider than the faces "
+                          f"of their patch carry read low on the voxels, -20 % for a spot 3.3 voxels across its radius "
+                          f"in a test; the FEM carries them in full, 8.10)")
+    if st.get("gap_voxels"):
+        parts.append(f"{st['gap_voxels']:,} gap voxels")
+    return "; ".join(parts)
+
+
+def film_value(spec, prop):
+    """The value of the resin in the films between touching particles (5.17.1): the resin without the fines that the
+    main matrix carries (spec.fines; the films are thinner than the fines), None when the matrix has none (the films
+    then take the matrix's own value, label 0)."""
+    pr = (spec.get("matrix") or {}).get("props_resin")
+    return float(pr[prop]) if pr and pr.get(prop) not in (None, "") else None
+
+
+def _film_rc(rcpair, vals, nlab=None, rfilm=None, on=None, v_film=None, rc_film=False, rn=None):
     """The contact table of a solve: with its film classes while the realisation's mask carries films (the film
-    is the main matrix, label 0), as given otherwise."""
-    if not _VOXEL_FILMS["on"]:
+    is the main matrix, label 0), as given otherwise. rfilm (film_rint): the filler-resin interface resistances on
+    the two faces of every film, per voxel size (thermal solves). on: whether the mask carries films (default: the
+    run's realisation; a calibration sample says it for itself). v_film (film_value): the resin's own value where
+    the matrix carries fines. rc_film (thermal solves): R_c in series with every film as well, as on the FEM.
+    rn: per film class the factor of those resistances (voxel_films' keep["rn"]; default: the run's realisation's)."""
+    if not (_VOXEL_FILMS["on"] if on is None else on):
         return rcpair
+    if rn is None and on is None:
+        rn = _VOXEL_FILMS.get("rn")
     v = np.asarray(vals, float)
-    return FL.rc_table(rcpair, int(nlab or len(v)), float(v[0]))
+    return FL.rc_table(rcpair, int(nlab or len(v)), float(v[0]) if v_film is None else float(v_film), rfilm=rfilm,
+                       rc_film=rc_film, rn=rn)
+
+
+def film_rint(spec, h_um):
+    """The two filler-resin interfaces of a resin film between two particles (5.17.1): R_int of the one particle's
+    phase + R_int of the other's, per pair of labels, divided by the voxel size - what a film adds on the voxels
+    (films.rc_table) as on the FEM (tetfem.assemble): heat leaves the one particle through its resin interface,
+    crosses the film and enters the other through its own. None where no phase has an R_int."""
+    table = spec["labels"]
+    nlab = len(table)
+    ri = np.zeros(nlab)
+    for li, t in enumerate(table):
+        if t["phase"] is None or t["kind"] not in ("core", "shell"):
+            continue
+        ph = spec["phases"][t["phase"]]
+        if ph.get("void") or not float(ph.get("r_int") or 0.0) > 0:
+            continue
+        # the outer region of the particle meets the film: its shell where it has one, else its core
+        if t["kind"] == "core" and ph.get("shell"):
+            continue
+        ri[li] = float(ph["r_int"])
+    if not np.any(ri > 0):
+        return None
+    return (ri[:, None] + ri[None, :]) / (h_um * 1e-6)
 
 
 def thermal_interfaces(spec, h_um, area_ratio):
@@ -3252,6 +3462,45 @@ def thermal_interfaces(spec, h_um, area_ratio):
 # =========================================================================
 # conduction-type solves
 # =========================================================================
+def emi_inputs(spec, table, f_hz, h_um, cmask):
+    """The EMI sweep's inputs at one frequency with the resin films, gap voxels and contact links of the voxel solves
+    (5.17.2): those of the electrical conductivity's solve, every value the complex admittivity
+    sigma + j w eps0 eps_r (1 - j tan d) of its material (complex_cond.admittivity) - a film's its resin's
+    (film_value: without the fines) - or None when the run draws no films (the labels as drawn are solved). Up to
+    5.17.1 the sweep solved the labels as drawn, touching particles joined through their shared voxel faces and
+    contacts across the resin left out. Returns {"labels", "vx", "rcpair", "cmask", "links", "link_labels",
+    "bridged", "film"}."""
+    if not _VOXEL_FILMS["on"] or cmask is None:
+        return None
+    from . import bridges as BR
+    from .solvers import complex_cond as CC
+    kap = CC.admittivity(table, f_hz)
+    w = 2.0 * math.pi * f_hz
+    p0 = table[0]["props"]
+
+    def resin(prop, dflt):
+        x = film_value(spec, prop)
+        return float(x) if x is not None else float(p0.get(prop, dflt) or dflt)
+    eps_f = resin("eps_r", 1.0)
+    k_film = resin("sigma", 0.0) + w * CC.EPS0 * eps_f * resin("tan_d", 0.0) + 1j * w * CC.EPS0 * eps_f
+    nlab = len(table)
+    rc3 = np.zeros((nlab, nlab, FL.NCLS), np.complex128)
+    rcp = electrical_contacts(spec, h_um)
+    if rcp is not None:
+        rc3[:, :, 0] = rcp
+    rc3[:, :, 1:] = (FL.class_gaps()[1:] / k_film)[None, None, :]
+    film = bool(spec["rve"].get("film"))
+    B = _BRIDGES["B"]
+    if B is None:
+        return {"labels": None, "vx": np.stack([kap, kap, kap]), "rcpair": rc3, "cmask": cmask, "links": None,
+                "link_labels": set(), "bridged": False, "film": film}
+    bv = BR.values_c(B, kap, rc_lab=_rc_lab(spec, "electrical"), contrast=CONTACT_CONTRAST["electrical"],
+                     rcpair=rc3)
+    _, rc = BR.extend_pairs(B, None, rc3, bv["links"], bv["patch_rc"], bv["gaps"])
+    return {"labels": B["labels"], "vx": bv["vx"], "rcpair": rc, "cmask": cmask, "links": bv["edges"],
+            "link_labels": bv["links"], "bridged": True, "film": film}
+
+
 def emi_directions(opts):
     """The in-plane directions of the EMI admittivity: those among the load
     directions asked for, x alone when only z is (the field in a shielding
@@ -3302,6 +3551,33 @@ def thermal_backend(spec, backend):
         return "tet" + ("+fv" if spec["options"].get("crosscheck") else "")
     sub = dict(spec, options=dict(spec["options"], cond_method=tm))
     return cond_backend(sub, backend)
+
+
+def _entered_resistances(rpair, rcpair):
+    """Whether a solve's tables carry resistances that were entered (R_int, R_c, R_c,e) - not just the resin films of
+    the voxels (films.rc_table: class 0 is the entered contact resistance, the other classes the films)."""
+    if rpair is not None:
+        return True
+    if rcpair is None:
+        return False
+    rc = np.asarray(rcpair, float)
+    return bool(np.any(rc > 0)) if rc.ndim < 3 else bool(np.any(rc[:, :, 0] > 0))
+
+
+def _voxel_conduction(spec, backend, need, tet_ok=True):
+    """Whether a conduction-type solve of this run is on the voxels: a property on the finite volume (or another voxel
+    method), the finite volume beside the FEM as its comparison (tet+fv; up to 5.17.1 it went without the films), the
+    coupled analyses of a film, or a property asked of the FEM whose mesh cannot be made of this structure (tet_ok
+    False: tetfem.supported of the drawn structure; tet_unsupported of the input) - it falls back to the finite volume
+    (_cond_solve), with the films. (Up to 5.17.1 that fallback went without them: a square lattice of touching alumina
+    spheres in epoxy, turned 45 deg in a box that is not a cube, 3.95 W/mK against 1.65 with the films.)"""
+    tet_ok = bool(tet_ok) and tet_unsupported(spec) is None
+    for k in COND:
+        if k in need:
+            prim, _, chk = cond_backend_of(spec, backend, k).partition("+")
+            if prim != "tet" or chk == "fv" or not tet_ok:
+                return True
+    return bool(need & {"thermomech", "joule"})
 
 
 def cond_backend_of(spec, backend, key):
@@ -3454,9 +3730,10 @@ def _tet_info(m):
 
 
 def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should_stop,
-                viewer, first, rpair=None, cmask=None, rcpair=None, pre=None, aniso=None, geo=None):
+                viewer, first, rpair=None, cmask=None, rcpair=None, pre=None, aniso=None, geo=None, bridges=None):
     """geo: {"ginfo", "gen_phases", "N", "nz", "table"} - what the body-fitted tetrahedral mesh is made of
-    (options.cond_method = "tet"); its "mesh" is built once and kept there for the other properties."""
+    (options.cond_method = "tet"); its "mesh" is built once and kept there for the other properties. bridges: the
+    sub-voxel bridges of these labels (voxel_bridges) for the finite volume, or None."""
     info = COND[key]
     iface = rpair is not None or rcpair is not None
     backend = cond_backend_of(spec, backend, key)
@@ -3468,14 +3745,18 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
         log(f"    {info['title']}: anisotropic materials -> the periodic finite volume with their tensors and "
             f"face resistances (the tetrahedral elements carry isotropic materials)")
         backend = "fv"
-    if iface and not (tet_first and key in ("thermal", "electrical")):
+    # (a resin-film table alone does not move a property off the FEM: the mesh carries its own films; up to 5.17.1
+    # the permittivity chosen on the FEM went to the voxels whenever the voxel films were drawn)
+    if (iface and not tet_first) or (tet_first and key not in ("thermal", "electrical")
+                                     and _entered_resistances(rpair, rcpair)):
         # An interface resistance lives on voxel faces. The finite-volume
         # operator has faces; PuMA's finite elements share nodes across them
         # and cannot carry it, so these solves use the periodic FV (AMReX's grid or the built-in one).
         # (The tetrahedral elements carry the thermal ones on the true surfaces, and the electrical contact
         # resistance on the contacts of touching particles.)
-        log(f"    {info['title']}: interface resistances set -> the periodic finite volume with "
-            f"face resistances")
+        why = ("interface resistances set" if _entered_resistances(rpair, rcpair)
+               else "resin films between touching particles (5.5)")
+        log(f"    {info['title']}: {why} -> the periodic finite volume with face resistances")
         backend = "fv"
     primary, _, check = backend.partition("+")
     tet_sys = {}
@@ -3519,9 +3800,30 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
         # no contact at all: nothing crosses the resin
         e_net = {"wraps": [False, False, False], "sigma_network_est": 0.0, "none": True}
     c_used = None
+    # the sub-voxel bridges on the finite volume (gap voxels, contact links): their labels, values per axis and tables
+    bri = None
+    if bridges is not None and primary == "fv" and tuple(bridges["labels"].shape) == tuple(labels.shape):
+        bri = bridged_inputs(bridges, spec, key, vals, rpair, rcpair, aniso)
+        note = bridged_note(bridges, key, bri)
+        if note and not all((key, d) in (pre or {}) for d in dirs):      # (the batch said it for its solves)
+            log(f"    {info['title']}: {note} (sub-voxel bridges)")
+    # the finite volume beside the FEM (Also solve with the other method) is the finite volume of a run that chose it
+    bri_x = None
+    if (bridges is not None and primary == "tet" and check == "fv"
+            and tuple(bridges["labels"].shape) == tuple(labels.shape)):
+        bri_x = bridged_inputs(bridges, spec, key, vals, rpair, rcpair, aniso)
+    bcache, bxcache = {}, {}
     for d in dirs:
         di = "xyz".index(d)
-        v_used, policy = CD.contrast_policy(labels, vals, di, cap, cache, film=bool(spec["rve"].get("film")))
+        if bri is not None:
+            vb_used, axes_used, policy, lk_used = BR.contrast(bri["labels"], bri["vals"], bri["axes"], bri["links"], di,
+                                                              cap, bcache, film=bool(spec["rve"].get("film")),
+                                                              edges=bri["edges"])
+            v_used = np.asarray(vb_used, float)[:len(vals)]
+            if "wraps" in bcache:
+                cache["wraps"] = bcache["wraps"]
+        else:
+            v_used, policy = CD.contrast_policy(labels, vals, di, cap, cache, film=bool(spec["rve"].get("film")))
         if e_net is not None:
             # the contrast policy of the FEM by its own contact network, not by the voxels' (whose contacts are
             # the voxel faces): through a network that crosses the cell the resin is raised to max / cap, else the
@@ -3596,7 +3898,7 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                             # the contact elements replace the touching films' metallic contacts (no lattice edge)
                             lk = lk if lk is not None else (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0))
                         tet_sys[kv] = TF.assemble(tet_mesh, v_used, r_int=r_int_l, r_c=r_c_l, contact=contact,
-                                                  links=lk)
+                                                  links=lk, k_film=film_value(spec, info["prop"]))
                         if c_used is not None and c_used["n"]:
                             unit = {"electrical": "ohm", "thermal": "K/W"}.get(key)
                             rr = (f"median {c_used['R_median']:.3g} {unit} each: " if unit and c_used.get("R_median")
@@ -3606,6 +3908,8 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                             log(f"    {info['title']}: {_count(c_used['n'], 'contact')} as contact elements ({rr}Holm's "
                                 f"constriction of the spot{xr}, the drawn gap closed through the matrix around it)"
                                 + ("; every resin film insulates as the resin" if key == "electrical" else "")
+                                + (f"; {_count(c_used['short'], 'contact')} of the network found no vertex of a "
+                                   f"particle near the contact and stay unjoined" if c_used.get("short") else "")
                                 + "; contrast policy " + policy)
                         elif contact is not None:
                             log(f"    {info['title']}: {tet_mesh.get('n_contact_springs', 0):,} interface elements of "
@@ -3619,10 +3923,20 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                     xq = None
                     if check == "fv":
                         try:
-                            xc = _fv(spec, labels, v_used, di, h_um, log=log, tol=tol, should_stop=should_stop,
-                                     rpair=rpair, cmask=cmask, rcpair=rcpair,
-                                     film=bool(spec["rve"].get("film")),
-                                     flux_h=(h_um * 1e-6) if first and d == dirs[0] else None)
+                            if bri_x is not None:
+                                vx, ax_x, _, lk_x = BR.contrast(bri_x["labels"], bri_x["vals"], bri_x["axes"], bri_x["links"],
+                                                          di, cap, bxcache, film=bool(spec["rve"].get("film")),
+                                                          edges=bri_x["edges"])
+                                xc = _fv(spec, bri_x["labels"], vx, di, h_um, log=log, tol=tol, should_stop=should_stop,
+                                         rpair=bri_x["rpair"], cmask=cmask, rcpair=bri_x["rcpair"],
+                                         film=bool(spec["rve"].get("film")),
+                                         flux_h=(h_um * 1e-6) if first and d == dirs[0] else None,
+                                         aniso=dict(bri_x["aniso"], label_axes=ax_x), links=lk_x)
+                            else:
+                                xc = _fv(spec, labels, v_used, di, h_um, log=log, tol=tol, should_stop=should_stop,
+                                         rpair=rpair, cmask=cmask, rcpair=rcpair,
+                                         film=bool(spec["rve"].get("film")),
+                                         flux_h=(h_um * 1e-6) if first and d == dirs[0] else None)
                             r["crosscheck"], r["crosscheck_method"] = xc["k_eff"], "fv"
                             xq = xc.get("q")
                             del xc
@@ -3630,6 +3944,14 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                             raise
                         except Exception as e:                       # noqa: BLE001
                             log(f"    (the cross-check FV solve failed: {e})")
+                elif bri is not None:
+                    r = _fv(spec, bri["labels"], vb_used, di, h_um, log=log, name=f"{info['title']} {d}", tol=tol,
+                            rpair=bri["rpair"], cmask=cmask, rcpair=bri["rcpair"], callback=cb_d,
+                            should_stop=should_stop, flux_h=(h_um * 1e-6) if first else None,
+                            film=bool(spec["rve"].get("film")), aniso=dict(bri["aniso"], label_axes=axes_used),
+                            links=lk_used)
+                    r["method"] = ("fv-film" if spec["rve"].get("film") else "fv-anisotropic" if aniso is not None
+                                   else "fv-interface") + "-bridged" + FVS.METHOD_SUFFIX.get(r["solver"], "")
                 else:
                     r = _fv(spec, labels, v_used, di, h_um, log=log, name=f"{info['title']} {d}", tol=tol, rpair=rpair,
                             cmask=cmask, rcpair=rcpair, callback=cb_d, should_stop=should_stop,
@@ -3674,7 +3996,10 @@ def _cond_solve(key, labels, vals, spec, h_um, backend, prog, log, event, should
                     ramp = ((np.arange(n) + 0.5) / n).reshape(shape)
                     pot = ramp + u / n
                 del u
-        energy[d] = r["energy_frac"]
+        ef = r.get("energy_frac")
+        if bridges is not None and ef is not None and len(ef) > len(vals):
+            ef = BR.fold(bridges, ef)                # the bridge labels as the materials they stand for
+        energy[d] = ef
         stats.append({"direction": d, "policy": policy,
                       **{k: r.get(k) for k in ("iterations", "residual", "target", "converged", "seconds",
                                                "memory_mb", "method", "crosscheck", "crosscheck_method")}})
@@ -3743,9 +4068,17 @@ def _fine_grid(spec, ginfo, gen_phases, N, h, n_max):
     if _VOXEL_FILMS["on"]:
         # the resin films of the finer grid's faces (5.16.0): the same pairs, their films where these faces lie
         own_f, _ = GEN.rasterize_owner(Nf, hf, ginfo, gen_phases, nzf)
-        got = voxel_films(spec, ginfo, gen_phases, labels_f, own_f, hf, lambda *a: None)
+        kept = {}
+        got = voxel_films(spec, ginfo, gen_phases, labels_f, own_f, hf, lambda *a: None, keep=kept)
         if got is not None:
             out["cmask"] = got[0]
+            out["film_rn"] = kept.get("rn")
+            if _BRIDGES["B"] is not None:
+                # the same bridges on the finer grid: the run's model, only the grid changes
+                try:
+                    out["bridges"] = voxel_bridges(spec, ginfo, labels_f, own_f, hf, got[0], kept)
+                except Exception:                                    # noqa: BLE001
+                    out["bridges"] = None
     return out
 
 
@@ -3796,7 +4129,8 @@ def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_rati
                 cl = conduction_contact_links(spec, net, mesh_f, geo_f, "thermal", vals, r_c=r_c_l)
                 lk_f = cl["links"] if cl["n"] else None
             kf = float(TF.conductivity(mesh_f, vals, di, tol=spec["options"]["tol"], should_stop=should_stop,
-                                       system=TF.assemble(mesh_f, vals, r_int=r_int_l, r_c=r_c_l, links=lk_f))["k_eff"])
+                                       system=TF.assemble(mesh_f, vals, r_int=r_int_l, r_c=r_c_l, links=lk_f,
+                                                         k_film=film_value(spec, "k")))["k_eff"])
             del mesh_f, geo_f
             kb = float(results[key]["tensor"][di, di])
             change = kf / kb - 1.0 if kb else 0.0
@@ -3828,11 +4162,22 @@ def _resolution_check(spec, ginfo, gen_phases, N, h, need, gas_factor, area_rati
                         f"faces of the finer grid)")
                     continue
         cm_f = fine.get("cmask")
-        rcpair = _film_rc(rcpair, vals) if cm_f is not None else None
+        rcpair = (_film_rc(rcpair, vals, rfilm=film_rint(spec, hf) if key == "thermal" else None,
+                           v_film=film_value(spec, COND[key]["prop"]), rc_film=key == "thermal",
+                           rn=fine.get("film_rn"))
+                  if cm_f is not None else None)
         v_used, _ = CD.contrast_policy(labels_f, vals, di, spec["options"]["contrast_cap"], {}, film=bool(spec["rve"].get("film")))
+        bri_f = bridged_inputs(fine.get("bridges"), spec, key, vals, rpair, rcpair) if cm_f is not None else None
         t0 = time.time()
         if ("res:" + key, d) in pre:
             kf = pre[("res:" + key, d)]["k_eff"]
+        elif bri_f is not None and (primary in ("fv", "tet") or rpair is not None):
+            vb_f, ax_f, _, lk_f = BR.contrast(bri_f["labels"], bri_f["vals"], bri_f["axes"], bri_f["links"], di,
+                                              spec["options"]["contrast_cap"], {}, film=film, edges=bri_f["edges"])
+            kf = _fv(spec, bri_f["labels"], vb_f, di, hf, log=log, tol=spec["options"]["tol"], rpair=bri_f["rpair"],
+                     cmask=cm_f if bri_f["rcpair"] is not None else None, rcpair=bri_f["rcpair"],
+                     should_stop=should_stop, film=film, aniso=dict(bri_f["aniso"], label_axes=ax_f),
+                     links=lk_f)["k_eff"]
         elif primary in ("fv", "tet") or rpair is not None:
             # (the tetrahedral elements: the voxel solve on the finer grid stands beside them as a second opinion)
             kf = _fv(spec, labels_f, v_used, di, hf, log=log, tol=spec["options"]["tol"], rpair=rpair,
@@ -4052,6 +4397,7 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     units_of = {"fv": 1.0, "fe": 1.0, "elastic": 0.0, "stokes": 2.0, "tort": 0.5, "emi": 0.0, "radiation": 0.5,
                 "morph": 1.0, "perc": 1.0, "poros": 1.0, "network": 1.0, "grains": 1.0}
     tasks = []
+    bnotes = []                         # what the bridges do in each property: said once the batch runs
 
     def add(fn, kind, t, units=None):
         t["_kind"] = kind
@@ -4073,16 +4419,40 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
             vals = np.array(S.label_values(table, COND[key]["prop"]), float)
             if key == "electrical":
                 rcpair = electrical_contacts(spec, h)
-        rcpair = _film_rc(rcpair, vals)
+        rcpair = _film_rc(rcpair, vals, rfilm=film_rint(spec, h) if key == "thermal" else None,
+                          v_film=film_value(spec, COND[key]["prop"]), rc_film=key == "thermal")
         an = aniso if key == "thermal" else None
         be = cond_backend_of(spec, backend, key)
         if be.partition("+")[0] == "tet" and an is None and (key in ("thermal", "electrical")
-                                                              or (rpair is None and rcpair is None)):
+                                                              or not _entered_resistances(rpair, rcpair)):
             continue          # the tetrahedral mesh is built once in the run's own process (AMG uses its cores)
         if rpair is not None or rcpair is not None or an is not None:
             be = "fv"
         film_run = bool(spec["rve"].get("film"))
         cache = {}
+        B = _BRIDGES["B"]
+        bri = (bridged_inputs(B, spec, key, vals, rpair, rcpair, an)
+               if B is not None and be.partition("+")[0] == "fv" and tuple(B["labels"].shape) == tuple(labels.shape)
+               else None)
+        if bri is not None:
+            note = bridged_note(B, key, bri)
+            if note:
+                bnotes.append(f"    {COND[key]['title']}: {note} (sub-voxel bridges)")
+            bcache = {}
+            for d in dirs:
+                vb_used, axes_used, _, lk_used = BR.contrast(bri["labels"], bri["vals"], bri["axes"], bri["links"],
+                                                    "xyz".index(d), opts["contrast_cap"], bcache, film=film_run,
+                                                    edges=bri["edges"])
+                add(PAR.cond_task, "fv",
+                    {"key": key, "d": d, "kind": COND[key]["kind"], "backend": "fv",
+                     "name": f"{COND[key]['title']} {d}", "_bridged": True,
+                     "vals": np.asarray(vb_used, float), "voxel_m": h * 1e-6, "tol": opts["tol"],
+                     "fields": bool(first), "rpair": bri["rpair"], "rcpair": bri["rcpair"],
+                     "cmask": "use" if (bri["rcpair"] is not None and contact_mask is not None) else None,
+                     "film": film_run, "bridged": True, "links": lk_used,
+                     "aniso": {"label_axes": axes_used, "K": bri["aniso"]["K"],
+                               "aid": "use" if bri["aniso"].get("aid") is not None else None}})
+            continue
         for d in dirs:
             v_used, _ = CD.contrast_policy(labels, vals, "xyz".index(d), opts["contrast_cap"], cache, film=bool(spec["rve"].get("film")))
             add(PAR.cond_task, "fe" if "fe" in be.split("+") else "fv",
@@ -4136,11 +4506,18 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
         cache = {}
         edirs = emi_directions(opts)
         for i, fq in enumerate(freqs):
+            X = emi_inputs(spec, table, fq, h, contact_mask)
             for d in edirs:
-                kap, pol = CC.cap_contrast(labels, CC.admittivity(table, fq), d, cache=cache)
+                if X is None:
+                    kap, pol = CC.cap_contrast(labels, CC.admittivity(table, fq), d, cache=cache)
+                    t_ = {"kap": kap}
+                else:
+                    C, pol = CC.cap_contrast_x(X["labels"] if X["bridged"] else labels, X, d, cache=cache)
+                    t_ = {"kap": None, "vx": C["vx"], "rcpair": X["rcpair"], "links": C["links"], "cmask": "use",
+                          "_bridged": X["bridged"]}
                 emi_pol[(i, d)] = pol
-                add(PAR.emi_task, "emi", {"i": i, "d": d, "kap": kap, "bc": ebc, "tol": min(opts["tol"], 1e-7),
-                                          "name": f"EMI {fq:.3g} Hz {'xyz'[d]}"},
+                add(PAR.emi_task, "emi", dict(t_, i=i, d=d, bc=ebc, tol=min(opts["tol"], 1e-7),
+                                              name=f"EMI {fq:.3g} Hz {'xyz'[d]}"),
                     units=1.0 / (len(edirs) * len(freqs)))
     # the structure analyses of the first realisation
     if first and struct is not None:
@@ -4188,9 +4565,30 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
                     rcpair = electrical_contacts(spec, fine["h"])
                     if rcpair is not None and fine.get("cmask") is None:
                         continue
-            rcpair = _film_rc(rcpair, vals) if fine.get("cmask") is not None else None
+            rcpair = (_film_rc(rcpair, vals, rfilm=film_rint(spec, fine["h"]) if key == "thermal" else None,
+                               v_film=film_value(spec, COND[key]["prop"]), rc_film=key == "thermal",
+                               rn=fine.get("film_rn"))
+                      if fine.get("cmask") is not None else None)
             v_used, _ = CD.contrast_policy(fine["labels"], vals, "xyz".index(d0), opts["contrast_cap"], {}, film=bool(spec["rve"].get("film")))
             be = "fv" if (primary == "fv" or rpair is not None) else primary
+            bri_f = (bridged_inputs(fine.get("bridges"), spec, key, vals, rpair, rcpair)
+                     if be == "fv" and fine.get("cmask") is not None else None)
+            if bri_f is not None:
+                vb_f, ax_f, _, lk_f = BR.contrast(bri_f["labels"], bri_f["vals"], bri_f["axes"], bri_f["links"],
+                                            "xyz".index(d0), opts["contrast_cap"], {}, film=bool(spec["rve"].get("film")),
+                                            edges=bri_f["edges"])
+                add(PAR.cond_task, "fv",
+                    {"key": "res:" + key, "d": d0, "kind": COND[key]["kind"], "backend": "fv",
+                     "name": f"Resolution check {COND[key]['title']} {d0}",
+                     "vals": np.asarray(vb_f, float), "voxel_m": fine["h"] * 1e-6, "tol": opts["tol"],
+                     "fields": False, "rpair": bri_f["rpair"], "rcpair": bri_f["rcpair"],
+                     "cmask": "fine" if bri_f["rcpair"] is not None else None, "bridged": True,
+                     "links": lk_f,
+                     "film": bool(spec["rve"].get("film")), "_fine": True, "_bridged": True,
+                     "aniso": {"label_axes": ax_f, "K": np.zeros((0, 3, 3)), "aid": None}},
+                    units=1.0 / max(1, sum(1 for k in COND if k in need)))
+                tasks[-1][1]["mem_gb"] = mem_of["fv"] * fine["labels"].size / max(n_vox, 1)
+                continue
             add(PAR.cond_task, "fe" if be == "fe" else "fv",
                 {"key": "res:" + key, "d": d0, "kind": COND[key]["kind"], "backend": be,
                  "name": f"Resolution check {COND[key]['title']} {d0}",
@@ -4235,15 +4633,21 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
             pool.close()
         pool = box["pool"] = PAR.SolvePool(workers, th_each, log_dir, cores=threads)
     lab_path = pool.share(labels)
+    labc_path = (pool.share(_BRIDGES["B"]["labels"], "labels_c") if _BRIDGES["B"] is not None
+                 and any(t.get("_bridged") for _, t in tasks) else None)
     flow_path = pool.share(flow["labels"], "flow") if any(t.get("_flow") for _, t in tasks) else None
     fine_path = pool.share(rcheck["fine"]["labels"], "fine") if any(t.get("_fine") for _, t in tasks) else None
+    fine_c_path = (pool.share(rcheck["fine"]["bridges"]["labels"], "fine_c")
+                   if any(t.get("_fine") and t.get("_bridged") for _, t in tasks) else None)
     cm_path = pool.share(contact_mask.astype(np.uint8), "cmask") if contact_mask is not None else None
     fcm_path = (pool.share(rcheck["fine"]["cmask"], "fcmask") if any(t.get("cmask") == "fine" for _, t in tasks)
                 else None)
     aid_path = (pool.share(aniso["aid"], "aid") if aniso is not None and aniso.get("aid") is not None
                 and any((t.get("aniso") or {}).get("aid") == "use" for _, t in tasks) else None)
     for _, t in tasks:
-        t["labels"] = flow_path if t.get("_flow") else fine_path if t.get("_fine") else lab_path
+        t["labels"] = (flow_path if t.get("_flow") else
+                       (fine_c_path if t.get("_bridged") else fine_path) if t.get("_fine") else
+                       labc_path if t.get("_bridged") else lab_path)
         t["tmp"] = pool.tmp
         if "cmask" in t:
             t["cmask"] = cm_path if t.get("cmask") == "use" else fcm_path if t.get("cmask") == "fine" else None
@@ -4258,6 +4662,8 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     log(f"    parallel solves: {len(tasks)} independent problems ("
         + ", ".join(f"{n} {names[k]}" for k, n in kinds.items()) + f") on {workers} workers × {th_each} thread(s)"
         + (f" (memory allows {w_mem})" if w_mem < min(threads, len(tasks)) else ""))
+    for n_ in bnotes:
+        log(n_)
     t0 = time.time()
     batch_units = sum(t["_units"] for _, t in tasks)
     units_done = [0.0]
@@ -4632,7 +5038,7 @@ def _thermomech_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact
     tol = 1e-5 if spec["rve"]["quality"] == "fast" else 1e-6
     k_vals = thermal_values(spec, gas_factor)
     rpair, rcpair = thermal_interfaces(spec, h_um, area_ratio)
-    rcpair = _film_rc(rcpair, k_vals)
+    rcpair = _film_rc(rcpair, k_vals, rfilm=film_rint(spec, h_um), v_film=film_value(spec, "k"), rc_film=True)
     sub_name = str((tm.get("substrate") or {}).get("name") or "a substrate").split(" (")[0]
     sup = {"free": "free film", "held": "held flat", "substrate": f"on {sub_name}"}[tm["support"]]
     prog.stage("Thermal stress and warpage",
@@ -4647,7 +5053,11 @@ def _thermomech_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact
 
     def cb(name, it, res, tgt):
         event("solver", name=name, it=it, res=res, target=tgt, progress=prog.sub(min(frac["f"] + 0.05, 0.99)))
+    B = _BRIDGES["B"]
+    bri = (bridged_inputs(B, spec, "thermal", k_vals, rpair, rcpair)
+           if B is not None and rcpair is not None and tuple(B["labels"].shape) == tuple(labels.shape) else None)
     out = TM.run(labels, table, h_um, tm, k_vals, rpair=rpair, cmask=contact_mask if rcpair is not None else None,
+                 thermal=bri,
                  rcpair=rcpair, log=log, progress=pr, should_stop=should_stop, tol=tol, keep_fields=viewer is not None,
                  compare_uniform=tm["compare_uniform"], callback=cb)
     f = out.pop("fields", None)
@@ -4682,12 +5092,50 @@ def _joule_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact_mask
     current, the temperature it raises, repeated to a steady state at every
     step of the current or voltage."""
     from .solvers import joule as JH
+    from . import bridges as BR
     jo = spec["options"]["joule"]
     sig = np.array(S.label_values(table, "sigma"), float)
-    sig_used, policy = CD.contrast_policy(labels, sig, 2, spec["options"]["contrast_cap"], {}, film=True)
+    B = _BRIDGES["B"]
+    elec = None
+    if (B is not None and _VOXEL_FILMS["on"] and contact_mask is not None
+            and tuple(B["labels"].shape) == tuple(labels.shape)):
+        # (5.17.2) the potential with the films, gap voxels and contact links of the electrical conductivity's
+        # solve, and its contrast policy: the conductor connects the faces through those links too. elec_at gives
+        # them with every material's conductivity divided by fac (its 1 + TCR (T - 20 C) at its mean temperature):
+        # the spot of a contact, on shared faces as across the resin, follows the silver's sigma(T)
+        bcache_e = {}
+        v_film_e = film_value(spec, "sigma")
+
+        def elec_at(fac):
+            fac = np.asarray(fac, float)
+            s_t = sig / fac
+            rce = _film_rc(electrical_contacts(spec, h_um), s_t,
+                           v_film=None if v_film_e is None else v_film_e / float(fac[0]))
+            ebi_ = bridged_inputs(B, spec, "electrical", s_t, None, rce)
+            v_e, ax_e, pol_e, lk_e = BR.contrast(ebi_["labels"], ebi_["vals"], ebi_["axes"], ebi_["links"], 2,
+                                                 spec["options"]["contrast_cap"], bcache_e, film=True,
+                                                 edges=ebi_["edges"])
+            vx = np.stack([np.asarray(v_e, float)] * 3)
+            for li, t_ in (ax_e or {}).items():
+                vx[:, int(li)] = t_
+            return {"labels": ebi_["labels"], "vx": vx, "rcpair": ebi_["rcpair"],
+                    "cmask": contact_mask if ebi_["rcpair"] is not None else None, "edges": lk_e,
+                    "policy": pol_e, "bi": ebi_, "v": np.asarray(v_e, float)}
+        elec = elec_at(np.ones(len(sig)))
+        policy = elec["policy"]
+        lat = np.arange(elec["vx"].shape[1])
+        for i_, d_ in enumerate(B["desc"]):
+            lat[B["nbase"] + i_] = int(d_["lat"])
+        elec.update(lat=lat, at=elec_at)
+        sig_used = elec["v"][:len(sig)]
+        ebi = elec["bi"]
+        note_e = bridged_note(B, "electrical", ebi)
+    else:
+        sig_used, policy = CD.contrast_policy(labels, sig, 2, spec["options"]["contrast_cap"], {}, film=True)
+        note_e = ""
     k_vals = thermal_values(spec, gas_factor)
     rpair, rcpair = thermal_interfaces(spec, h_um, area_ratio)
-    rcpair = _film_rc(rcpair, k_vals)
+    rcpair = _film_rc(rcpair, k_vals, rfilm=film_rint(spec, h_um), v_film=film_value(spec, "k"), rc_film=True)
     n = len(jo["values"])
     word = "current density" if jo["control"] == "current" else "voltage"
     prog.stage("Joule heating", f"{n} steps of the {word} · potential and temperature solved in turn to 1 mK "
@@ -4707,9 +5155,13 @@ def _joule_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact_mask
         log(f"    Joule heating not computed: {why}")
         prog.end()
         return {"error": why, "steps": [], "policy": policy, "options": jo, "control": jo["control"]}
-    out = JH.run(labels, table, h_um, jo, sig_used, k_vals, rpair=rpair,
+    bri = (bridged_inputs(B, spec, "thermal", k_vals, rpair, rcpair)
+           if B is not None and rcpair is not None and tuple(B["labels"].shape) == tuple(labels.shape) else None)
+    if note_e:
+        log(f"    Joule heating, electric potential: {note_e} (sub-voxel bridges)")
+    out = JH.run(labels, table, h_um, jo, sig_used, k_vals, rpair=rpair, thermal=bri,
                  cmask=contact_mask if rcpair is not None else None, rcpair=rcpair, log=log, progress=pr,
-                 should_stop=should_stop, keep_fields=viewer is not None, callback=cb)
+                 should_stop=should_stop, keep_fields=viewer is not None, callback=cb, elec=elec)
     f = out.pop("fields", None)
     if viewer is not None and f is not None:
         grp = "Joule heating"
@@ -5030,6 +5482,17 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             f"(level {plan['quality_label']}, {plan['seeds']} realisation(s))")
     for n in plan["notes"]:
         log("   · " + n)
+    if spec.get("fines"):
+        from . import fines as FN
+        log("   · " + FN.describe(spec["fines"]))
+    for ph in spec["phases"]:
+        cut = float((ph.get("dist") or {}).get("vol_above") or 0.0)
+        if cut > 0.02:
+            log(f"   · {ph['name']}: {100 * cut:.3g} % of its volume lies above d_max and is drawn as the sizes below "
+                f"it - a larger RVE with a higher d_max keeps it")
+        if ph.get("fines_mode") == "spread" and float((ph.get("dist") or {}).get("vol_below") or 0.0) > 0.02:
+            log(f"   · {ph['name']}: {100 * float(ph['dist']['vol_below']):.3g} % of its volume lies below d_min and is "
+                f"drawn as the sizes above it (fines 'spread'); 'matrix' keeps them as fines in the resin")
     for c in plan["checks"]:
         if c["status"] != "pass":
             log(f"   [{c['status']}] {c['label']}: {c['value']:.4g} (criterion {c['target']})")
@@ -5391,17 +5854,20 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             emi_note = None
             el_st = [s_ for s_ in (props["electrical"].get("stats") or []) if s_.get("direction") in ("x", "y")]
             if cx and el_st and all(str(s_.get("method", "")).startswith("tet-fe-contact") for s_ in el_st):
-                # the complex admittivity is solved on the voxels, whose contacts are the voxel faces; the electrical
-                # conductivity on the FEM, whose contacts are those of a cured composite (5.13.0). Where the two do not
-                # agree whether the filler is connected in the plane, the voxels' spectrum would contradict the FEM's
-                # conductivity (example C: 7.6e4 S/m on the FEM, 1e-5 S/m on the voxels, SE 83 against 0.13 dB at
-                # 1 GHz): the shielding then takes the FEM's sigma with the permittivity and permeability solved
+                # the complex admittivity is solved on the voxels, the electrical conductivity on the FEM, whose
+                # contacts are those of a cured composite (5.13.0). Up to 5.17.1 the voxels' contacts were the voxel
+                # faces; from 5.17.2 the sweep takes the same network (the films and contact links of the voxel
+                # solves, emi_inputs), and the two still differ where the voxels miss a contact or the run draws no
+                # films. Where they do not agree whether the filler is connected in the plane, the voxels' spectrum
+                # would contradict the FEM's conductivity (example C up to 5.17.1: 7.6e4 S/m on the FEM, 1e-5 S/m on
+                # the voxels, SE 83 against 0.13 dB at 1 GHz): the shielding then takes the FEM's sigma with the
+                # permittivity and permeability solved
                 fem_net = any(s_.get("policy") == "network" for s_ in el_st)
                 vox_net = any(p_ == "network" for r_ in cx["records"] for p_ in r_["policy"])
                 if fem_net != vox_net:
                     emi_note = ("the frequency-resolved admittivity on the voxels is not used: the filler is connected in "
-                                "the plane on the FEM (its contacts) " + ("but not" if fem_net else "and") + " on the voxels "
-                                "(their faces); the shielding uses the FEM's conductivity")
+                                "the plane on the FEM (its contacts) " + ("but not" if fem_net else "and") + " on the voxels; "
+                                "the shielding uses the FEM's conductivity")
                     cx = None
             if cx:
                 # kappa_eff(f) solved on the RVE, interpolated log-log onto the
@@ -5783,19 +6249,32 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         # does (films.py); the contact mask then carries the film of every face two particles share
         own_r, film_stats = None, None
         _VOXEL_FILMS["on"] = False
-        if voxel_films_wanted(spec, need) and (
-                any(k in need and cond_backend_of(spec, backend, k).partition("+")[0] != "tet" for k in COND)
-                or need & {"thermomech", "joule"}):
+        _VOXEL_FILMS["rn"] = None
+        _BRIDGES["B"] = None
+        tet_ok = not uses_tet(spec) or TF.supported(spec, ginfo, spec["labels"]) is None
+        if voxel_films_wanted(spec, need) and _voxel_conduction(spec, backend, need, tet_ok=tet_ok):
+            film_keep = {}
             try:
                 own_r = full_owner(N, Nz, h, ginfo, gen_phases)
                 if tuple(own_r.shape) == tuple(labels.shape):
-                    got = voxel_films(spec, ginfo, gen_phases, labels, own_r, h, log)
+                    got = voxel_films(spec, ginfo, gen_phases, labels, own_r, h, log, keep=film_keep)
                     if got is not None:
                         contact_mask, film_stats = got
                         _VOXEL_FILMS["on"] = True
+                        _VOXEL_FILMS["rn"] = film_keep.get("rn")
             except Exception as e:                                   # noqa: BLE001
                 log(f"   !! the resin films between touching particles could not be drawn ({type(e).__name__}: {e}); "
                     f"touching particles are joined on the voxels in this run")
+            if _VOXEL_FILMS["on"]:
+                try:
+                    _BRIDGES["B"] = voxel_bridges(spec, ginfo, labels, own_r, h, contact_mask, film_keep,
+                                                  aid=(aniso_th or {}).get("aid"), log=log)
+                    if _BRIDGES["B"] is not None and film_stats is not None:
+                        film_stats["bridges"] = dict(_BRIDGES["B"]["stats"])
+                except Exception as e:                               # noqa: BLE001
+                    log(f"   !! the sub-voxel bridges (gap voxels, contact links) could not be drawn "
+                        f"({type(e).__name__}: {e}); the voxel solves of this run go without them")
+            del film_keep
         counts = np.bincount(labels.ravel(), minlength=len(table))
         vf_labels = counts / labels.size
         rinfo = {"seed": seed, "route": ginfo["route"], "seconds": ginfo["seconds"],
@@ -6028,11 +6507,12 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 vals = np.array(S.label_values(table, COND[key]["prop"]), float)
                 if key == "electrical":
                     rcpair = electrical_contacts(spec, h)
-            rcpair = _film_rc(rcpair, vals)
+            rcpair = _film_rc(rcpair, vals, rfilm=film_rint(spec, h) if key == "thermal" else None,
+                              v_film=film_value(spec, COND[key]["prop"]), rc_film=key == "thermal")
             out = _cond_solve(key, labels, vals, spec, h, backend, prog, log, event, should_stop,
                               viewer if first else None, first, rpair=rpair,
                               cmask=contact_mask if rcpair is not None else None, rcpair=rcpair, pre=pre_cond,
-                              aniso=aniso_th if key == "thermal" else None, geo=tet_geo)
+                              aniso=aniso_th if key == "thermal" else None, geo=tet_geo, bridges=_BRIDGES["B"])
             res_r[key] = out
             samples.setdefault(key, []).append(np.diag(out["tensor"]))
             if first:
@@ -6073,10 +6553,18 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             prog.stage("EMI · complex admittivity",
                        f"{len(freqs)} frequencies × {len(edirs)} in-plane direction(s), sigma + j w eps",
                        units=0.0 if any(k[0] == "emi" for k in pre_cond) else 1.0)
-            log(f"    EMI: the RVE solved with complex admittivity at {len(freqs)} frequencies (x and y, {ebc})")
+            def emi_x(fq):
+                X = emi_inputs(spec, table, fq, h, contact_mask)
+                if X is not None and not X["bridged"]:
+                    X["labels"] = labels
+                return X
+            with_films = _VOXEL_FILMS["on"] and contact_mask is not None
+            log(f"    EMI: the RVE solved with complex admittivity at {len(freqs)} frequencies (x and y, {ebc})"
+                + ("; with the resin films, gap voxels and contact links of the voxel solves" if with_films else ""))
             kap, recs = CC.spectrum(labels, table, freqs, directions=edirs, bc=ebc, tol=min(opts["tol"], 1e-7),
                                     should_stop=should_stop, log=log,
-                                    pre={k[1:]: v for k, v in pre_cond.items() if k[0] == "emi"})
+                                    pre={k[1:]: v for k, v in pre_cond.items() if k[0] == "emi"},
+                                    inputs=emi_x if with_films else None)
             res_r["emi_complex"] = {"freq_hz": freqs.tolist(), "kappa_re": kap.real.tolist(),
                                     "kappa_im": kap.imag.tolist(), "records": recs,
                                     "directions": ["xyz"[d] for d in edirs], "bc": ebc}

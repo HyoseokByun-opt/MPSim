@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 
+from . import fines as FN
 from . import geometry as G
 from . import materials as M
 from . import shapes as SH
@@ -464,6 +465,11 @@ def _size_distribution(dist, size_um, unit, where, particles=True):
             g_lo, g_hi = G.scale_bounds(out)
             if g_hi <= g_lo * (1 + 1e-9):
                 raise ValueError(f"{where}: no size lies between the bounds of the distribution")
+            # the volume cut off by the bounds; the part below d_min may join the matrix (fines, 5.17.1)
+            cs = G.cut_shares(out)
+            out.update(vol_below=cs["vol_below"], vol_above=cs["vol_above"])
+            if "fine_edges" in cs:
+                out["fines"] = {"edges_um": [x * float(size_um["d"]) for x in cs["fine_edges"]], "w": cs["fine_w"]}
         return out, size_um
     tu = dist.get("unit", "um")
     if tu not in G.UNIT_TO_UM:
@@ -484,7 +490,11 @@ def _size_distribution(dist, size_um, unit, where, particles=True):
     size_um = _rescale(size_um, mean)
     out = {"type": "table", "edges": [float(x) for x in edges / mean], "p": [float(x) for x in pn],
            "basis": basis, "form": info["form"], "d_mean_um": mean,
-           "file": str(dist.get("file") or "")[:120]}
+           "file": str(dist.get("file") or "")[:120],
+           # the volume cut off below d_min and above d_max; the part below may join the matrix (fines, 5.17.1)
+           "vol_below": info["vol_below"], "vol_above": info["vol_above"]}
+    if "fine_edges" in info and bound("d_min", tu) is not None:
+        out["fines"] = {"edges_um": info["fine_edges"], "w": info["fine_w"]}
     return out, size_um
 
 
@@ -786,6 +796,10 @@ def normalize(form):
                 "overlap": bool(ph.get("overlap")) and shape not in G.NON_PARTICLE,
                 "gap_frac": _num(ph.get("gap_frac", 0.0) or 0.0, f"minimum gap of {where}", 0.0, 1.0),
                 "shell": shell, "r_int": r_int, "r_contact": r_contact, "rc_elec": rc_elec, "stack_layers": layers,
+                # the sizes below d_min (5.17.1): "matrix" - a fine suspension in the resin between the coarse
+                # particles (fines.py, two-scale), "spread" - drawn as the sizes above (up to 5.17.0)
+                "fines_mode": "spread" if (ph.get("fines") or (ph.get("dist") or {}).get("fines")) == "spread"
+                else "matrix",
                 # a slab of the RVE the filler is confined to (None: the whole RVE);
                 # its content is then the vol % of that slab
                 "section": section,
@@ -848,6 +862,22 @@ def normalize(form):
             if mregs:
                 fr = _matrix_region_shares(fr, mprops, phases, mregs)
             out["composition"] = fr
+            # the sizes below d_min as part of the matrix (5.17.1, fines.py): the coarse particles are drawn at
+            # their own content, the resin with the fines is the matrix; a matrix region keeps the old way
+            fl = [] if mregs or out["matrix"].get("void") else [(ph, FN.phase_fines(ph)) for ph in phases]
+            fl = [(ph, fi) for ph, fi in fl if fi is not None and ph["vf"] > 0]
+            if fl:
+                fines = []
+                for ph, fi in fl:
+                    ph["vf_total"] = ph["vf"]
+                    fines.append((ph, fi, ph["vf"] * fi["share"]))
+                    ph["vf"] = ph["vf"] * (1.0 - fi["share"])
+                    ph["fines"] = dict(fi, vf=ph["vf_total"] * fi["share"])
+                props, summ = FN.effective(mprops, fines, sum(ph["vf"] for ph in phases))
+                if summ is not None:
+                    out["matrix"]["props_resin"] = dict(mprops)
+                    out["matrix"]["props"] = props
+                    out["fines"] = summ
         except ValueError as e:
             errors.append(str(e))
 

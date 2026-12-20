@@ -849,8 +849,9 @@ def t_restarts():
 
 
 @check("Resin films between touching particles on the voxels (5.16.0): alumina spheres at 60 vol% in epoxy, one "
-       "particle list drawn on two grids - the films per face stay within 20 % of the FEM with films and move with the grid by under 3 %, where "
-       "merged voxel faces read far above it and fall with the grid", quick=False)
+       "particle list drawn on two grids - the films per face stay within 20 % of the FEM with films and approach it from "
+       "below as the grid is refined (by under 6 %, 5.17.2: the films along each face's axis), where merged voxel faces "
+       "read far above it and fall with the grid", quick=False)
 def t_voxel_films():
     import copy as _copy
     import tempfile
@@ -891,7 +892,7 @@ def t_voxel_films():
     ref = k[("fem", 0.4)]
     dev = k[("films", 0.4)] / ref - 1.0
     grid = k[("films", 0.267)] / k[("films", 0.4)] - 1.0
-    expect(abs(dev) < 0.20 and abs(grid) < 0.03 and k[("merged", 0.4)] > 1.5 * ref,
+    expect(abs(dev) < 0.20 and 0.0 <= grid < 0.06 and k[("films", 0.267)] < ref and k[("merged", 0.4)] > 1.5 * ref,
            f"films {k[('films', 0.4)]:.3f} / {k[('films', 0.267)]:.3f}, merged {k[('merged', 0.4)]:.3f} / "
            f"{k[('merged', 0.267)]:.3f}, FEM {ref:.3f}")
     return (f"k_z films {k[('films', 0.4)]:.3f} / {k[('films', 0.267)]:.3f} W/m.K ({100 * dev:+.1f} % of the FEM's {ref:.3f}, "
@@ -934,6 +935,61 @@ def t_particle_bounds():
     expect(n2 == n_faces, f"made again: {n2} faces, first {n_faces}")
     return (f"{n_faces:,} voxel faces where two of {len(ginfo['particles']['codes'])} spheres meet, all of them and "
             f"no other; made again from the kept structure: {n2:,}")
+
+
+@check("Fines below d_min in the matrix (5.17.1): the cut volume, Maxwell-Garnett and its limits, mass, films of resin")
+def t_fines():
+    from mpsim import fines as FN
+    from mpsim import geometry as G
+    from mpsim import pipeline as PL
+    from mpsim import spec as S
+    # a volume table flat in log d from 1 to 100 um: below 10 um lies exactly half of it
+    d = list(np.geomspace(1.0, 100.0, 41))
+    _, _, info = G.psd_bins(d, [1.0] * 41, "differential", "volume", 10.0, None)
+    ed = np.concatenate([[d[0] ** 2 / math.sqrt(d[0] * d[1])], np.sqrt(np.array(d[1:]) * np.array(d[:-1])),
+                         [d[-1] ** 2 / math.sqrt(d[-1] * d[-2])]])
+    exact = math.log(10.0 / ed[0]) / math.log(ed[-1] / ed[0])
+    expect(abs(info["vol_below"] - exact) < 1e-9 and abs(sum(info["fine_w"]) - 1) < 1e-12,
+           f"share below 10 um {info['vol_below']:.6f}, exact {exact:.6f}")
+    f = {"name": "fines", "matrix": {"material_id": "epoxy"},
+         "phases": [{"material_id": "aln", "name": "AlN", "shape": "sphere", "size": {"d": 10.0, "unit": "um"},
+                     "dist": {"type": "table", "d": d, "v": [1.0] * 41, "form": "differential", "basis": "volume",
+                              "d_min": 10.0, "d_max": 100.0},
+                     "fraction": {"value": 50, "basis": "vol"}, "r_int": 0.0}],
+         "rve": {"auto": True}, "analyses": {"thermal": True}, "options": {"directions": "z"}}
+    from mpsim import calibrate as CAL
+    f = CAL.fill_props(f)
+    sp = S.normalize(f)
+    ph, mr, mp = sp["phases"][0], sp["matrix"]["props_resin"], sp["matrix"]["props"]
+    phi = ph["fines"]["vf"] / (1.0 - ph["vf"])
+    expect(abs(ph["vf"] + ph["fines"]["vf"] - 0.5) < 1e-12 and abs(ph["fines"]["vf"] - 0.5 * exact) < 1e-9,
+           f"drawn {ph['vf']:.6f} + fines {ph['fines']['vf']:.6f}")
+    kp, km = float(ph["props"]["k"]), float(mr["k"])
+    b = (kp - km) / (kp + 2 * km)
+    mg = km * (1 + 2 * phi * b) / (1 - phi * b)
+    expect(abs(mp["k"] / mg - 1) < 1e-9, f"R_int 0: k {mp['k']:.6g}, Maxwell-Garnett {mg:.6g}")
+    rho = (1 - ph["vf"]) * mp["rho"] + ph["vf"] * ph["props"]["rho"]
+    expect(abs(rho / sp["composition"]["density"] - 1) < 1e-12, f"density {rho:.6g} vs {sp['composition']['density']:.6g}")
+    # an interface that blocks all heat: the fines conduct as holes, 2 (1 - phi) / (2 + phi) of the resin
+    f2 = json.loads(json.dumps(f))
+    f2["phases"][0]["r_int"] = 1e-2
+    k_hole = S.normalize(f2)["matrix"]["props"]["k"]
+    expect(abs(k_hole / (km * 2 * (1 - phi) / (2 + phi)) - 1) < 2e-3, f"blocked fines: k {k_hole:.6g}")
+    # the films between touching particles stay resin; 'spread' keeps the old way
+    expect(PL.film_value(sp, "k") == km, "the film is not the resin")
+    f3 = json.loads(json.dumps(f))
+    f3["phases"][0]["dist"]["fines"] = "spread"
+    s3 = S.normalize(f3)
+    expect(abs(s3["phases"][0]["vf"] - 0.5) < 1e-12 and "fines" not in s3 and PL.film_value(s3, "k") is None,
+           "'spread' changed the content or the matrix")
+    # Mori-Tanaka against Hashin-Shtrikman's lower bound (they are equal for spheres in the softer phase)
+    Km, Gm = FN._kg(mr["E"], mr["nu"])
+    Kp, Gp = FN._kg(ph["props"]["E"], ph["props"]["nu"])
+    K_hs = Km + phi / (1 / (Kp - Km) + 3 * (1 - phi) / (3 * Km + 4 * Gm))
+    K_mt = mp["E"] * 1e9 / (3 * (1 - 2 * mp["nu"]))
+    expect(abs(K_mt / K_hs - 1) < 1e-9, f"bulk modulus {K_mt:.6g} vs Hashin-Shtrikman {K_hs:.6g}")
+    return (f"{100 * exact:.1f} % of a flat table below 10 um to the matrix: {100 * phi:.2f} vol% of the resin, k "
+            f"{km:.4g} -> {mp['k']:.4g} W/m.K = Maxwell-Garnett, blocked fines {k_hole:.4g} = holes, mass kept")
 
 
 @check("Conduction discretisations: FV and PuMA FE bracket a converged simple-cubic reference; FV the closer")
@@ -1062,7 +1118,8 @@ def t_tetfem():
 
 
 @check("Body-fitted tetrahedral FE in a run: thermal conductivity and permittivity of a filled epoxy (spheres with "
-       "platelets, 50 vol%) with the finite-volume cross-check, fields for the viewer; the thermal conductivity on the "
+       "platelets, 50 vol%) with the finite-volume cross-check (with its resin films, within 15 % of the FEM; up to 5.17.1 "
+       "touching voxels joined it far above), fields for the viewer; the thermal conductivity on the "
        "FEM (its own choice, thermal_method; the default from 5.12.0 to 5.14.0) keeps an interface resistance on the "
        "true surfaces", quick=False)
 def t_tetfem_pipeline():
@@ -1084,8 +1141,8 @@ def t_tetfem_pipeline():
     expect(st["method"] == "tet-fe" and st["converged"] and th.get("tet_mesh", {}).get("n_tets", 0) > 0,
            f"thermal solved by {st['method']}")
     kz, fvz = th["diag"][2], st["crosscheck"]
-    expect(0.2 < kz < fvz and di["stats"][0]["method"] == "tet-fe" and 3.0 < di["diag"][2] < 9.0,
-           f"k {kz}, FV {fvz}, eps {di['diag'][2]}")
+    expect(0.2 < kz and abs(fvz / kz - 1.0) < 0.15 and di["stats"][0]["method"] == "tet-fe" and 3.0 < di["diag"][2] < 9.0,
+           f"k {kz}, FV {fvz}, eps {di['diag'][2]}, {di['stats'][0]['method']}")
     expect(any(k.startswith("thermal_z") for k in (r.get("figures") or {})), "no thermal figure")
     # thermal on the FEM with nothing else set: an R_int on the split particle-matrix interfaces, which lowers k
     f2 = json.loads(json.dumps(f))
@@ -1171,6 +1228,257 @@ def t_e_contacts_sc():
             expect(abs(dev) < (0.03 if rce == 0 else 0.01), f"{N} cells, R_c,e {rce:g}: {s_:.4g} against {ref:.4g} S/m")
     return "; ".join(f"{N} cells{', R_c,e ' + format(rce, 'g') if rce else ''}: {s_:.4g} against {ref:.4g} S/m "
                      f"({100 * dev:+.1f} %)" for N, rce, s_, ref, dev in out)
+
+
+@check("Contact links on the voxel solvers (5.17.2): the touching silver spheres of the simple cubic cell above on the FV - "
+       "the spots conduct beside the resin films through patches of voxel faces - against the exact "
+       "resistance between two spots on a sphere, on 20 and 40 cells across the cell within 10 % (+3 to +7 % from 20 to "
+       "80 cells; the FEM within 3 %), and with a contact resistance R_c,e", quick=False)
+def t_fv_contacts_sc():
+    from mpsim import pipeline as PL
+    from mpsim import particle_input as PI
+    d, sig, t0 = 5.0, 6.3e7, 0.005
+    a = math.sqrt(2 * (d / 4) * t0)                                  # um, the spot of two touching spheres
+    out = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        rows = ["X,Y,Z,Diameter,Phase"] + [f"{2.637 + 5 * i},{2.637 + 5 * j},{2.637 + 5 * k},{d},Ag"
+                                         for i in range(2) for j in range(2) for k in range(2)]
+        open(os.path.join(td, "sc.csv"), "w").write("\n".join(rows) + "\n")
+        meta = PI.store(os.path.join(td, "store"), [(os.path.join(td, "sc.csv"), "sc.csv")])
+        for N, rce in ((20, 0.0), (40, 0.0), (20, 1e-12)):
+            f = {"name": "sc8", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+                 "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": 10.0 / N, "box": [10, 10, 10],
+                                  "classes": [{"key": meta["phases"][0]["key"], "material_id": "ag",
+                                               **({"rc_elec": rce} if rce > 0 else {})}]},
+                 "rve": {"quality": "standard"}, "analyses": {"electrical": True},
+                 "options": {"directions": "z", "cond_method": "fv", "particle_contacts": "touching"}}
+            run = os.path.join(td, f"r{N}_{rce:g}")
+            lines = []
+            PL.run(f, run, log=lambda *x, **k: lines.append(" ".join(str(v) for v in x)))
+            r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+            s_ = float(r["properties"]["electrical"]["diag"][2])
+            rs = _spots_on_sphere(d / 2, a) / (sig * 1e-6) if rce == 0 else (
+                1 / (2 * sig * a * 1e-6) + rce / (math.pi * (a * 1e-6) ** 2))
+            ref = 1.0 / (rs * d * 1e-6)
+            dev = s_ / ref - 1.0
+            out.append((N, rce, s_, ref, dev))
+            expect(any("24 of 24 contact links take part" in ln for ln in lines), f"{N} cells: the contact links")
+            expect(abs(dev) < 0.10, f"{N} cells, R_c,e {rce:g}: {s_:.4g} against {ref:.4g} S/m")
+    return "; ".join(f"{N} cells{', R_c,e ' + format(rce, 'g') if rce else ''}: {s_:.4g} against {ref:.4g} S/m "
+                     f"({100 * dev:+.1f} %)" for N, rce, s_, ref, dev in out)
+
+
+@check("Contacts across the resin on the voxel solvers (5.17.2): silver spheres 5 um on a simple cubic cell with a gap of "
+       "10 % of the diameter (1 and 2 voxels), each joined to its six neighbours by the network (6 contacts a particle) - "
+       "the FV joins them from voxel to voxel (links in its operator), the FEM between vertices - against the exact "
+       "resistance between two spots on a sphere, per column a chain at the lattice spacing: the FV within 10 %, the FEM "
+       "within 5 % (a first design's resin columns carried at most a filler voxel face each); with one contact a particle "
+       "(pairs, no path) sigma stays near the resin's", quick=False)
+def t_fv_links_gap():
+    from mpsim import pipeline as PL
+    from mpsim import particle_input as PI
+    d, sig, t0, g = 5.0, 6.3e7, 0.005, 0.10
+    a = math.sqrt(2 * (d / 4) * t0)                                  # um, the spot of the pair (R_eff = d / 4)
+    sp = d * (1 + g)
+    box = 2 * sp
+    ref = 1.0 / (_spots_on_sphere(d / 2, a) / (sig * 1e-6) * sp * 1e-6)
+    out = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        rows = ["X,Y,Z,Diameter,Phase"] + [f"{0.53 * sp + sp * i},{0.47 * sp + sp * j},{0.51 * sp + sp * k},{d},Ag"
+                                         for i in range(2) for j in range(2) for k in range(2)]
+        open(os.path.join(td, "sc.csv"), "w").write("\n".join(rows) + "\n")
+        meta = PI.store(os.path.join(td, "store"), [(os.path.join(td, "sc.csv"), "sc.csv")])
+        for m, N in (("fv", 22), ("fv", 44), ("tet", 22)):
+            f = {"name": "scg", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+                 "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": box / N, "box": [box] * 3,
+                                  "classes": [{"key": meta["phases"][0]["key"], "material_id": "ag"}]},
+                 "rve": {"quality": "standard"}, "analyses": {"electrical": True},
+                 "options": {"directions": "z", "cond_method": m, "particle_contacts": 6}}
+            run = os.path.join(td, f"r{m}{N}")
+            lines = []
+            PL.run(f, run, log=lambda *x, **k: lines.append(" ".join(str(v) for v in x)))
+            r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+            s_ = float(r["properties"]["electrical"]["diag"][2])
+            dev = s_ / ref - 1.0
+            out.append((m, N, s_, dev))
+            if m == "fv":
+                expect(any("24 of 24 contact links take part, 24 of them from voxel to voxel" in ln for ln in lines),
+                       f"FV {N} cells: the links across the resin")
+            expect(abs(dev) < (0.10 if m == "fv" else 0.05), f"{m} {N} cells: {s_:.4g} against {ref:.4g} S/m")
+        # one contact a particle: four pairs, no path across the cell - the links are limited with the silver the
+        # contrast policy lowers (left at the metal's conductance they gave 2.8e-7 S/m through the flakes' plane)
+        f = {"name": "scg", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+             "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": box / 22, "box": [box] * 3,
+                              "classes": [{"key": meta["phases"][0]["key"], "material_id": "ag"}]},
+             "rve": {"quality": "standard"}, "analyses": {"electrical": True},
+             "options": {"directions": "zx", "cond_method": "fv", "particle_contacts": 1}}
+        PL.run(f, os.path.join(td, "pairs"), log=lambda *x, **k: None)
+        r = json.load(open(os.path.join(td, "pairs", "result.json"), encoding="utf-8"))
+        sp_ = [float(x) for x in r["properties"]["electrical"]["diag"] if x is not None]
+        expect(max(sp_) < 1e-11, f"pairs without a path: sigma {sp_} S/m should stay near the resin's")
+    return (f"exact {ref:.4g} S/m; " + "; ".join(f"{'FV' if m == 'fv' else 'FEM'} {N} cells {s_:.4g} ({100 * dev:+.1f} %)"
+                                                for m, N, s_, dev in out)
+            + f"; pairs without a path {max(sp_):.3g} S/m")
+
+
+@check("EMI sweep with the films and contact links of the voxel solves (5.17.2): the silver cell of the check above "
+       "(spheres 10 % apart, joined across the resin) solved at 1 MHz - 10 GHz with complex admittivity, in the job's "
+       "pool and in the main process: sigma within 0.1 % of the run's DC electrical conductivity at every frequency "
+       "(up to 5.17.1 the sweep solved the labels as drawn, these spheres apart)", quick=False)
+def t_emi_links():
+    from mpsim import pipeline as PL
+    from mpsim import particle_input as PI
+    d, g = 5.0, 0.10
+    sp = d * (1 + g)
+    box = 2 * sp
+    out = []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        rows = ["X,Y,Z,Diameter,Phase"] + [f"{0.53 * sp + sp * i},{0.47 * sp + sp * j},{0.51 * sp + sp * k},{d},Ag"
+                                         for i in range(2) for j in range(2) for k in range(2)]
+        open(os.path.join(td, "sc.csv"), "w").write("\n".join(rows) + "\n")
+        meta = PI.store(os.path.join(td, "store"), [(os.path.join(td, "sc.csv"), "sc.csv")])
+        for par in ("auto", "off"):
+            f = {"name": "scg", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+                 "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": box / 22, "box": [box] * 3,
+                                  "classes": [{"key": meta["phases"][0]["key"], "material_id": "ag"}]},
+                 "rve": {"quality": "standard"}, "analyses": {"electrical": True, "emi": True},
+                 "options": {"directions": "x", "cond_method": "fv", "particle_contacts": 6, "parallel_solves": par,
+                             "emi": {"f_min_hz": 1e6, "f_max_hz": 1e10, "n_freq": 3, "fullwave": False,
+                                     "thickness_mm": 1.0}}}
+            run = os.path.join(td, f"r_{par}")
+            lines = []
+            PL.run(f, run, log=lambda *x, **k: lines.append(" ".join(str(v) for v in x)))
+            r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+            sdc = float(r["properties"]["electrical"]["diag"][0])
+            sw = [float(x) for x in r["properties"]["emi"]["complex"]["sigma_eff"]]
+            expect(any("with the resin films, gap voxels and contact links" in ln for ln in lines),
+                   f"{par}: the sweep with the films and links")
+            dev = max(abs(x / sdc - 1.0) for x in sw)
+            expect(dev < 1e-3, f"{par}: sweep {sw[0]:.5g} .. {sw[-1]:.5g} against DC {sdc:.5g} S/m")
+            out.append((par, sdc, sw[0], dev))
+    return "; ".join(f"{'pool' if p == 'auto' else 'main process'}: DC {a:.5g}, sweep {b:.5g} S/m ({100 * dv:.3f} %)"
+                     for p, a, b, dv in out)
+
+
+@check("Joule heating with the films and contact links of the voxel solves (5.17.2): the Joule preset's joint (silver "
+       "spheres 45 vol%, film 25 um) at 20 C and a negligible current - the potential's sigma_eff = J L / V within 0.1 % "
+       "of the run's electrical conductivity sigma_zz, the same contacts in both (up to 5.17.1 the potential joined "
+       "touching voxels and missed the contacts across the resin: 0.93 against 1.38 MS/m)", quick=False)
+def t_joule_links():
+    from mpsim import pipeline as PL
+    import copy
+    P = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mpsim", "data", "presets.json"),
+                       encoding="utf-8"))["presets"]
+    f = copy.deepcopy([p for p in P if p["id"] == "joule_eca_joint"][0]["form"])
+    f["analyses"] = {"joule": True, "electrical": True}
+    f["options"]["joule"].update(values="1e3", T_amb=20.0)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        lines = []
+        PL.run(f, os.path.join(td, "r"), log=lambda *x, **k: lines.append(" ".join(str(v) for v in x)))
+        r = json.load(open(os.path.join(td, "r", "result.json"), encoding="utf-8"))
+    sz = float(r["properties"]["electrical"]["diag"][2])
+    sj = float(r["properties"]["joule"]["steps"][0]["sigma_eff"])
+    expect(any("Joule heating, electric potential:" in ln and "from voxel to voxel" in ln for ln in lines),
+           "the potential with the contact links")
+    expect(abs(sj / sz - 1.0) < 1e-3, f"Joule {sj:.6g} against electrical {sz:.6g} S/m")
+    return f"Joule {sj:.6g}, electrical {sz:.6g} S/m ({100 * (sj / sz - 1):+.4f} %)"
+
+
+@check("Resin films on the voxel solvers (5.17.2): alumina spheres 4 um on a simple cubic cell with a 1 % gap (40 nm), "
+       "drawn off the lattice - a gap inside a voxel is a gap voxel of the resin's length and every film takes "
+       "max(t0, gap) as on the FEM: k_z on 10 and 20 cells across a particle within 5 % of the FEM's 1.243 W/m.K on 50 "
+       "cells (the voxel solve of 5.17.1: 0.994 / 1.072); R_c in series with the films lowers k as on the FEM "
+       "(k(R_c) / k(0) within 3 % of the FEM's)", quick=False)
+def t_fv_films_sc():
+    from mpsim import pipeline as PL
+    from mpsim import particle_input as PI
+    D, gap, ref = 4.0, 0.01, 1.243
+    a_ = D * (1 + gap)
+    box = 2 * a_
+    k = {}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        for dh in (10, 20):
+            h = D / dh
+            off = (0.31 * h, 0.17 * h, 0.43 * h)
+            rows = ["X,Y,Z,Diameter,Phase"] + [
+                ",".join(repr(((n + 0.5) * a_ + o) % box) for n, o in zip((i, j, l), off)) + f",{D},Al2O3"
+                for i in range(2) for j in range(2) for l in range(2)]
+            csv = os.path.join(td, f"sc{dh}.csv")
+            open(csv, "w").write("\n".join(rows) + "\n")
+            meta = PI.store(os.path.join(td, f"store{dh}"), [(csv, f"sc{dh}.csv")])
+            cases = [("fv", 0.0)] + ([("fv", 2e-7), ("tet", 0.0), ("tet", 2e-7)] if dh == 20 else [])
+            for m, rc in cases:
+                f = {"name": "scgap", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+                     "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": h, "box": [box] * 3,
+                                      "classes": [{"key": meta["phases"][0]["key"], "material_id": "al2o3",
+                                                   **({"r_contact": rc} if rc else {})}]},
+                     "rve": {"quality": "fast"}, "analyses": {"thermal": True},
+                     "options": {"directions": "z", "thermal_method": m}}
+                run = os.path.join(td, f"r{dh}_{m}_{rc:g}")
+                PL.run(f, run, log=lambda *x, **kw: None)
+                r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+                k[(dh, m, rc)] = float(r["properties"]["thermal"]["diag"][2])
+    dev = [k[(dh, "fv", 0.0)] / ref - 1.0 for dh in (10, 20)]
+    q_fv = k[(20, "fv", 2e-7)] / k[(20, "fv", 0.0)]
+    q_fem = k[(20, "tet", 2e-7)] / k[(20, "tet", 0.0)]
+    expect(all(abs(x) < 0.05 for x in dev), f"k_z {k[(10, 'fv', 0.0)]:.4f} / {k[(20, 'fv', 0.0)]:.4f} against {ref}")
+    expect(abs(q_fv / q_fem - 1.0) < 0.03 and q_fv < 0.95, f"R_c: FV x{q_fv:.3f}, FEM x{q_fem:.3f}")
+    return (f"k_z {k[(10, 'fv', 0.0)]:.4f} / {k[(20, 'fv', 0.0)]:.4f} W/m.K on 10 / 20 cells ({100 * dev[0]:+.1f} / "
+            f"{100 * dev[1]:+.1f} % of the FEM's {ref}); R_c 2e-7 m2K/W: FV x{q_fv:.3f}, FEM x{q_fem:.3f}")
+
+
+@check("Resin films along the face's axis (5.17.2): a simple cubic lattice of touching alumina spheres (4 um, epoxy) in a "
+       "cube of 5 diameters, aligned or turned about z by atan(4/3) (125 spheres either way), 30 cells across a sphere - "
+       "k_xx of the turned lattice within 3 % of the aligned one, and within 5 % with R_int 2e-7 m2K/W on the films; the "
+       "normal gap on every face (as up to 5.17.1) reads the turned lattice higher", quick=False)
+def t_films_axial():
+    from mpsim import films as FL
+    from mpsim import pipeline as PL
+    from mpsim import particle_input as PI
+    D, dh = 4.0, 30
+    h, L = D / dh, 5 * D
+    off = np.array([0.31, 0.17, 0.43]) * h
+    k = {}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        for turned in (False, True):
+            a1, a2 = ((np.array([3.0, 4, 0]) * D / 5, np.array([-4.0, 3, 0]) * D / 5) if turned
+                      else (np.array([D, 0.0, 0]), np.array([0.0, D, 0])))
+            pts = {}
+            for i in range(-10, 11):
+                for j in range(-10, 11):
+                    for l in range(5):
+                        c = (i * a1 + j * a2 + l * np.array([0.0, 0, D]) + off) % L
+                        pts[tuple(np.round(c, 6) % L)] = c
+            expect(len(pts) == 125, f"{len(pts)} spheres")
+            rows = ["X,Y,Z,Diameter,Phase"] + [",".join(repr(float(x)) for x in c) + f",{D},Al2O3" for c in pts.values()]
+            csv = os.path.join(td, f"sc{int(turned)}.csv")
+            open(csv, "w").write("\n".join(rows) + "\n")
+            meta = PI.store(os.path.join(td, f"store{int(turned)}"), [(csv, f"sc{int(turned)}.csv")])
+            for axial, ri in ((True, 0.0), (True, 2e-7), (False, 0.0)):
+                if not axial and not turned:
+                    continue
+                f = {"name": "axial", "source": "particle_list", "matrix": {"material_id": "epoxy"},
+                     "particles_in": {"dir": meta["dir"], "unit": "um", "voxel": h, "box": [L] * 3,
+                                      "classes": [{"key": meta["phases"][0]["key"], "material_id": "al2o3",
+                                                   **({"r_int": ri} if ri else {})}]},
+                     "rve": {"quality": "fast"}, "analyses": {"thermal": True},
+                     "options": {"directions": "x", "thermal_method": "fv"}}
+                run = os.path.join(td, f"r{int(turned)}_{int(axial)}_{ri:g}")
+                FL.AXIAL = axial
+                try:
+                    PL.run(f, run, log=lambda *x, **kw: None)
+                finally:
+                    FL.AXIAL = True
+                r = json.load(open(os.path.join(run, "result.json"), encoding="utf-8"))
+                k[(turned, axial, ri)] = float(r["properties"]["thermal"]["diag"][0])
+    d0 = k[(True, True, 0.0)] / k[(False, True, 0.0)] - 1.0
+    dr = k[(True, True, 2e-7)] / k[(False, True, 2e-7)] - 1.0
+    dn = k[(True, False, 0.0)] / k[(False, True, 0.0)] - 1.0
+    expect(abs(d0) < 0.03 and abs(dr) < 0.05 and dn > d0,
+           f"turned / aligned: {100 * d0:+.1f} %, R_int {100 * dr:+.1f} %, normal gap {100 * dn:+.1f} %")
+    return (f"k_xx aligned {k[(False, True, 0.0)]:.4f}, turned {k[(True, True, 0.0)]:.4f} W/m.K ({100 * d0:+.1f} %); "
+            f"R_int 2e-7: {k[(False, True, 2e-7)]:.4f} / {k[(True, True, 2e-7)]:.4f} ({100 * dr:+.1f} %); the normal "
+            f"gap on every face turned {k[(True, False, 0.0)]:.4f} ({100 * dn:+.1f} %)")
 
 
 @check("Electrical contacts on the FEM (5.13.0): silver spheres 5 um at 45 vol% in epoxy - the structure as drawn has "
@@ -2459,7 +2767,8 @@ def t_cal_cte():
 
 
 @check("Calibration with touching particles: R_c = 2·R_int recovers R_int; R_int alone is flagged when no value reaches "
-       "the measurement; R_int with R_c from one sample is a combination; every parameter set is recorded", quick=False)
+       "the measurement - with the resin films nothing bypasses it, merged voxel faces and the spots of a conductive "
+       "filler do; R_int with R_c from one sample is a combination; every parameter set is recorded", quick=False)
 def t_cal_contacts():
     import json
     from mpsim import calibrate as CA
@@ -2499,8 +2808,17 @@ def t_cal_contacts():
         # R_int alone with free contacts, against a value below the matrix
         b = run("alone", [{"path": "phases.0.r_int", "label": "R", "lo": 1e-10, "hi": 1e-6}],
                 [dict(meas[0], value=0.05)])
-        expect(b["unknowns"][0].get("unreached") and b["contact_bypass"] == ["F"], "R_int alone: not flagged as unreached")
-        expect(any("lies below every value" in n and "touch" in n for n in b["notes"]), "R_int alone: no reason given")
+        # with the resin films (the default) R_int acts on the films as well (5.17.1): nothing bypasses it, and the
+        # note gives no contact reason; merged voxel faces and the spots of a conductive filler (R_c) bypass it
+        expect(b["unknowns"][0].get("unreached") and b["contact_bypass"] == [], "R_int alone: not flagged as unreached")
+        expect(any("lies below every value" in n and "touch" not in n for n in b["notes"]), "R_int alone: no note")
+        u_r = [CA._Unknown({"path": "phases.0.r_int", "label": "R", "lo": 1e-10, "hi": 1e-6})]
+        merged = json.loads(json.dumps(base))
+        merged.setdefault("options", {})["tet_overlap"] = "merged"
+        silver = json.loads(json.dumps(base))
+        silver["phases"][0]["props"]["sigma"] = 6.3e7
+        expect(CA.contact_bypass(merged, u_r) == ["F"] and CA.contact_bypass(silver, u_r) == ["F"]
+               and CA.contact_bypass(base, u_r) == [], "contact bypass: merged / conductive / films")
         # R_int and R_c from one sample: a combination, said in one note
         c = run("both", [{"path": "phases.0.r_int", "label": "R", "lo": 1e-10, "hi": 1e-6},
                          {"path": "phases.0.r_contact", "label": "Rc", "lo": 1e-10, "hi": 1e-6}])

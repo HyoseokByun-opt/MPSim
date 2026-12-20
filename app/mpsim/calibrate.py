@@ -62,6 +62,7 @@ import time
 import numpy as np
 
 from . import analytical as AN
+from . import bridges as BR
 from . import doe as DOE
 from . import generate as GEN
 from . import geometry as GEO
@@ -458,6 +459,8 @@ def _validate(job):
             errors.append(f"'{u.get('label') or p}': the upper bound must exceed the lower bound")
         if u.get("scale", "log") == "log" and lo <= 0:
             errors.append(f"'{u.get('label') or p}': a log scale needs a positive lower bound")
+    if meas and not any(_fits(m) for m in meas):
+        errors.append("At least one measurement must be used for the fit (the others may be checks)")
     for i, m in enumerate(meas):
         if m.get("property") not in PROPERTIES:
             errors.append(f"Measurement {i+1}: unknown property '{m.get('property')}'")
@@ -644,12 +647,52 @@ def _prepare(job, base, unknowns, out_dir, limits, log, should_stop):
                                "nz": int(plan["Nz"]) if film else None, "table": spec["labels"]}, "split": split}
             else:
                 log(f"   sample {i+1}: the {PROPERTIES[prop]['label'].lower()} on the voxels ({why})")
+        # a sample on the voxels is solved as the run solves it (5.17.1): the resin films between touching
+        # particles in its contact mask (pipeline.voxel_films, the default), the particles' anisotropic
+        # conductivities turned with them, the rarefied gas of small pores - a calibration on other physics than
+        # the run's would give values that mean something else there
+        films, aniso, gas_factor, bridges = False, None, None, None
+        kept = {}
+        film_rn = None
+        if tet is None and solver_ == "cond":
+            Nz = int(plan["Nz"]) if film else None
+            own = None
+            if PL.voxel_films_wanted(spec, need) and len((ginfo.get("particles") or {}).get("codes", [])):
+                try:
+                    own = PL.full_owner(plan["N"], Nz, plan["h_um"], ginfo, gen_phases)
+                    if tuple(own.shape) == tuple(labels.shape):
+                        got = PL.voxel_films(spec, ginfo, gen_phases, labels, own, plan["h_um"],
+                                             log if i == 0 else (lambda *a, **k: None), keep=kept)
+                        if got is not None:
+                            cmask, fst = got
+                            films = True
+                            film_rn = kept.get("rn")
+                            log(f"   sample {i+1}: resin films between touching particles as in the run - "
+                                f"{fst['film_pairs']:,} pairs on {fst['film_faces']:,} voxel faces")
+                except Exception as e:                                   # noqa: BLE001
+                    log(f"   sample {i+1}: !! the resin films could not be drawn ({type(e).__name__}: {e}); touching "
+                        f"particles are joined on the voxels, as a run would")
+            if prop == "k":
+                aniso = PL.thermal_aniso(spec, labels, ginfo, gen_phases, plan["h_um"], None, own=own)
+                gas_factor = _gas_factor(spec, labels, plan["h_um"])
+            if films:
+                # the sub-voxel bridges as in the run (gap voxels, contact links of conductive fillers)
+                try:
+                    bridges = PL.voxel_bridges(spec, ginfo, labels, own, plan["h_um"], cmask, kept,
+                                               aid=(aniso or {}).get("aid"), log=log if i == 0 else None)
+                except Exception as e:                                   # noqa: BLE001
+                    log(f"   sample {i+1}: !! the sub-voxel bridges could not be drawn ({type(e).__name__}: {e})")
+        del kept
         log(f"   sample {i+1} ({m.get('label') or 'measurement ' + str(i + 1)}): grid {plan['N']}³, voxel "
             f"{plan['h_um']:.4g} µm, " + ", ".join(f"{t['name']} {100 * v:.1f}%" for t, v in zip(spec["labels"], vf))
             + (f" · {PROPERTIES[prop]['label'].lower()} by the body-fitted tetrahedral FEM" if tet else ""))
         samples.append({"i": i, "m": m, "form": form, "spec": spec, "plan": plan, "labels": labels,
                         "lab_path": None, "cmask": cmask, "cm_path": None, "area_ratio": area_ratio,
-                        "vf": vf.tolist(), "film": film, "theory_ok": _theory_k(spec) is not None, "tet": tet})
+                        "vf": vf.tolist(), "film": film, "theory_ok": _theory_k(spec) is not None, "tet": tet,
+                        "films": films, "aniso": aniso, "aniso_path": None, "gas_factor": gas_factor,
+                        "bridges": bridges, "labc_path": None, "film_rn": film_rn,
+                        "ginfo": ginfo if aniso is not None else None,
+                        "gen_phases": gen_phases if aniso is not None else None})
     return samples
 
 
@@ -683,7 +726,8 @@ def _tet_value(sample, theta_form, tol, should_stop, log):
             if len(net["sel"]):
                 cl = PL.conduction_contact_links(spec, net, tt["mesh"], tt["geo"], "thermal", v_used, r_c=r_c)
                 lk = cl["links"] if cl["n"] else None
-            system, sys_key = TF.assemble(tt["mesh"], v_used, r_int=r_int, r_c=r_c, links=lk), key
+            system, sys_key = TF.assemble(tt["mesh"], v_used, r_int=r_int, r_c=r_c, links=lk,
+                                          k_film=PL.film_value(spec, "k")), key
         out.append(float(TF.conductivity(tt["mesh"], v_used, di, tol=tol, should_stop=should_stop,
                                          system=system)["k_eff"]))
     return float(np.mean(out))
@@ -780,15 +824,43 @@ def _cond_tasks(sample, theta_form, tol, pool, tag):
     key = PROPERTIES[prop]["key"]
     spec = S.normalize(theta_form)
     h = sample["plan"]["h_um"]
+    an = None
     if prop == "k":
-        vals = PL.thermal_values(spec)
+        vals = PL.thermal_values(spec, sample.get("gas_factor"))
         rpair, rcpair = PL.thermal_interfaces(spec, h, sample["area_ratio"])
+        rcpair = PL._film_rc(rcpair, vals, rfilm=PL.film_rint(spec, h), on=bool(sample.get("films")),
+                              v_film=PL.film_value(spec, "k"), rc_film=True, rn=sample.get("film_rn"))
+        if sample.get("aniso") is not None:
+            # the tensors of this parameter set on the particles' cells of the structure (kept once)
+            a0 = sample["aniso"]
+            an = PL.thermal_aniso(spec, sample["labels"], sample["ginfo"], sample["gen_phases"], h, None,
+                                  aid=a0.get("aid"))
+            an = {"label_axes": an["label_axes"], "K": an["K"], "aid": sample.get("aniso_path")}
     else:
         vals = np.array(S.label_values(spec["labels"], prop), float)
         rpair = None
         rcpair = PL.electrical_contacts(spec, h) if prop == "sigma" else None
+        rcpair = PL._film_rc(rcpair, vals, on=bool(sample.get("films")), v_film=PL.film_value(spec, prop))
     tasks = []
     cache = {}
+    bri = (PL.bridged_inputs(sample["bridges"], spec, key, vals, rpair, rcpair, an)
+           if sample.get("bridges") is not None and sample.get("labc_path") else None)
+    if bri is not None:
+        for d in _dirs(m):
+            di = "xyz".index(d)
+            vb, axes, _, lk = BR.contrast(bri["labels"], bri["vals"], bri["axes"], bri["links"], di,
+                                      spec["options"]["contrast_cap"], cache, film=bool(sample["film"]),
+                                      edges=bri["edges"])
+            tasks.append((PAR.cond_task, {"labels": sample["labc_path"], "vals": vb, "d": d, "tol": tol,
+                                          "backend": "fv", "rpair": bri["rpair"], "rcpair": bri["rcpair"],
+                                          "cmask": sample["cm_path"] if bri["rcpair"] is not None else None,
+                                          "voxel_m": h * 1e-6, "fields": False, "tmp": pool.tmp, "key": key,
+                                          "kind": PL.COND[key]["kind"], "film": sample["film"], "bridged": True,
+                                          "links": lk,
+                                          "aniso": {"label_axes": axes, "K": bri["aniso"]["K"],
+                                                    "aid": bri["aniso"].get("aid")},
+                                          "name": f"{tag} · sample {sample['i'] + 1} {d}"}))
+        return tasks
     for d in _dirs(m):
         di = "xyz".index(d)
         v_used, _ = CD.contrast_policy(sample["labels"], vals, di, spec["options"]["contrast_cap"], cache, film=bool(sample["film"]))
@@ -796,9 +868,26 @@ def _cond_tasks(sample, theta_form, tol, pool, tag):
                                       "backend": "fv", "rpair": rpair, "rcpair": rcpair,
                                       "cmask": sample["cm_path"] if rcpair is not None else None,
                                       "voxel_m": h * 1e-6, "fields": False, "tmp": pool.tmp, "key": key,
-                                      "kind": PL.COND[key]["kind"], "film": sample["film"],
+                                      "kind": PL.COND[key]["kind"], "film": sample["film"], "aniso": an,
                                       "name": f"{tag} · sample {sample['i'] + 1} {d}"}))
     return tasks
+
+
+def _gas_factor(spec, labels, h):
+    """The rarefied-gas factor of the gas in the pores, as the run applies it (options.knudsen): None without."""
+    opts = spec["options"]
+    void_labels = [i for i, t in enumerate(spec["labels"]) if t["props"]["E"] <= 0]
+    if not (opts.get("knudsen") and void_labels):
+        return None
+    from . import morphology as MO
+    from . import poro as PO
+    void_mask = np.isin(labels, void_labels)
+    if not void_mask.any():
+        return None
+    lt = MO.local_thickness(void_mask)
+    d_pore = float(lt[void_mask].mean()) * h * 1e-6
+    kn = PO.knudsen(d_pore, opts["gas"], opts["temperature_K"])
+    return PO.gas_conductivity_factor(kn["knudsen_number"], opts["gas"]["gamma"], opts["gas"]["prandtl"])[0]
 
 
 def _tet_cond_value(sample, theta_form, tol, should_stop, log):
@@ -947,9 +1036,17 @@ def _grid(p):
     return ax, np.array(list(itertools.product(ax, repeat=p))) if p > 1 else ax[:, None]
 
 
-def _posterior(gps, samples, unknowns, Ug, model_unc):
+def _fits(m):
+    """Whether a measurement takes part in the fit ("fit", the default) or is only predicted and compared
+    ("check": a held-out measurement that tests the calibrated model, 5.17.1)."""
+    return (m.get("role") or "fit") != "check"
+
+
+def _posterior(gps, samples, unknowns, Ug, model_unc, ll_out=None):
     """Log posterior on the grid points Ug and the surrogate's mean and sd per
-    measurement there."""
+    measurement there. Measurements held out as checks are predicted, not
+    fitted. ll_out, if given, receives the log-likelihood of each fitted
+    measurement on the grid (for the leave-one-out predictions)."""
     lp = np.zeros(len(Ug))
     for j, u in enumerate(unknowns):
         lp += u.log_prior(Ug[:, j])
@@ -965,11 +1062,41 @@ def _posterior(gps, samples, unknowns, Ug, model_unc):
         mu, sd = gp.predict(Ug, return_std=True)
         mus.append(mu)
         sds.append(sd)
+        if not _fits(s["m"]):
+            continue
         sm = math.log(1.0 + float(s["m"].get("rel_unc") or 0.05))
         var = sm * sm + model_unc * model_unc + sd * sd
         r = math.log(float(s["m"]["value"])) - mu
-        lp += -0.5 * r * r / var - 0.5 * np.log(var)
+        ll = -0.5 * r * r / var - 0.5 * np.log(var)
+        lp += ll
+        if ll_out is not None:
+            ll_out[s["i"]] = ll
     return lp, np.array(mus), np.array(sds)
+
+
+def _predictive(lp, mu, sd, extra_var):
+    """The calibrated model's prediction of one measurement: the posterior (log density lp on the grid) carried
+    through the surrogate (mean mu, sd sd, ln units) - median and 95 % interval of ln y, with extra_var (the model
+    uncertainty) added. Sampled on the grid: each point a normal of its own."""
+    w = np.exp(lp - np.max(lp))
+    w /= w.sum()
+    keep = w > w.max() * 1e-6
+    w, m_, v_ = w[keep], mu[keep], sd[keep] ** 2 + extra_var
+    lo_, hi_ = float(np.min(m_ - 4 * np.sqrt(v_))), float(np.max(m_ + 4 * np.sqrt(v_)))
+    z = np.linspace(lo_, hi_, 801)
+    cdf = np.zeros_like(z)
+    sv = np.sqrt(v_)
+    for k in range(0, len(w), 20000):
+        a = (z[None, :] - m_[k:k + 20000, None]) / sv[k:k + 20000, None]
+        cdf += (w[k:k + 20000, None] * 0.5 * (1.0 + _erf(a / math.sqrt(2.0)))).sum(axis=0)
+    q = lambda f: float(np.interp(f, cdf, z))                         # noqa: E731
+    return {"median": math.exp(q(0.5)), "lo": math.exp(q(0.025)), "hi": math.exp(q(0.975)),
+            "mean_ln": float(np.dot(w, m_)), "sd_ln": float(math.sqrt(max(np.dot(w, v_ + (m_ - np.dot(w, m_)) ** 2), 0.0)))}
+
+
+def _erf(x):
+    from scipy.special import erf
+    return erf(x)
 
 
 def _summaries(post, Ug, ax, unknowns):
@@ -1074,6 +1201,35 @@ def identifiability(J, sig, unknowns):
     # fewer measurements than unknowns: at most that many combinations exist
     out["underdetermined"] = bool(W.shape[0] < p)
     out["n_meas"] = int(W.shape[0])
+    return out
+
+
+def _validation(rows):
+    """How well the calibrated model carries the measurements it was not fitted to: the held-out checks (predicted
+    from the fit) and, for every fitted measurement, the prediction of the others alone (leave one out). Returns
+    counts, the root-mean-square error in per cent and a note where they fail."""
+    out = {"n_check": 0, "n_loo": 0}
+    checks = [r for r in rows if r["role"] == "check" and r.get("predicted")]
+    loos = [r for r in rows if r.get("loo")]
+    if checks:
+        e = [100.0 * (r["predicted"]["median"] / r["measured"] - 1.0) for r in checks]
+        out.update(n_check=len(checks), check_rms_pct=float(np.sqrt(np.mean(np.square(e)))),
+                   check_within=int(sum(1 for r in checks if abs(r["check_sigma"]) <= 2.0)))
+    if loos:
+        e = [100.0 * (r["loo"]["median"] / r["measured"] - 1.0) for r in loos]
+        out.update(n_loo=len(loos), loo_rms_pct=float(np.sqrt(np.mean(np.square(e)))),
+                   loo_within=int(sum(1 for r in loos if abs(r["loo_sigma"]) <= 2.0)))
+    miss = [r["label"] for r in checks if abs(r["check_sigma"]) > 2.0] + \
+           [r["label"] for r in loos if abs(r["loo_sigma"]) > 2.0]
+    if miss:
+        out["note"] = ("Predicted from the other measurements, " + ", ".join(miss) + " falls outside the "
+                       "uncertainty (2σ): the calibrated model does not carry it - a mechanism that changes "
+                       "between these samples is missing (agglomeration, porosity, orientation), or the measurement "
+                       "is off")
+    elif checks or loos:
+        out["note"] = (f"Validation: every measurement is predicted within 2σ from the others"
+                       + (f" (leave one out: {out['loo_rms_pct']:.1f} % rms" if loos else " (")
+                       + (f"; held-out checks: {out['check_rms_pct']:.1f} % rms" if checks else "") + ")")
     return out
 
 
@@ -1190,21 +1346,33 @@ def _suggest(samples, unknowns, theta, sig_model, F0):
 
 def contact_bypass(base, unknowns):
     """Fillers whose R_int is calibrated while their particles touch with no
-    contact resistance. Heat then crosses the contact faces, which R_int
+    contact resistance and no resin film between them: particles joined on
+    the voxels (overlap treatment "merged") or the true contacts of
+    conductive fillers. Heat then crosses the contact faces, which R_int
     does not cover, so R_int alone cannot lower k below what the chains of
-    touching particles conduct (a dense filling can stay far above the
-    measured value at any R_int). The usual remedy is the link
-    R_c = 2 R_int: in a compound the resin film between two particles is
-    thinner than a voxel, and the heat crosses two filler-resin interfaces
-    in series there."""
+    touching particles conduct. With the resin films (the default) the film
+    between two particles carries both fillers' R_int (5.17.1) and nothing
+    bypasses it but the contact spots of conductive fillers (R_c, 5.17.2). The remedy otherwise is the link R_c = 2 R_int: the heat
+    crosses two filler-resin interfaces in series between two particles."""
     spec = S.normalize(copy.deepcopy(base))
     if spec["options"].get("contacts") != "keep":
         return []
     paths = {u.path for u in unknowns} | {ln["path"] for u in unknowns for ln in u.links}
     rc = spec.get("contact_rc") or {}
+    # with the resin films (overlap treatment "separate", the default) two touching particles meet across a film
+    # that carries both fillers' R_int (5.17.1): nothing bypasses it - except the contacts of conductive fillers
+    # (metals, carbon), whose spots conduct beside the films with the contact resistance R_c, not R_int (5.17.2)
+    films = spec["options"].get("tet_overlap", "separate") == "separate"
+    sig_l = PL._sigma_of_labels(spec["labels"])
+    lab_of = {t["phase"]: li for li, t in enumerate(spec["labels"]) if t["kind"] == "core" and t["phase"] is not None}
+    every = PL.contact_set(spec) == "all"
     out = []
     for i, ph in enumerate(spec["phases"]):
         if f"phases.{i}.r_int" not in paths or ph.get("void") or ph.get("shape") in ("network", "image"):
+            continue
+        sg = float(sig_l[lab_of.get(i, 0)])
+        conductive = sg >= PL.CONDUCTOR_SIGMA and sg >= 1e3 * max(float(sig_l[0]), 1e-300)
+        if films and not (conductive or every):
             continue
         if f"phases.{i}.r_contact" in paths or (ph.get("r_contact") or 0) > 0:
             continue
@@ -1330,9 +1498,14 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
             if s["labels"] is None or pool is None:
                 continue
             s["lab_path"] = pool.share(s["labels"], name=f"lab{s['i']}")
+            if s.get("bridges") is not None:
+                s["labc_path"] = pool.share(s["bridges"]["labels"], name=f"labc{s['i']}")
             if s["cmask"] is not None:
                 s["cm_path"] = os.path.join(pool.tmp, f"cm{s['i']}.npy")
                 np.save(s["cm_path"], s["cmask"])
+            if s.get("aniso") is not None and s["aniso"].get("aid") is not None:
+                s["aniso_path"] = os.path.join(pool.tmp, f"aid{s['i']}.npy")
+                np.save(s["aniso_path"], s["aniso"]["aid"])
         if pool is not None:
             log(f"   solves run {workers} at a time ({max(1, threads // workers)} thread(s) each)")
         if any(s.get("dem") for s in samples):
@@ -1412,6 +1585,19 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
                        (0.9, 0.97), rel=Rv)[0]
         theta_map = [u.value(x) for u, x in zip(unknowns, u_map)]
         pred = [float(np.exp(gps[m].predict(u_map[None, :])[0])) for m in range(len(samples))]
+        # what the calibrated model predicts for every measurement (the posterior through the surrogate), and for
+        # each fitted one what the others alone predict (leave one out: the posterior without its likelihood) -
+        # a check of the calibration on the measurements themselves, with no further solve (5.17.1)
+        ll = {}
+        lp, mus, sds = _posterior(gps, samples, unknowns, Ug, model_unc, ll_out=ll)
+        fit_ix = [s["i"] for s in samples if _fits(s["m"])]
+        predictive, loo = {}, {}
+        for s in samples:
+            m_ = s["i"]
+            ev_ = model_unc ** 2 + _extra_unc(s) ** 2
+            predictive[m_] = _predictive(lp, mus[m_], sds[m_], ev_)
+            if m_ in ll and len(fit_ix) >= 2:
+                loo[m_] = _predictive(lp - ll[m_], mus[m_], sds[m_], ev_)
         rows = []
         try:
             cat = {c["path"]: c for c in DOE.parameter_catalogue(base)}
@@ -1432,6 +1618,16 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
                          "property": m["property"], "unit": PROPERTIES[m["property"]]["unit"],
                          "direction": m.get("direction") or "iso", "measured": float(m["value"]),
                          "rel_unc": float(m.get("rel_unc") or 0.05), "surrogate": yp, "direct": float(yv),
+                         "role": "fit" if _fits(m) else "check",
+                         "predicted": predictive.get(s["i"]),
+                         "loo": loo.get(s["i"]),
+                         "loo_sigma": ((math.log(float(m["value"])) - loo[s["i"]]["mean_ln"])
+                                       / math.sqrt(loo[s["i"]]["sd_ln"] ** 2 + math.log(1 + float(m.get("rel_unc") or 0.05)) ** 2)
+                                       if s["i"] in loo else None),
+                         "check_sigma": ((math.log(float(m["value"])) - predictive[s["i"]]["mean_ln"])
+                                         / math.sqrt(predictive[s["i"]]["sd_ln"] ** 2
+                                                     + math.log(1 + float(m.get("rel_unc") or 0.05)) ** 2)
+                                         if not _fits(m) else None),
                          "residual_sigma": (math.log(float(yv)) - math.log(float(m["value"])))
                          / math.sqrt(math.log(1 + float(m.get("rel_unc") or 0.05)) ** 2 + model_unc ** 2
                                      + run_unc ** 2),
@@ -1443,9 +1639,10 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
         # ---- identifiability and what to measure next ----------------------
         J = _sensitivity(gps, u_map.copy(), unknowns)
         sig_tot = np.sqrt(sig ** 2 + model_unc ** 2)          # sig holds the runs' own error already
-        ident = identifiability(J, sig_tot, unknowns)
-        ident["J"] = J.tolist()
-        F0 = (J / sig_tot[:, None]).T @ (J / sig_tot[:, None])
+        fmask = np.array([_fits(s["m"]) for s in samples], bool)
+        ident = identifiability(J[fmask], sig_tot[fmask], unknowns)
+        ident["J"] = J[fmask].tolist()
+        F0 = (J[fmask] / sig_tot[fmask, None]).T @ (J[fmask] / sig_tot[fmask, None])
         for j, u in enumerate(unknowns):
             # the prior as information: a normal prior adds 1/sigma^2 (ln units)
             if u.prior == "normal" and u.center not in (None, "") and u.log:
@@ -1479,7 +1676,12 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
                 r["unreached"] = True
         notes = br_notes + _notes(summ, ident)
         bad = [r for r in rows if abs(r["residual_sigma"]) > 2.5]
-        bad_rest = [r for r, s in zip(rows, samples) if abs(r["residual_sigma"]) > 2.5 and s["i"] not in out_of]
+        bad_rest = [r for r, s in zip(rows, samples)
+                    if r["role"] == "fit" and abs(r["residual_sigma"]) > 2.5 and s["i"] not in out_of]
+        # the validation: the held-out checks and the leave-one-out predictions
+        val = _validation(rows)
+        if val.get("note"):
+            notes.append(val["note"])
         if bad_rest:
             notes.append("No parameter set in the ranges reproduces " + ", ".join(r["label"] for r in bad_rest)
                          + " within its uncertainty: another mechanism is missing from the model (agglomerates, "
@@ -1514,7 +1716,7 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
         from . import __version__
         result = {"kind": "calibration", "name": job.get("name") or "Calibration", "version": __version__,
                   "created": time.strftime("%Y-%m-%d %H:%M:%S"), "elapsed_s": time.time() - t0,
-                  "unknowns": summ, "correlation": corr.tolist(), "measurements": rows,
+                  "unknowns": summ, "correlation": corr.tolist(), "measurements": rows, "validation": val,
                   "identifiability": ident, "suggestions": sugg, "suggestions_note": sugg_note,
                   "joint": joint, "history": history, "notes": notes, "model_unc": model_unc,
                   "design": {"points": [[float(u.value(x)) for u, x in zip(unknowns, uu)] for uu in U],
@@ -1537,9 +1739,11 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
             log(f"   {r['label']}: {r['map']:.4g} {r['unit']} (95 % {r['ci95'][0]:.3g} – {r['ci95'][1]:.3g}, "
                 f"narrowed ×{r['narrowing']:.1f})")
         for r in rows:
-            log(f"   {r['label']}: measured {r['measured']:.4g}, "
+            log(f"   {r['label']}{' (check)' if r['role'] == 'check' else ''}: measured {r['measured']:.4g}, "
                 f"{'particle dynamics' if r['model'] == 'particle dynamics' else 'RVE'} at the estimate {r['direct']:.4g} "
-                f"({100 * (r['direct'] / r['measured'] - 1):+.1f} %)")
+                f"({100 * (r['direct'] / r['measured'] - 1):+.1f} %)"
+                + (f"; predicted without it {r['loo']['median']:.4g} ({r['loo']['lo']:.3g} – {r['loo']['hi']:.3g})"
+                   if r.get("loo") else ""))
         for n in notes:
             log("   · " + n)
         return PL._clean({"name": result["name"], "elapsed_s": result["elapsed_s"], "headline": result["headline"],
@@ -1610,6 +1814,7 @@ def preview(job):
         notes.append("The contact resistance that follows an unknown is left out of this preview: the mean-field model "
                      "has no particle contacts. The RVE calibration includes it, so its estimate differs from this one.")
     bypass = contact_bypass(base, unknowns)
+    meas = [m for m in meas if _fits(m)] or meas
     if bypass:
         notes.append(f"The particles of {', '.join(bypass)} touch and their contact faces carry no resistance. This "
                      f"mean-field preview does not see contacts, but the RVE does: there R_int alone cannot lower k "
@@ -1628,6 +1833,8 @@ def preview(job):
         specs.append(sp)
         sm = math.log(1.0 + float(m.get("rel_unc") or 0.05))
         var = sm * sm + THEORY_UNC ** 2
+        if not _fits(m):
+            continue                     # a held-out check is predicted by the RVE calibration, not fitted here
         k = _theory_model(sp, unknowns, thetas, m.get("direction") or "z")
         r = math.log(float(m["value"])) - np.log(k)
         lp += -0.5 * r * r / var

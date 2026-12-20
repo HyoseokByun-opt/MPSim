@@ -9,7 +9,8 @@ Three solvers of the same discretisation (conduction.solve_direction's arguments
 
 options.fv_solver: "auto" takes the GPU when one answers and the grid fits in its free memory, the CPU otherwise;
 "builtin" the CPU; "amrex" AMReX's grid where its memory fits, else as "auto". The run's log says before each solve
-where it runs, with what memory, and why not on the GPU.
+where it runs, with what memory, and why not on the GPU. A solve with links from voxel to voxel (contacts of the
+network joined across the resin, bridges.py, 5.17.2) runs on the CPU: the GPU's solvers have no links.
 """
 from __future__ import annotations
 
@@ -47,6 +48,11 @@ def solve(labels, vals, direction, mode="auto", log=None, name="", h_um=1.0, thr
     plain = not kw.get("film") and not ((kw.get("aniso") or {}).get("aid") is not None
                                         and len((kw.get("aniso") or {}).get("K", ())))
     why = ""
+    lk = kw.get("links")
+    if lk is not None and len(lk["i"]):
+        if mode != "builtin" and AF._gpu_command() is not None:
+            why = "contacts joined from voxel to voxel run on the CPU"
+        mode = "builtin"
     if mode == "amrex" and plain:
         try:
             r = AF.solve_direction(labels, vals, direction, h_um=h_um, threads=threads, **kw)

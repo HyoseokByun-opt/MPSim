@@ -2181,7 +2181,7 @@
      "directions": "z",
      "joule": {
       "control": "current",
-      "values": "5e7, 1e8, 1.5e8, 2e8, 2.5e8, 3e8",
+      "values": "5e7, 1e8, 1.5e8, 2e8, 2.5e8, 3e8, 3.5e8",
       "T_amb": 25,
       "R_th": 0.0001
      }

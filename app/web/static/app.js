@@ -641,6 +641,8 @@
       case "calAddM": calAddMeasurement(); break;
       case "calAddU": calAddUnknown(); break;
       case "calClear": { const c = CAL(); c.measurements = []; c.unknowns = []; c.preview = null; calSave(); renderLeft(); renderCal(); break; }
+      case "calSeries": state.calSeries = state.calSeries ? null : { path: ((state.doeCat || []).find((x) => /fraction\.value$/.test(x.path)) || {}).path || "", property: "k", direction: "iso", unc: 10, text: "" }; renderLeft(); break;
+      case "calSeriesMake": calSeriesMake(); break;
       case "calPreview": calPreview(); break;
       case "calRun": calRun(); break;
       case "calApply": calApply(); break;
@@ -1118,11 +1120,13 @@
     const chart = `<canvas class="chart" data-psd="${i}" style="height:170px"></canvas>`;
     const bounds = `<div class="g2"><div><label class="f">Lower bound <span class="u">${t === "table" ? esc(d.unit || "um").replace("um", "µm") : un}</span></label><input type="number" step="any" min="0" data-k="phases.${i}.dist.d_min" data-num placeholder="${t === "table" ? "none" : "−2σ"}"></div>
         <div><label class="f">Upper bound <span class="u">${t === "table" ? esc(d.unit || "um").replace("um", "µm") : un}</span></label><input type="number" step="any" min="0" data-k="phases.${i}.dist.d_max" data-num placeholder="${t === "table" ? "none" : "+2σ"}"></div></div>`;
+    const finesSel = `<div class="g2"><div><label class="f">Sizes below the lower bound</label><select data-k="phases.${i}.dist.fines"><option value="matrix">In the matrix, as fines (two-scale)</option><option value="spread">Drawn as the sizes above it</option></select></div>
+        <div class="hint" style="padding-top:18px">Fines: the particles smaller than the lower bound stay a fine suspension in the resin between the drawn particles - an effective matrix with their own interfacial resistance - and the drawn particles keep their own share of the content. Without a lower bound nothing is cut.</div></div>`;
     if (t === "lognormal") {
       return `<div class="subh">Log-normal size distribution</div>
         <div class="g2"><div><label class="f">Standard deviation <span class="u">${un}</span></label><input type="number" step="any" min="0" data-k="phases.${i}.dist.std" data-num></div>
           <div><label class="f">Parameters of ln d</label><div class="hint" style="padding:4px 0 2px;line-height:1.5" data-live="lnpar" data-i="${i}">${lnParHtml(i)}</div></div></div>
-        ${bounds}
+        ${bounds}${finesSel}
         <div class="hint">The diameter entered above is the <b>mean</b> (by number) and this its <b>standard deviation</b>; ln d is normally distributed with σ = √ln(1 + (std/mean)²) and μ = ln(mean) − σ²/2 (the median is e^μ). Without bounds the distribution is cut at μ ± 2σ, which narrows the standard deviation drawn by about 12 %; bounds cut it where they are instead.</div>
         ${chart}${stats}`;
     }
@@ -1131,7 +1135,7 @@
       return `<div class="subh">Normal size distribution</div>
         <div class="g2"><div><label class="f">Standard deviation <span class="u">${un}</span></label><input type="number" step="any" min="0" data-k="phases.${i}.dist.std" data-num></div>
           <div><label class="f">Parameters of d</label><div class="hint" style="padding:4px 0 2px;line-height:1.5" data-live="npar" data-i="${i}">${nParHtml(i)}</div></div></div>
-        ${bounds}
+        ${bounds}${finesSel}
         <div class="hint">The diameter itself follows a normal distribution: the diameter entered above is its <b>mean</b> (by number) and this its <b>standard deviation</b>. Without bounds it is cut at the mean ± 2σ (${dd > 0 && sd > 0 ? `${fmt(Math.max(dd - 2 * sd, 0.05 * dd))} to ${fmt(dd + 2 * sd)} ${un}` : "—"}), which narrows the standard deviation drawn by about 12 %; bounds cut it where they are instead. It never draws below 5 % of the mean: with a standard deviation above half the mean the lower cut is there, and the mean drawn lies a little above the one entered.</div>
         ${chart}${stats}`;
     }
@@ -1143,7 +1147,7 @@
         <div><label class="f">Values are</label><select data-k="phases.${i}.dist.form"><option value="auto" ${!d.form || d.form === "auto" ? "selected" : ""}>Detect</option><option value="differential" ${d.form === "differential" ? "selected" : ""}>% per channel</option><option value="cumulative" ${d.form === "cumulative" ? "selected" : ""}>Cumulative % passing</option></select></div></div>
       <div class="g2"><div><label class="f">Diameters in</label><select data-k="phases.${i}.dist.unit"><option value="nm" ${d.unit === "nm" ? "selected" : ""}>nm</option><option value="um" ${!d.unit || d.unit === "um" ? "selected" : ""}>µm</option><option value="mm" ${d.unit === "mm" ? "selected" : ""}>mm</option></select></div>
         <div><label class="f">Columns</label><select data-k="phases.${i}.dist.cols"><option value="auto" ${!d.cols || d.cols === "auto" ? "selected" : ""}>Detect${d.cols_used && (!d.cols || d.cols === "auto") ? (d.cols_used === "vd" ? " (percentage, diameter)" : " (diameter, percentage)") : ""}</option><option value="dv" ${d.cols === "dv" ? "selected" : ""}>Diameter, percentage</option><option value="vd" ${d.cols === "vd" ? "selected" : ""}>Percentage, diameter</option></select></div></div>
-      ${bounds}
+      ${bounds}${finesSel}
       <div class="hint">Two columns: <b>diameter, then percentage</b> (a third column and header lines are ignored); separators comma, semicolon, tab or space. A file with the percentage first is recognised by its header or by its values; set Columns where it is not. The particles are drawn from this distribution - a volume distribution is turned into numbers by d³ - and the size entered above is replaced by its number mean, the other lengths of the shape scaling with it.</div>
       ${rows ? chart + stats : ""}`;
   }
@@ -1311,7 +1315,13 @@
   function psdStatsHtml(i) {
     if (state.planErrors && state.planErrors.length) return `<div class="note warn">The chart and the statistics wait for a valid input: ${esc(state.planErrors[0])}</div>`;
     const sum = state.plan && state.plan.phases && state.plan.phases[i] && state.plan.phases[i].dist;
-    return sum ? `<div class="hint">Drawn by the generator (by number): mean <b>${fmt(sum.number_mean)} µm</b>, standard deviation <b>${fmt(sum.std)} µm</b> (CV ${fmt(sum.cv)}), median ${fmt(sum.number_median)} µm, from ${fmt(sum.d_min)} to ${fmt(sum.d_max)} µm; the chart shows the same particles by number and by volume.</div>` : `<div class="hint">Computing the distribution…</div>`;
+    if (!sum) return `<div class="hint">Computing the distribution…</div>`;
+    const cut = [];
+    if (sum.vol_below > 0) cut.push(sum.fines_mode === "matrix" && sum.fines_vf > 0
+      ? `<b>${fmt(100 * sum.vol_below)} %</b> of its volume lies below the lower bound and stays in the matrix as fines (${fmt(100 * sum.fines_vf)} vol% of the composite); the particles drawn hold <b>${fmt(100 * sum.vf_drawn)} vol%</b> of the ${fmt(100 * sum.vf_total)} vol%`
+      : `<b>${fmt(100 * sum.vol_below)} %</b> of its volume lies below the lower bound and is drawn as the sizes above it`);
+    if (sum.vol_above > 0) cut.push(`<b>${fmt(100 * sum.vol_above)} %</b> lies above the upper bound and is drawn as the sizes below it`);
+    return `<div class="hint">Drawn by the generator (by number): mean <b>${fmt(sum.number_mean)} µm</b>, standard deviation <b>${fmt(sum.std)} µm</b> (CV ${fmt(sum.cv)}), median ${fmt(sum.number_median)} µm, from ${fmt(sum.d_min)} to ${fmt(sum.d_max)} µm; the chart shows the same particles by number and by volume.${cut.length ? " " + cut.join("; ") + "." : ""}</div>`;
   }
   function lnParHtml(i) {
     const ph = state.form.phases[i];
@@ -3944,6 +3954,11 @@
     const m = /^phases\.(\d+)\.r_int$/.exec(u.path || "");
     if (!m || !calTouching()) return "";
     const c = CAL(), rc = `phases.${m[1]}.r_contact`, ln = (u.links || []).find((l) => l.path === rc);
+    if (calFilmed(+m[1])) {
+      // the resin films carry both fillers' R_int (5.17.1): nothing bypasses it, no contact resistance is needed
+      const rcOn = ln || c.unknowns.some((x) => x.path === rc);
+      return `<div class="hint">The particles touch (gap 0) and meet across resin films (overlap treatment Separated): heat crosses each film through the resin interfaces of both particles, so R<sub>int</sub> acts on the films as on every other particle–resin surface, in the run and in this calibration alike. No contact resistance is needed.${rcOn ? " R<sub>c</sub> adds in series to the films, on the FEM and on the voxel solvers alike; one measurement fixes a combination of the two." : ""}</div>`;
+    }
     // the tetrahedral FEM (the default for k from 5.12.0 to 5.14.0) meets touching particles across resin films; the voxel
     // solvers across shared voxel faces with no resin, which is why the contacts weigh so differently there
     if ((state.form.options.thermal_method || "fv") === "tet") {
@@ -3956,6 +3971,50 @@
     if (c.unknowns.some((x) => x.path === rc)) return `<div class="hint">The particles touch (gap 0): R<sub>c</sub> on their contact faces is calibrated alongside. In a dense filling the contacts carry most of the heat, so one measurement fixes R<sub>c</sub> (or a combination of the two) and leaves R<sub>int</sub> open; a sample with fewer contacts — a lower content or another particle size — separates them. <button class="btn xs" data-curclink="${i}">Link R<sub>c</sub> = 2·R<sub>int</sub> instead</button></div>`;
     if (!calContactFree(u.path, u)) return "";
     return `<div class="note">The particles touch (gap 0) and their contacts have no resistance: heat crosses the contact faces, which R<sub>int</sub> does not cover, so a dense filling can stay above the measurement at any R<sub>int</sub>. <button class="btn xs" data-curcadd="${i}">${I("plus")}R<sub>c</sub> as an unknown</button> <button class="btn xs" data-curclink="${i}">${I("plus")}Link R<sub>c</sub> = 2·R<sub>int</sub></button></div>`;
+  }
+  // a series of samples at once (5.17.1): one condition changed from sample to sample, one row per sample
+  function calSeriesHTML(catOpts) {
+    const z = state.calSeries;
+    return `<div class="param calseries">
+      <div class="g2 calg"><div><label>Changed from sample to sample</label><select data-calser="path">${catOpts(z.path)}</select></div>
+        <div><label>Property</label><select data-calser="property">${Object.entries(CAL_PROPS).filter(([k]) => !calVisc(k)).map(([k, v]) => `<option value="${k}" ${z.property === k ? "selected" : ""}>${v[0]}</option>`).join("")}</select></div></div>
+      <div class="g2 calg"><div><label>Direction</label><select data-calser="direction">${[["iso", "Mean of x, y, z"], ["x", "x"], ["y", "y"], ["z", "z (through-plane)"]].map(([k, v]) => `<option value="${k}" ${z.direction === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+        <div><label>Uncertainty ± %</label><input type="number" step="any" min="0.1" data-calser="unc" value="${esc(z.unc ?? 10)}"></div></div>
+      <label class="f">One row per sample: the changed value, the measured value [, uncertainty %] [, check]</label>
+      <textarea data-calser="text" rows="6" class="mono" placeholder="20  0.292&#10;30  0.533&#10;40  0.533  12&#10;50  0.767  10  check">${esc(z.text || "")}</textarea>
+      <div class="row gap"><button class="btn sm primary" data-act="calSeriesMake">${I("plus")}Add these samples</button><button class="btn sm" data-act="calSeries">Cancel</button></div>
+      <div class="hint">Columns may be separated by spaces, tabs, commas or semicolons; a row ending in "check" is held out. Pasted from a spreadsheet, two columns are enough.</div></div>`;
+  }
+  function calSeriesMake() {
+    const z = state.calSeries, c = CAL();
+    if (!z || !z.path) { toast("Choose what changes from sample to sample."); return; }
+    const cat = (state.doeCat || []).find((x) => x.path === z.path) || {};
+    const rows = String(z.text || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^#/.test(l));
+    let n = 0;
+    const bad = [];
+    rows.forEach((l) => {
+      const tok = l.split(/[\s,;]+/).filter(Boolean);
+      const chk = tok.length && /^check$/i.test(tok[tok.length - 1]);
+      const num = tok.filter((t) => !/^check$/i.test(t)).map(Number);
+      if (num.length < 2 || !num.slice(0, 2).every(isFinite) || !(num[1] > 0)) { bad.push(l); return; }
+      const unc = num.length > 2 && num[2] > 0 ? num[2] : Number(z.unc || 10);
+      const unit = cat.unit && cat.unit !== "-" ? " " + cat.unit : "";
+      c.measurements.push({ label: `${(cat.label || z.path).split(": ").pop()} ${num[0]}${unit}`, set: [{ path: z.path, value: num[0] }],
+        property: z.property || "k", direction: z.direction || "iso", value: num[1], unc, role: chk ? "check" : "fit" });
+      n++;
+    });
+    if (!n) { toast("No row was read: each row needs the changed value and the measured value."); return; }
+    state.calSeries = null;
+    calSave(); renderLeft();
+    toast(`${n} sample${n > 1 ? "s" : ""} added` + (bad.length ? `; not read: ${bad.join(" | ")}` : ""), bad.length ? 9000 : 4000);
+  }
+  // touching particles of this filler meet across resin films (the overlap treatment Separated, the default) unless
+  // they are conductive fillers, whose contacts stay true contacts with R_c (pipeline.voxel_films, contact_network)
+  function calFilmed(i) {
+    const f = state.form, o = f.options || {}, ph = (f.phases || [])[i] || {};
+    if ((o.tet_overlap || "separate") === "merged" || o.contact_set === "all") return false;
+    const sg = Number((ph.props || {}).sigma), sm = Number(((f.matrix || {}).props || {}).sigma) || 1e-300;
+    return !(sg >= 100 && sg >= 1e3 * sm);
   }
   function calAddMeasurement() {
     const c = CAL();
@@ -3997,7 +4056,7 @@
     const m = /^phases\.(\d+)\.r_int$/.exec(path || "");
     if (!m || !calTouching()) return null;
     const i = +m[1], ph = (state.form.phases || [])[i] || {}, rc = `phases.${i}.r_contact`;
-    if (Number(ph.r_contact) > 0 || ph.void || ph.shape === "network") return null;
+    if (Number(ph.r_contact) > 0 || ph.void || ph.shape === "network" || calFilmed(i)) return null;
     if (Object.entries(state.form.contact_rc || {}).some(([k, v]) => k.split("-").includes(String(i)) && Number(v) > 0)) return null;
     if (CAL().unknowns.some((x) => x !== self && (x.path === rc || (x.links || []).some((l) => l.path === rc)))) return null;
     return rc;
@@ -4011,6 +4070,7 @@
     return {
       name: c.name || `${state.form.name} · calibration`, base: clone(state.form),
       measurements: c.measurements.map((m) => ({ label: m.label, property: m.property, direction: calVisc(m.property) ? "iso" : m.direction, value: Number(m.value), rel_unc: Number(m.unc || 5) / 100,
+        role: m.role === "check" ? "check" : "fit",
         set: Object.assign(Object.fromEntries((m.set || []).filter((s) => s.path && s.value !== "" && s.value !== null).map((s) => [s.path, Number(s.value)])),
           calVisc(m.property) && Number(m.gd) > 0 ? { "options.viscosity.gd_ref": Number(m.gd) } : {}) })),
       unknowns: c.unknowns.map((u) => ({ path: u.path, label: u.label, unit: u.unit, lo: Number(u.lo), hi: Number(u.hi), scale: u.scale, prior: u.prior,
@@ -4076,7 +4136,7 @@
       const unit = (CAL_PROPS[m.property] || ["", ""])[1];
       const sets = (m.set || []).map((s, k) => `<div class="calset"><select data-cm="${i}" data-cs="${k}">${catOpts(s.path)}</select><input type="number" step="any" data-cm="${i}" data-csv="${k}" value="${esc(s.value ?? "")}" placeholder="value"><button class="btn sm" data-csdel="${i}:${k}" title="Remove">×</button></div>`).join("");
       return `<div class="param">
-        <div class="prow1"><input data-cm="${i}" data-cf="label" value="${esc(m.label || "")}" placeholder="Sample name"><button class="btn sm danger" data-cmdel="${i}" title="Remove this measurement">${I("delete")}</button></div>
+        <div class="prow1"><input data-cm="${i}" data-cf="label" value="${esc(m.label || "")}" placeholder="Sample name"><select data-cm="${i}" data-cf="role" title="Fit: the unknowns are found to reproduce it. Check: held out - the calibrated model predicts it, which tests the calibration on a measurement it was not fitted to" style="max-width:9.5em"><option value="fit" ${m.role !== "check" ? "selected" : ""}>Fit</option><option value="check" ${m.role === "check" ? "selected" : ""}>Check (held out)</option></select><button class="btn sm danger" data-cmdel="${i}" title="Remove this measurement">${I("delete")}</button></div>
         <div class="g2 calg">
           <div><label>Property</label><select data-cm="${i}" data-cf="property">${Object.entries(CAL_PROPS).map(([k, v]) => `<option value="${k}" ${m.property === k ? "selected" : ""}>${v[0]}</option>`).join("")}</select></div>
           ${calVisc(m.property) ? `<div><label>Shear rate [1/s]</label><input type="number" step="any" min="0" data-cm="${i}" data-cf="gd" value="${esc(m.gd ?? "")}" placeholder="${esc(gdRef)} (the case)"></div>`
@@ -4113,7 +4173,9 @@
         <label class="f">Name</label><input data-cal="name" value="${esc(c.name || "")}" placeholder="${esc(state.form.name)} · calibration">
       </div></div>
       <div class="sec"><div class="sh">${I("table")}Measurements</div><div class="sb">${meas || '<div class="hint">No measurement yet.</div>'}
-        <button class="btn sm" data-act="calAddM">${I("plus")}Add measurement</button></div></div>
+        <div class="row gap wrap"><button class="btn sm" data-act="calAddM">${I("plus")}Add measurement</button><button class="btn sm" data-act="calSeries" title="Several samples at once: a content (or another entry) changed from sample to sample, one row per sample">${I("plus")}Add a series</button></div>
+        ${state.calSeries ? calSeriesHTML(catOpts) : ""}
+        <div class="hint">Several samples — the contents of a loading series, two particle sizes — calibrate the unknowns together: one set of values must reproduce them all, which is what separates an interface resistance from a filler conductivity. Mark some as <b>Check</b> to hold them out: the calibrated model then predicts them. Every fitted sample is also predicted from the others alone (leave one out), with no further solve.</div></div></div>
       <div class="sec"><div class="sh">${I("surrogate")}Unknowns (up to 3)</div><div class="sb">${unk || '<div class="hint">No unknown yet.</div>'}
         <button class="btn sm" data-act="calAddU">${I("plus")}Add unknown</button>
         <div class="hint">Whatever theory, the data sheet or an MD/DFT result already gives is better entered in the case than calibrated: every extra unknown needs more measurements. Two unknowns from one measurement have a curve of solutions, not one — the identifiability check shows it before any solve.</div></div></div>
@@ -4133,6 +4195,7 @@
     const t = e.target, c = CAL();
     if (t.dataset.cal) { c[t.dataset.cal] = t.value; calSave(); return; }
     if (t.dataset.calopt) { c.options[t.dataset.calopt] = t.value; calSave(); return; }
+    if (t.dataset.calser && state.calSeries) { state.calSeries[t.dataset.calser] = t.value; return; }
     if (t.dataset.cm !== undefined) {
       const m = c.measurements[+t.dataset.cm];
       if (!m) return;
@@ -4306,11 +4369,16 @@
   }
   function calResultHTML(r) {
     const us = r.unknowns, ident = r.identifiability;
-    const meas = ctbl(["Sample", "Conditions", "Property", "Measured", "Solved at the estimate", "Deviation", "Surrogate", "Effective medium"],
-      r.measurements.map((m) => [esc(m.label), esc(m.conditions ? (m.conditions.map((c) => `${c.label} ${fmt(c.value)}${c.unit && c.unit !== "-" ? " " + c.unit : ""}`).join(", ") || "as the case") : calCondText(m.set)),
+    const anyVal = r.measurements.some((m) => m.predicted);
+    const meas = ctbl(["Sample", "Role", "Conditions", "Property", "Measured", "Solved at the estimate", "Deviation", "Surrogate", "Effective medium"].concat(anyVal ? ["Predicted (95 %)", "Predicted without it"] : []),
+      r.measurements.map((m) => [esc(m.label), m.role === "check" ? '<b>Check</b>' : "Fit", esc(m.conditions ? (m.conditions.map((c) => `${c.label} ${fmt(c.value)}${c.unit && c.unit !== "-" ? " " + c.unit : ""}`).join(", ") || "as the case") : calCondText(m.set)),
         `${esc((CAL_PROPS[m.property] || [m.property])[0])} ${m.direction === "iso" ? "" : "(" + m.direction + ")"}`, `${fmt(m.measured)} ± ${fmt(100 * m.rel_unc)} %`,
         `<b>${fmt(m.direct)}</b> ${esc(m.unit)}${m.model === "particle dynamics" ? ` <span class="hint">particle dynamics${m.run_unc ? `, ± ${fmt(100 * m.run_unc)} %` : ""}</span>` : ""}`, `<span class="${Math.abs(m.residual_sigma) > 2 ? "bad" : ""}">${(100 * (m.direct / m.measured - 1)).toFixed(1)} % (${m.residual_sigma.toFixed(1)}σ)</span>`,
-        fmt(m.surrogate), m.theory_k ? fmt(m.theory_k) : "—"]), [3, 4, 5, 6, 7]);
+        fmt(m.surrogate), m.theory_k ? fmt(m.theory_k) : "—"].concat(anyVal ? [
+          m.predicted ? `${fmt(m.predicted.median)} <span class="hint">${fmt(m.predicted.lo)} … ${fmt(m.predicted.hi)}</span>${m.check_sigma !== null && m.check_sigma !== undefined ? ` <span class="${Math.abs(m.check_sigma) > 2 ? "bad" : ""}">(${m.check_sigma.toFixed(1)}σ)</span>` : ""}` : "—",
+          m.loo ? `${fmt(m.loo.median)} <span class="hint">${fmt(m.loo.lo)} … ${fmt(m.loo.hi)}</span> <span class="${Math.abs(m.loo_sigma) > 2 ? "bad" : ""}">(${(100 * (m.loo.median / m.measured - 1)).toFixed(1)} %, ${m.loo_sigma.toFixed(1)}σ)</span>` : "—"] : [])),
+      [4, 5, 6, 7, 8].concat(anyVal ? [9, 10] : []));
+    const series = calSeriesChart(r);
     us.forEach((u, j) => {
       const th = (u.theory || {});
       const ser = [{ x: u.marginal.x, y: u.marginal.p, color: "#0b62c4", width: 2.4, label: "Posterior" }];
@@ -4333,7 +4401,8 @@
       ${(r.notes || []).map((n) => `<div class="note">${esc(n)}</div>`).join("")}
       <div class="rgrid">
         <div class="box" style="grid-column:1/-1"><div class="bt">Measurements against the RVE at the estimate</div>${meas}
-          <div class="hint">"Solved at the estimate" is a direct RVE solve (a particle-dynamics run for a viscosity) with the calibrated values, not the surrogate. A deviation within about 2σ is a fit; larger means no value in the ranges explains that sample.</div></div>
+          <div class="hint">"Solved at the estimate" is a direct RVE solve (a particle-dynamics run for a viscosity) with the calibrated values, not the surrogate. A deviation within about 2σ is a fit; larger means no value in the ranges explains that sample.${anyVal ? " \"Predicted\" carries the calibrated values with their uncertainty through the RVE surrogate (95 % interval); \"Predicted without it\" is the calibration of the other samples alone predicting this one (leave one out) — the test of a calibration on measurements it was not fitted to." : ""}</div></div>
+        ${series}
         ${calEvalHTML(r)}
         ${marg}
         ${calJointDraw("calJoint", r.joint, us, marks)}
@@ -4342,6 +4411,34 @@
         <div class="box"><div class="bt">Surrogate refinement</div>${tbl(["Round", "Parameter sets", "Surrogate error at the estimate (÷ measurement σ)", "Estimate"],
           (r.history || []).map((h) => [h.round, h.points, fmt(h.gp_sd_rel), h.map.map((v) => fmt(v)).join(", ")]))}</div>
       </div>`;
+  }
+  // measured, solved and predicted values over the one condition a series changes (a loading series)
+  function calSeriesChart(r) {
+    const ms = r.measurements || [];
+    if (ms.length < 2) return "";
+    const keys = new Set(ms.map((m) => Object.keys(m.set || {}).join("|")));
+    if (keys.size !== 1) return "";
+    const key = [...keys][0];
+    if (!key || key.includes("|")) return "";
+    const pts = ms.map((m) => ({ x: Number(m.set[key]), m })).filter((q) => isFinite(q.x)).sort((a, b) => a.x - b.x);
+    if (pts.length < 2) return "";
+    const cond = (ms[0].conditions || [])[0] || {};
+    const unit = ms[0].unit || "";
+    const fit = pts.filter((q) => q.m.role !== "check"), chk = pts.filter((q) => q.m.role === "check");
+    const ser = [];
+    if (pts.every((q) => q.m.predicted)) {
+      ser.push({ x: pts.map((q) => q.x), y: pts.map((q) => q.m.predicted.median), color: "#0b62c4", width: 2.2, label: "Calibrated model (median)" });
+      ser.push({ x: pts.map((q) => q.x), y: pts.map((q) => q.m.predicted.lo), color: "#0b62c4", width: 1, dash: [4, 3], label: "95 % interval" });
+      ser.push({ x: pts.map((q) => q.x), y: pts.map((q) => q.m.predicted.hi), color: "#0b62c4", width: 1, dash: [4, 3] });
+    }
+    ser.push({ x: pts.map((q) => q.x), y: pts.map((q) => q.m.direct), color: "#1a7f37", width: 0, marker: true, label: "RVE solved at the estimate" });
+    pts.forEach((q) => ser.push({ x: [q.x, q.x], y: [q.m.measured * (1 - q.m.rel_unc), q.m.measured * (1 + q.m.rel_unc)], color: q.m.role === "check" ? "#d1242f" : "#24292f", width: 1.4 }));
+    if (fit.length) ser.push({ x: fit.map((q) => q.x), y: fit.map((q) => q.m.measured), color: "#24292f", width: 0, marker: true, label: "Measured (fit)" });
+    if (chk.length) ser.push({ x: chk.map((q) => q.x), y: chk.map((q) => q.m.measured), color: "#d1242f", width: 0, marker: true, label: "Measured (check, held out)" });
+    const loo = pts.filter((q) => q.m.loo);
+    if (loo.length) ser.push({ x: loo.map((q) => q.x), y: loo.map((q) => q.m.loo.median), color: "#bf3989", width: 0, marker: true, label: "Predicted without it" });
+    calDraws.push(() => CH.line($("#calSeriesCh"), { series: ser, xlabel: `${cond.label || key}${cond.unit && cond.unit !== "-" ? " [" + cond.unit + "]" : ""}`, ylabel: `${(CAL_PROPS[ms[0].property] || [ms[0].property])[0]} [${unit}]` }));
+    return `<div class="box" style="grid-column:1/-1"><div class="bt">The series <span class="hint">measured (± its uncertainty) against the calibrated model over ${esc(cond.label || key)}</span></div>${canvas("calSeriesCh", 280)}</div>`;
   }
   function calPreviewHTML(p) {
     if (!p.available) return `<div class="note">Effective-medium preview: ${esc(p.reason || "not available")}</div>`;

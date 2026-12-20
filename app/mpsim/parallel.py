@@ -197,10 +197,14 @@ def emi_task(t):
     from .solvers import complex_cond as CC
     _task_begin(t)
     labels = np.ascontiguousarray(np.load(t["labels"], mmap_mode="r"))
+    # with the resin films, gap voxels and contact links of the voxel solves (5.17.2, pipeline.emi_inputs)
+    cm = np.load(t["cmask"]) if t.get("cmask") else None
     r = CC.solve(labels, t["kap"], t["d"], bc=t["bc"], tol=t["tol"], should_stop=None,
-                 callback=lambda it, res: _poll_threads())
+                 callback=lambda it, res: _poll_threads(), vx=t.get("vx"), rcpair=t.get("rcpair") if cm is not None
+                 else None, cmask=cm, links=t.get("links"))
     return {"kind": "emi", "i": t["i"], "d": t["d"],
-            "r": {"kappa": complex(r["kappa"]), "iterations": r["iterations"], "converged": bool(r["converged"])}}
+            "r": {"kappa": complex(r["kappa"]), "iterations": r["iterations"], "converged": bool(r["converged"]),
+                  "seconds": float(r.get("seconds", 0.0))}}
 
 
 def radiation_task(t):
@@ -297,10 +301,12 @@ def cond_task(t):
         notes = []
         r = FVS.solve(labels, t["vals"], "xyz".index(t["d"]), mode=t.get("fv_solver", "auto"), log=notes.append,
                       h_um=t["voxel_m"] * 1e6, tol=t["tol"], rpair=t.get("rpair"), cmask=cm, rcpair=t.get("rcpair"),
-                      callback=rep, flux_h=t["voxel_m"] if t["fields"] else None, film=bool(t.get("film")), aniso=an)
+                      callback=rep, flux_h=t["voxel_m"] if t["fields"] else None, film=bool(t.get("film")), aniso=an,
+                      links=t.get("links"))
         if any("not on the GPU" in x or "->" in x for x in notes):
             out["note"] = "; ".join(x.strip() for x in notes)
-        r["method"] = ("fv-film" if t.get("film") else "fv-anisotropic" if an else
+        r["method"] = ("fv-film" if t.get("film") else "fv-interface-bridged" if t.get("bridged") else
+                       "fv-anisotropic" if an else
                        "fv-interface" if (t.get("rpair") is not None or t.get("rcpair") is not None) else
                        "fv-periodic") + FVS.METHOD_SUFFIX.get(r["solver"], "")
         if check == "fe":

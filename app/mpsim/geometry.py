@@ -221,6 +221,68 @@ def sample_scales(n, dist, rng):
     return _scale_of(dist, z)
 
 
+def cut_shares(dist, nbin=24):
+    """The volume shares of a log-normal or normal distribution cut off by its bounds (5.17.1): below 'lo' and above
+    'hi' (size factors), of the whole distribution (+-8 standard deviations; a normal one from NORMAL_FLOOR), and
+    the part below 'lo' in bins of the size factor (edges, volume weights) - what spec.fines mixes into the matrix.
+    The size factors of the number distribution weigh by their volume, s^3."""
+    cv = float(dist.get("cv", 0.0) or 0.0)
+    out = {"vol_below": 0.0, "vol_above": 0.0}
+    if dist.get("type") not in ("lognormal", "normal") or cv <= 0.0:
+        return out
+    z0 = -8.0 if dist.get("type") != "normal" else max(-8.0, _z_of(dist, NORMAL_FLOOR))
+    z = np.linspace(z0, 8.0, 8001)
+    s = _scale_of(dist, z)
+    w = np.exp(-0.5 * z * z) * s ** 3
+    cum = np.concatenate([[0.0], np.cumsum(0.5 * (w[1:] + w[:-1]) * np.diff(z))])
+    tot = float(cum[-1])
+    zc = lambda x: np.clip(_z_of(dist, x), z0, 8.0)                        # noqa: E731
+    C = lambda x: float(np.interp(zc(x), z, cum))                          # noqa: E731
+    lo, hi = dist.get("lo"), dist.get("hi")
+    if hi:
+        out["vol_above"] = 1.0 - C(float(hi)) / tot
+    if lo and float(lo) > float(s[0]):
+        out["vol_below"] = C(float(lo)) / tot
+        if out["vol_below"] > 0:
+            # bins from where the part below holds 1e-4 of its volume up to the bound
+            zs = float(np.interp(1e-4 * C(float(lo)), cum, z))
+            e = np.geomspace(max(float(_scale_of(dist, zs)), 1e-6), float(lo), nbin + 1)
+            cc = np.array([C(x) for x in e])
+            wb = np.maximum(np.diff(cc), 0.0)
+            if wb.sum() > 0:
+                out["fine_edges"] = [float(x) for x in e]
+                out["fine_w"] = [float(x) for x in wb / wb.sum()]
+    return out
+
+
+def volume_tilted(dist, nfine=400):
+    """The distribution of the size factor weighted by s^3 - by volume, for particles of one shape - as a table, with
+    its bin edges and the importance ratio p / q of every bin (5.17.1): drawn from it, a volume distribution has its
+    tail of few large particles as well sampled as its body (grains.size_report; 100,000 draws by number put a
+    handful of particles into the top bins of a wide AlN distribution, and its input curve scattered by +-30 %
+    there). Each draw of bin k weighs volume x ratio[k] by volume, ratio[k] by number. None for one size."""
+    kind = (dist or {}).get("type", "mono")
+    cv = float((dist or {}).get("cv", 0.0) or 0.0)
+    if kind == "table":
+        e = np.asarray(dist["edges"], float)
+        p = np.asarray(dist["p"], float)
+    elif kind in ("lognormal", "normal") and cv > 0.0:
+        zl, zh = _z_window(dist)
+        z = np.linspace(zl, zh, int(nfine) + 1)
+        e = np.asarray(_scale_of(dist, z), float)
+        cdf = np.array([0.5 * (1.0 + math.erf(x / math.sqrt(2.0))) for x in z])
+        p = np.maximum(np.diff(cdf), 0.0)
+    else:
+        return None
+    p = p / p.sum()
+    lw = np.log(e[1:] / e[:-1])
+    m3 = (e[1:] ** 3 - e[:-1] ** 3) / (3.0 * lw)              # the mean s^3 of a log-uniform bin
+    q = p * m3
+    q = q / q.sum()
+    ratio = np.where(q > 0, p / np.where(q > 0, q, 1.0), 0.0)
+    return {"type": "table", "edges": e.tolist(), "p": q.tolist()}, e, ratio
+
+
 def scale_bounds(dist):
     """(smallest, largest) size factor the distribution can draw."""
     kind = (dist or {}).get("type", "mono")
@@ -279,6 +341,17 @@ def psd_bins(d, v, form="auto", basis="volume", d_min=None, d_max=None):
     hi = float(d_max) if d_max else edges[-1]
     if hi <= lo:
         raise ValueError("the upper bound of the size distribution must exceed the lower bound")
+    # the volume of every bin (a number distribution: number x d^3 at the bin's middle), for the volume shares cut
+    # off below d_min and above d_max (5.17.1: the part below d_min may join the matrix, spec.fines)
+    lw = np.log(edges[1:] / edges[:-1])
+    vol = frac if basis == "volume" else frac * np.sqrt(edges[1:] * edges[:-1]) ** 3
+    vtot = float(vol.sum())
+    a_lo, b_lo = edges[:-1], np.minimum(edges[1:], lo)
+    s_lo = np.where(b_lo > a_lo, np.log(np.maximum(b_lo, 1e-300) / a_lo) / lw, 0.0)
+    a_hi, b_hi = np.maximum(edges[:-1], hi), edges[1:]
+    s_hi = np.where(b_hi > a_hi, np.log(b_hi / np.maximum(a_hi, 1e-300)) / lw, 0.0)
+    below = vol * np.clip(s_lo, 0.0, 1.0)
+    fine = below > 0
     a, b = np.maximum(edges[:-1], lo), np.minimum(edges[1:], hi)
     keep = b > a
     if not keep.any():
@@ -293,7 +366,14 @@ def psd_bins(d, v, form="auto", basis="volume", d_min=None, d_max=None):
     # a volume distribution counts particles by their volume: number ~ volume / d^3
     pn = frac / mid ** 3 if basis == "volume" else frac
     pn = pn / pn.sum()
-    return e2, pn, {"form": form, "basis": basis}
+    info = {"form": form, "basis": basis,
+            "vol_below": float(below.sum() / vtot) if vtot > 0 else 0.0,
+            "vol_above": float(np.sum(vol * np.clip(s_hi, 0.0, 1.0)) / vtot) if vtot > 0 else 0.0}
+    if fine.any():
+        fe = np.concatenate([edges[:-1][fine][:1], b_lo[fine]])
+        info["fine_edges"] = [float(x) for x in fe]
+        info["fine_w"] = [float(x) for x in below[fine] / below[fine].sum()]
+    return e2, pn, info
 
 
 def table_moments(edges, pn):

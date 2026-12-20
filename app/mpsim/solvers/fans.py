@@ -262,6 +262,9 @@ class FANS:
         # reference medium: geometric means of the shear and bulk moduli of
         # the phases present (the contrast to either end is then balanced)
         present = np.unique(self.lab)
+        # one material (or several alike): no load has a fluctuation, so solve() answers without iterating
+        self.uniform = all(np.array_equal(self.C[m], self.C[present[0]]) and self.alpha[m] == self.alpha[present[0]]
+                           for m in present[1:])
         K_b = lam + 2.0 * mu / 3.0
         mu0 = float(np.exp(np.mean(np.log(mu[present]))))
         kb0 = float(np.exp(np.mean(np.log(K_b[present]))))
@@ -309,6 +312,8 @@ class FANS:
             e = E_voigt.copy()
             e[:3] -= self.alpha[m] * dT
             fmat[m] = -(self.Bbar.T @ (Cm @ e))
+        # the size of a node's force before the neighbours cancel it (the round-off floor of the solve)
+        self.force_scale = float(np.abs(fmat).max()) if len(fmat) else 0.0
         b = np.zeros((3,) + self.shape, dtype)
         for ii, jj, kk in self.passes:
             _force_pass(b, self.lab, fmat, ii, jj, kk)
@@ -316,6 +321,7 @@ class FANS:
             mvec = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
             gmat = np.ascontiguousarray([self.Bbar.T @ (Cm @ mvec) for Cm in self.C])
             ef = np.ascontiguousarray(eig, dtype=np.float64)
+            self.force_scale += float(np.abs(gmat).max()) * float(np.abs(ef).max()) if ef.size else 0.0
             for ii, jj, kk in self.passes:
                 _force_pass_eig(b, self.lab, gmat, ef, ii, jj, kk)
         return b
@@ -331,6 +337,15 @@ class FANS:
         problem, such as the previous step of a deforming structure).
         eig: an isotropic eigenstrain per voxel (see rhs); the stresses are
         then C (eps - alpha dT - eig)."""
+        if self.uniform and eig is None:
+            # a uniform material: the fluctuation is zero and the stress C (E - alpha dT), on the CPU and the GPU worker
+            # alike (up to 5.17.1 its round-off load ran the full maxiter)
+            t0 = time.time()
+            x = np.zeros((3,) + self.shape)
+            sbar, stress, self.last_strain = FC.stress(x, self.lab, self.C, self.alpha * dT, np.asarray(E_voigt, float),
+                                                       None, keep_stress, keep_strain, FC.real_type(tol))
+            self.last_disp = x if keep_disp else None
+            return sbar, {"iterations": 0, "residual": 0.0, "converged": True, "seconds": time.time() - t0}, stress
         if self.worker is not None:
             cb = (lambda l, it, res: callback(it, res)) if callback is not None else None
             r = self.solve_batch([(E_voigt, dT, x0)], tol, maxiter, cb, should_stop, keep_stress, keep_strain,
@@ -345,7 +360,10 @@ class FANS:
         b = self.rhs(E_voigt, dT, eig, T)
         pre = FC.Preconditioner(self.shape, self.M, self.workers)
         b = [b[0], b[1], b[2]]
-        x, it, res, bn = FC.solve(self.lab, self.modes, pre, b, tol, maxiter, callback, should_stop, x0)
+        # forces that cancel to round-off (a uniform material: no fluctuation) are no load
+        floor = 16.0 * float(np.finfo(T).eps) * self.force_scale * math.sqrt(3.0 * self.lab.size)
+        x, it, res, bn = FC.solve(self.lab, self.modes, pre, b, tol, maxiter, callback, should_stop, x0,
+                                  bn_floor=floor)
         sbar, stress, self.last_strain = FC.stress(x, self.lab, self.C, self.alpha * dT, np.asarray(E_voigt, float),
                                                    eig, keep_stress, keep_strain, T)
         self.last_disp = x if keep_disp else None
@@ -358,7 +376,7 @@ class FANS:
         """The loads [(E_voigt, dT, x0 or None), ...] on the AMReX worker in one run: a list of {"sbar", "info",
         "stress", "strain", "disp"}, or None when there is no worker (or it failed: the solves then stay here, and
         worker_note says why). callback(l, it, res)."""
-        if self.worker is None:
+        if self.worker is None or (self.uniform and eig is None):         # uniform: solve() answers at once
             return None
         AF = self.worker
         try:

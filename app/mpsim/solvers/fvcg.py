@@ -13,6 +13,10 @@ iterations, at tight tolerances up to a tenth more (the single-precision FFT, be
 
 Measured at 256^3 with 68 vol% filler: 32 bytes per voxel of working memory at the peak instead of 144,
 3.0 s instead of 6.6 - 7.0 s, the fields equal to 4e-10. The GPU version of the same algorithm is amr/src/FvCg.cpp.
+
+Links from voxel to voxel (5.17.2, bridges: contacts of the network joined across the resin) are a few hundred to a
+few thousand pairs: the passes over the grid stay as they are and the links are added beside them - their load, their
+share of p.Ap, the residual at their voxels after each step, their flux and energy at the end.
 """
 from __future__ import annotations
 
@@ -327,11 +331,11 @@ def _finish(u, labels, cmask, use_c, T, nlab, m, direction, half, q, qs, out, E)
 
 
 def solve(labels, vx, direction, scale, rp, rc, cmask, tol=1e-7, maxiter=20000, callback=None, should_stop=None,
-          workers=None, threads=None, flux_h=None):
+          workers=None, threads=None, flux_h=None, links=None):
     """The periodic cell problem of conduction.solve_direction. labels uint8 (n0, n1, n2); vx (3, nlab) the values
     along x, y, z over `scale`; rp (nlab, nlab) and rc (nlab, nlab, classes) or None the resistances times `scale`;
-    cmask uint8 or None. threads: a function giving the FFT's threads of the moment when workers is None.
-    Returns conduction.solve_direction's dict."""
+    cmask uint8 or None. threads: a function giving the FFT's threads of the moment when workers is None. links:
+    (i, j, d, g over scale) from conduction.links_prep, or None. Returns conduction.solve_direction's dict."""
     nlab = vx.shape[1]
     use_c = cmask is not None and rc is not None
     T, m = face_table(vx, rp, rc if use_c else None)
@@ -344,6 +348,14 @@ def solve(labels, vx, direction, scale, rp, rc, cmask, tol=1e-7, maxiter=20000, 
 
     r = np.empty(shape)
     _load(r, *args, direction, a3)
+    if links is not None:
+        li, lj, ld, lg = links
+        rf = r.reshape(-1)
+        t = lg * ld[:, direction]
+        np.add.at(rf, li, t)                          # the links' load: their sum is zero, the mean stays
+        np.add.at(rf, lj, -t)
+        uv, inv = np.unique(np.concatenate([li, lj]), return_inverse=True)
+        iu, ju = inv[:len(li)], inv[len(li):]
     k0 = math.sqrt(float(a3[1].min()) * float(a3[2].max()))
     z = np.empty(shape, np.float32)
     _shift(r, z, float(a3[0].sum()) / ncell, a1)
@@ -381,12 +393,29 @@ def solve(labels, vx, direction, scale, rp, rc, cmask, tol=1e-7, maxiter=20000, 
             _apply_dots(p, *args, a3)
             # the mean of A p is taken out (the periodic problem fixes it): p.(Ap - m) = p.Ap - m sum(p)
             s_ap, s_pap, s_p = (float(v) for v in a3.sum(axis=1))
+            if links is not None:
+                pf = p.reshape(-1)
+                dp = pf[li] - pf[lj]
+                dl = lg * dp
+                s_pap += float(dl @ dp)               # the links' share of p.Ap (their sum of A p is zero)
             m_ap = s_ap / ncell
             pap = s_pap - m_ap * s_p
             if not pap > 0:
                 break
             _step(u, r, p, box[0], rz / pap, m_ap, *args, a1)
-            res = math.sqrt(max(float(a1.sum()), 0.0)) / bnorm
+            rr = float(a1.sum())
+            if links is not None:
+                # the residual at the links' voxels: less alpha times their part of A p
+                delta = np.zeros(len(uv))
+                np.add.at(delta, iu, dl)
+                np.add.at(delta, ju, -dl)
+                rf = r.reshape(-1)
+                old = rf[uv]
+                new = old - (rz / pap) * delta
+                rf[uv] = new
+                box[0].reshape(-1)[uv] = new
+                rr += float(new @ new - old @ old)
+            res = math.sqrt(max(rr, 0.0)) / bnorm
             if it % 5 == 0 or it == 1:
                 history.append((it, res))
             if res < tol:
@@ -424,6 +453,12 @@ def solve(labels, vx, direction, scale, rp, rc, cmask, tol=1e-7, maxiter=20000, 
     _finish(u, *args, direction, 0.5 / vx, q, (scale / (n * flux_h)) if flux_h is not None else 0.0, a3, E)
     col = a3.sum(axis=1) / ncell
     E = E.sum(axis=1) / ncell
+    if links is not None:
+        # the links' flux and energy (their dissipation counts with the interfaces)
+        uf = u.reshape(-1)
+        dphi = uf[lj] - uf[li] + ld[:, direction]
+        col += ((lg * dphi) @ ld) / ncell
+        E[nlab] += float(lg @ (dphi * dphi)) / ncell
     tot = max(float(E.sum()), 1e-300)
     # the value along the gradient is the energy of the field, E: of the converged field the two are equal, and of one
     # stopped at `tol` the energy is off by the square of what the flux is off by (a laminate at 1e-6: 1e-13 against

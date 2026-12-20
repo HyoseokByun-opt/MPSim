@@ -555,9 +555,46 @@ def _threads():
         return -1
 
 
+def links_prep(links, scale):
+    """The links from voxel to voxel of a solve (bridges.values "edges": contacts of the network joined across the
+    resin, 5.17.2) as (i, j, d (n, 3) float, g over scale), or None."""
+    if links is None or not len(links["i"]):
+        return None
+    return (np.ascontiguousarray(links["i"], np.int64), np.ascontiguousarray(links["j"], np.int64),
+            np.ascontiguousarray(links["d"], np.float64), np.asarray(links["g"], np.float64) / scale)
+
+
+def links_apply(L, p, out):
+    """out += the links' part of A p: g (p_i - p_j) at i, the opposite at j."""
+    i, j, _, g = L
+    pf, of = p.reshape(-1), out.reshape(-1)
+    t = g * (pf[i] - pf[j])
+    np.add.at(of, i, t)
+    np.add.at(of, j, -t)
+
+
+def links_load(L, direction, b):
+    """b += the links' load of a unit gradient along `direction`: g d at i, the opposite at j (d: j's position less
+    i's along it, in voxels)."""
+    i, j, d, g = L
+    bf = b.reshape(-1)
+    t = g * d[:, direction]
+    np.add.at(bf, i, t)
+    np.add.at(bf, j, -t)
+
+
+def links_flux(L, u, direction):
+    """The links' flux summed along each axis (g dphi d) and their energy (g dphi^2) for the field u plus the unit
+    gradient along `direction` (None: u is the whole potential)."""
+    i, j, d, g = L
+    uf = u.reshape(-1)
+    dphi = uf[j] - uf[i] + (d[:, direction] if direction is not None else 0.0)
+    return (g * dphi) @ d, float((g * dphi * dphi).sum())
+
+
 def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000,
                     callback=None, should_stop=None, workers=None, cmask=None, rcpair=None,
-                    flux_h=None, film=False, aniso=None):
+                    flux_h=None, film=False, aniso=None, links=None):
     """Periodic cell problem for a unit macroscopic gradient along `direction`.
 
     labels : (n0,n1,n2) uint8 phase map;  vals : value per label (> 0)
@@ -577,6 +614,9 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
              {label: (kx, ky, kz)} for a material anisotropic along the box
              axes (the matrix)} - in the units of vals. For films only
              the label_axes count (the particles' turned tensors do not).
+    links  : links from voxel to voxel (bridges.values "edges": {"i", "j",
+             "d", "g"}, g in the units of vals) - contacts of the network
+             joined across the resin; they run on the CPU.
     Returns a dict with the effective column, the energy split, the field and
     solver statistics.
     """
@@ -588,7 +628,7 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     if film and direction == 2:
         return solve_film_z(labels, vals, rpair=rpair, tol=tol, maxiter=maxiter, callback=callback,
                             should_stop=should_stop, workers=workers, cmask=cmask, rcpair=rcpair,
-                            flux_h=flux_h, label_axes=(aniso or {}).get("label_axes"))
+                            flux_h=flux_h, label_axes=(aniso or {}).get("label_axes"), links=links)
     labels = np.ascontiguousarray(labels, dtype=np.uint8)
     vals = np.asarray(vals, dtype=np.float64)
     nlab = len(vals)
@@ -603,8 +643,9 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     rc = _rc3(rcpair, nlab, scale, use_c)
     cm = np.ascontiguousarray(cmask, dtype=np.uint8) if use_c else np.zeros((1, 1, 1), np.uint8)
     shape = labels.shape
+    L = links_prep(links, scale)
     turned = aniso is not None and aniso.get("aid") is not None and len(aniso.get("K", []))
-    if not film and not turned and GPU.usable(shape) is None:
+    if not film and not turned and (L is not None or GPU.usable(shape) is None):
         # (5.17.0) the periodic cell of materials constant in each region: the same steps without the arrays of the
         # face conductances, about 38 bytes per voxel instead of 130 (fvcg.py)
         vx = np.stack([v, v, v])
@@ -612,7 +653,7 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
             vx[:, int(li)] = np.asarray(ax, float) / scale
         return FVCG.solve(labels, vx, direction, scale, rp, rc if use_c else None, cm if use_c else None, tol=tol,
                           maxiter=maxiter, callback=callback, should_stop=should_stop, workers=workers,
-                          threads=_threads, flux_h=flux_h)
+                          threads=_threads, flux_h=flux_h, links=L)
     kf = [np.empty(shape) for _ in range(3)]
     aid = koff = Fx = kv = None
     if aniso is not None:
@@ -636,6 +677,8 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
         # minus the cross terms of the unit gradient alone
         _cross_flux(np.zeros(shape), aid, koff, direction, 1.0, Fx)
         _cross_gather(Fx, b, -1.0)
+    if L is not None:
+        links_load(L, direction, b)
     b -= b.mean()
 
     fpos = [k[k > 0] for k in kf]
@@ -644,7 +687,7 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     k0 = math.sqrt(fmin * fmax)
     # the conjugate gradients on an NVIDIA GPU when there is one (gpu_fv.py: the same steps with CuPy); the cross
     # terms of turned anisotropic particles and a film's faces stay on the CPU
-    gp = None if (film or aid is not None) else GPU.usable(shape)
+    gp = None if (film or aid is not None or L is not None) else GPU.usable(shape)
     if gp is not None:
         snap = getattr(callback, "snapshot", None)
         u, it, res, converged, history, secs = GPU.cg_periodic(kf, b, k0, tol, maxiter, gp, callback=callback,
@@ -674,6 +717,8 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
                 if aid is not None:
                     _cross_flux(p, aid, koff, direction, 0.0, Fx)
                     _cross_gather(Fx, Ap, 1.0)
+                if L is not None:
+                    links_apply(L, p, Ap)
                 # the mean of Ap is taken out (the periodic problem fixes it) in
                 # the same passes: p.(Ap - m) = p.Ap - m sum(p)
                 s_ap, s_pap, s_p = _sums3(Ap, p)
@@ -716,6 +761,11 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
             E = E + _cross_energy(u, aid, Fx, labels, direction, nlab)
     else:
         E, e_int = _energy(u, kf[0], kf[1], kf[2], labels, v, direction, nlab)
+    if L is not None:
+        # the links' flux and energy (their dissipation counts with the interfaces)
+        fl, el = links_flux(L, u, direction)
+        col += fl / u.size * scale
+        e_int += el
     q = None
     if flux_h is not None:
         # face flux k_f (du + unit gradient) averaged onto the cells; the RVE
@@ -762,7 +812,7 @@ def _apply_film_z(u, kx, ky, kz, gb, gt, out):
 
 def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=None, should_stop=None,
                  workers=None, cmask=None, rcpair=None, flux_h=None, label_axes=None, kvox=None, source=None,
-                 h_m=None, t_bottom=1.0, t_top=0.0, keep_faces=False, x0=None):
+                 h_m=None, t_bottom=1.0, t_top=0.0, keep_faces=False, x0=None, links=None):
     """Through-thickness conduction of a film between two plates.
 
     x and y are periodic; the bottom face is held at 1, the top face at 0
@@ -775,13 +825,16 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     axes (a laminate matrix such as FR-4), in the units of vals.
     kvox: a value per voxel (isotropic) in place of the label's - a
     conductivity that depends on the local temperature; vals then only set
-    the scale. source: heat (or current) generated per volume in each voxel,
+    the scale (and the size of the tables). Three arrays: the voxel's value
+    along x, y and z (a gap voxel's along its axis, 5.17.2). source: heat (or current) generated per volume in each voxel,
     W/m^3, with h_m the voxel edge in m. t_bottom, t_top: the plates' values
     (a temperature or a potential); the field returned is absolute.
     keep_faces: also return the face conductances (W/K per voxel edge, kf x h)
     and the plates' half-cell conductances, for the dissipation of a field.
     x0: a first guess of the field (the solution of a nearby problem, such
     as the previous pass of a coupled iteration).
+    links: links from voxel to voxel (solve_direction's), added to the
+    operator; their energy counts with the interfaces.
     """
     labels = np.ascontiguousarray(labels, dtype=np.uint8)
     vals = np.asarray(vals, dtype=np.float64)
@@ -799,11 +852,14 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     n0, n1, n2 = shape
     kf = [np.empty(shape) for _ in range(3)]
     if kvox is not None:
-        kv1 = np.ascontiguousarray(np.asarray(kvox, dtype=np.float64) / scale)
-        kv = [kv1, kv1, kv1]
+        if isinstance(kvox, (list, tuple)):
+            kv = [np.ascontiguousarray(np.asarray(k_, dtype=np.float64) / scale) for k_ in kvox]
+        else:
+            kv1 = np.ascontiguousarray(np.asarray(kvox, dtype=np.float64) / scale)
+            kv = [kv1, kv1, kv1]
         for ax in range(3):
             _faces_v(labels, kv[ax], rp, cm, rc, use_c, ax, kf[ax])
-        kz = kv1
+        kz = kv[2]
     elif label_axes:
         kv = aniso_axes(labels, v, {"label_axes": label_axes}, scale)
         for ax in range(3):
@@ -826,10 +882,13 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     fpos = [k[k > 0] for k in kf]
     k0 = math.sqrt(min(float(k.min()) for k in fpos) * max(float(k.max()) for k in fpos))
     M = FFTPreconditioner(shape, k0, workers=workers, zbc="dirichlet")
+    L = links_prep(links, scale)
     # a good start: the given guess, or the constant-coefficient solution
     u = np.array(x0, dtype=np.float64, copy=True) if x0 is not None else M(b)
     Ap = np.empty(shape)
     _apply_film_z(u, kf[0], kf[1], kf[2], gb, gt, Ap)
+    if L is not None:
+        links_apply(L, u, Ap)
     r = b - Ap
     z = M(r)
     p = z.copy()
@@ -842,6 +901,8 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     while not converged and it < maxiter:
         it += 1
         _apply_film_z(p, kf[0], kf[1], kf[2], gb, gt, Ap)
+        if L is not None:
+            links_apply(L, p, Ap)
         pAp = _sums3(p, Ap)[1]
         if pAp <= 0:
             break
@@ -881,6 +942,11 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     # x and y flux driven by the drop (the off-diagonal terms), per unit gradient
     qx = -float(np.mean(kf[0] * (np.roll(u, -1, axis=0) - u))) * n2
     qy = -float(np.mean(kf[1] * (np.roll(u, -1, axis=1) - u))) * n2
+    el = 0.0
+    if L is not None:
+        fl, el = links_flux(L, u, None)
+        qx -= float(fl[0]) / u.size * n2
+        qy -= float(fl[1]) / u.size * n2
     col = np.array([qx, qy, kzz]) * scale
     # energy by phase: the dissipation q^2 / k of every face, split between its
     # two half cells, plus the half cells next to the plates
@@ -898,6 +964,7 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
         E += np.bincount(lb, weights=0.5 * q2 / v[lb], minlength=nlab)
         extra = (1.0 / kf[ax][live]) - 0.5 / v[la] - 0.5 / v[lb]
         e_int += float(np.sum(q2 * np.maximum(extra, 0.0)))
+    e_int += el
     qb = gb * (1.0 - u[:, :, 0])
     qt = gt * u[:, :, -1]
     E += np.bincount(labels[:, :, 0].ravel(), weights=(qb * qb / gb).ravel(), minlength=nlab)
@@ -933,13 +1000,16 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
 # =========================================================================
 # percolation (periodic)
 # =========================================================================
-def wrapping_axes(mask):
+def wrapping_axes(mask, links=None):
     """Does a 6-connected cluster of `mask` wrap around the periodic cell?
 
     Returns [wrap_x, wrap_y, wrap_z]. Labels are computed without periodicity
     and then glued across the three periodic faces with union-find that tracks
     each cluster's offset in cell periods; a cycle whose net offset is non-zero
     along an axis is an infinite (percolating) cluster along that axis.
+    links: (i, j, s) links from voxel to voxel that join clusters too - flat
+    indices of two voxels of the mask and the periods j's joined image lies
+    off (bridges, contacts of the network across the resin).
     """
     mask = np.asarray(mask, bool)
     lab, n = ndimage.label(mask)
@@ -984,10 +1054,32 @@ def wrapping_axes(mask):
             else:
                 parent[rq] = rp
                 offset[rq] = op + e - oq
+    if links is not None and len(links[0]):
+        lf = lab.reshape(-1)
+        li, lj = lf[np.asarray(links[0], np.int64)], lf[np.asarray(links[1], np.int64)]
+        ok = (li > 0) & (lj > 0)
+        seen = set()
+        for p, q, e in zip(li[ok], lj[ok], np.asarray(links[2], np.int64)[ok]):
+            key = (int(p), int(q), int(e[0]), int(e[1]), int(e[2]))
+            if key in seen:
+                continue
+            seen.add(key)
+            rp = find(p)
+            rq = find(q)
+            op = offset[p] if p != rp else np.zeros(3, np.int64)
+            oq = offset[q] if q != rq else np.zeros(3, np.int64)
+            if rp == rq:
+                d = op + e - oq
+                for k in range(3):
+                    if d[k] != 0:
+                        wraps[k] = True
+            else:
+                parent[rq] = rp
+                offset[rq] = op + e - oq
     return wraps
 
 
-def spans_z(mask):
+def spans_z(mask, links=None):
     """Does a 6-connected cluster of `mask` join the two faces of a film (z =
     0 and z = nz - 1)? x and y are periodic (clusters cut by those faces are
     one); z is not, so a film's conductor percolates through its thickness
@@ -1010,6 +1102,13 @@ def spans_z(mask):
         lo = np.take(lab, 0, axis=ax)
         m = (hi > 0) & (lo > 0)
         for p, q in np.unique(np.stack([hi[m], lo[m]], axis=1), axis=0) if m.any() else ():
+            rp, rq = find(p), find(q)
+            if rp != rq:
+                parent[rp] = rq
+    if links is not None and len(links[0]):
+        lf = lab.reshape(-1)
+        li, lj = lf[np.asarray(links[0], np.int64)], lf[np.asarray(links[1], np.int64)]
+        for p, q in {(int(a), int(b)) for a, b in zip(li, lj) if a > 0 and b > 0}:
             rp, rq = find(p), find(q)
             if rp != rq:
                 parent[rp] = rq

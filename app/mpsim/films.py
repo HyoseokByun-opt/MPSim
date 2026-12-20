@@ -8,16 +8,47 @@ each pair moved apart by its deepest overlap so that no film is thinner than t0.
 then that of the film (k_m / gap), and away from the contact the gap is resolved by the mesh.
 
 The voxel version does the same on the faces two particles share. Every such face carries the resistance of the
-resin film at its place, gap / k_film, with
+resin its axis crosses, film / k_film, with
 
-    gap = t0 + sd_a(p) + sd_b(p) + shift_ab
+    film = max(t0, gap) / |n_ax|,    gap = sd_a(p) + sd_b(p) + shift_ab
 
 sd the signed distance of the face centre p to each particle's surface (exact for spheres and capsules, the first
-order of the shape function near the surface for the others), and shift_ab the pair's deepest overlap
-(-min(0, min over its faces of sd_a + sd_b)). Away from the contact the gap grows past a voxel and the faces end;
-there the matrix voxels between the particles carry the conduction, as the FEM's mesh does. The conductance of a
-contact then follows the film, not the voxel size: for two spheres it sums to the lubrication result
-2 pi R_eff k_m ln(1 + h_n / t0) over the faces (h_n the gap where they end), and the matrix voxels add the rest.
+order of the shape function near the surface for the others), shift_ab the pair's deepest overlap: on the line
+of the two centres, by bisection on the exact shapes, as the FEM moves the pair apart (tetfem._line_depths), and at
+least the overlap the face centres see (-min over its faces of sd_a + sd_b) where the shapes overlap off that line;
+and n the unit normal of the film at p (grad sd_a - grad sd_b), n_ax its component along the face's axis (AXIAL,
+5.17.2). (Up to 5.17.1 the shift was the face centres' alone: a pair grown into its neighbour by less than a voxel
+kept a film of t0 on its central faces and conducted as if joined - simple cubic spheres 1 % into each other at 10
+voxels a diameter: 3.30 against 1.50 touching.) The film never thins below t0 - the closest approach the surfaces'
+roughness allows - and is otherwise the gap itself: max(t0, gap), the FEM's rule (tetfem._tri_film). (Up to 5.17.1
+it was t0 + gap, a film t0 thicker everywhere.)
+
+Along the axis: across a film of normal n the faces of axis i number |n_i| / h^2 per unit of film area, so a face
+that carries k_film |n_i| / gap gives the staircase sum_i n_i^2 k_film / gap = k_film / gap - the film's conductance,
+whatever its slope, in the limit of perfectly conducting particles. With the normal gap on every face (up to 5.17.1)
+a slanted film conducted sum_i |n_i| (up to 1.73) times too well as the grid resolved it: a simple cubic lattice of
+touching alumina spheres in epoxy turned by atan(4/3) read +6 / +7 / +3 % above the same lattice aligned at 10 / 15 /
+20 voxels a diameter; now -3 / 0 / -4 / -1 / -1 % at 10 / 15 / 20 / 30 / 40 (the FEM: 1.86-1.90 W/mK either way
+from 20 cells). The resistances in series with a film (the two particles' R_int, R_c: rc_table) are crossed along the
+axis alike, R / |n_ax|, by the mean of each class (stats["rn"]): with R_int 2e-7 m^2K/W the turned lattice read +1 /
++4 / +4 / +7 % above the aligned one with R on every face as if the film were square to it, now -4 / -2 / -2 / -1 %
+(10 / 15 / 20 / 30). The gap voxels of bridges.py cross their gaps along the axis too.
+
+The finite volume approaches the converged value from below, the FEM from above. Touching alumina spheres (60
+vol%, t0 5 nm) give 2.00 / 2.05 / 2.08 / 2.10 / 2.12 W/mK at 10 / 15 / 20 / 30 / 45 voxels a diameter against the
+FEM's 2.25 / 2.23 / 2.22 / 2.21 / 2.20 at 10 / 15 / 20 / 25 / 30; irregular polyhedra (55 vol%) 1.40 / 1.50 / 1.55 /
+1.60 / 1.63 against 1.81 / 1.81 / 1.79 / 1.78 / 1.76 - their flat faces meet over areas whose thin resin the voxels
+resolve slowly. The same particles 3 % of their size apart, where PuMA's plain voxels converge (1.130 and 1.119 at 100
+voxels a diameter), read 1.00 / 1.06 / 1.08 / 1.11 / 1.12 (polyhedra) and 1.10 / 1.12 / 1.13 / 1.13 / 1.13 (spheres).
+The normal gap read closer on a coarse grid (touching spheres 2.20 at 10 voxels) only because its over-count of
+slanted films made up for the grid's deficit, and it read a structure differently when the structure was turned; the
+planner therefore puts 20 voxels across a particle (Standard; Fast 10, Accurate 30) where touching particles conduct
+through these films (rve.QUALITY res_film).
+Away from the contact the gap grows past a voxel and the faces end; there the matrix voxels between the particles
+carry the conduction, as the FEM's mesh does, and where a matrix voxel sits in a gap thinner than a voxel between two
+particles its true resin length along the axis is given by bridges.py (gap voxels). The conductance of a contact
+then follows the film, not the voxel size: for two touching spheres the faces sum to 2 pi R_eff k_m (1 + ln(h_n / t0))
+(h_n the gap where they end), and the matrix voxels add the rest.
 
 The film of a face is stored in the upper five bits of the contact mask (class 1..31 on a logarithmic scale of
 gap / h from G_MIN to G_MAX; 0 = no film), so the mask stays one byte a voxel, and the solvers' contact resistance
@@ -25,9 +56,16 @@ table gains a third index, the class: rcpair[a, b, c] = film_c / k_film for c >=
 the pair of regions for c = 0 (a true contact). A voxel holds one class for its up to three contact faces (+x, +y,
 +z): the geometric mean of their gaps.
 
-Pairs without a film: particles of a phase whose overlap is permitted (they are meant to be joined), bonded necks,
-and the contacts of the contact network of conductive fillers (pipeline.contact_network: metals and carbons
-flocculate and touch, with the contact resistance R_c / R_c,e) - as on the FEM.
+Pairs without a film: particles of a phase whose overlap is permitted where they overlap (one solid there, as the
+FEM's mesh joins them) and bonded necks - as on the FEM. Such particles that only come close keep a film like any
+other pair: up to 5.17.1 they were joined wherever their voxels met, so a near miss under a voxel conducted as a joint
+on the voxels and not on the FEM (nickel rods 12 vol%: 4.8e4 S/m on voxels of 0.3 um, 0.74e4 on 0.1 um). The contacts of the contact network of conductive fillers (pipeline.contact_network: metals
+and carbons flocculate and touch) keep their films where they share faces, as the FEM's mesh keeps the films of a
+pair drawn touching, and their contact spot (Holm's constriction and R_c / R_c,e over the spot, contacts.py) is
+added beside them by bridges.py - on the voxels too, whether or not the pair shares a voxel face. (Up to 5.17.1 a
+network contact conducted through the faces it happened to share, R_c over the voxel faces' area, and not at all
+where it shared none: silver spheres of 5 um at 35 vol% on 8 voxels a diameter shared none and came out an
+insulator, 9e-13 S/m against the FEM's 7.7e5; with the contact links 7.6e5.)
 """
 import math
 
@@ -35,6 +73,8 @@ import numpy as np
 from numba import njit, prange
 
 NCLS = 32
+AXIAL = True        # the film along the face's axis (5.17.2); False: the normal gap on every face (up to 5.17.1)
+NAX_MIN = 1e-3      # |n_ax| floor: a face whose axis lies in the film's plane carries (almost) nothing across it
 G_MIN = 1e-4
 G_MAX = 4.0
 _LQ = math.log(G_MAX / G_MIN) / (NCLS - 2)
@@ -47,13 +87,27 @@ def class_gaps():
     return g
 
 
-def rc_table(rcpair, nlab, v_film):
+def rc_table(rcpair, nlab, v_film, rfilm=None, rc_film=False, rn=None):
     """The three-index contact table of a solve: [a, b, 0] the contact resistance of the regions (rcpair, divided
-    by the voxel size; zeros when None), [a, b, c] the film of class c (gap_c / v_film, per voxel size)."""
+    by the voxel size; zeros when None), [a, b, c] the film of class c (gap_c / v_film, per voxel size) plus
+    rfilm[a, b] (per voxel size): the two filler-resin interfaces of the film, R_int of a + R_int of b, through
+    which heat crosses a resin film as it crosses every other filler-resin surface (5.17.1; before, a film
+    conducted as resin alone, so a filler's R_int left the heat its films carry untouched). rc_film (thermal
+    solves): the contact resistance R_c in series with the film too, as on the FEM (tetfem.assemble: the film
+    conducts k_m / (g + k_m (R_c + R_int,a + R_int,b))); before 5.17.2 the voxel solvers dropped R_c on a film.
+    rn (film_mask's stats["rn"]): per class the factor of those resistances on its faces, 1 / mean |n_ax| of the
+    faces of the class - a face crosses the film along its axis, where an interface of R per its own area is R / |n_ax|
+    per face area, as the film's resin is gap / |n_ax| (AXIAL); the mean over a class keeps the class's total
+    conductance where the resistances rule (5.17.2; before, R on every face as if the film were square to it)."""
     t = np.zeros((nlab, nlab, NCLS))
     if rcpair is not None:
         t[:, :, 0] = np.asarray(rcpair, float)
     t[:, :, 1:] = (class_gaps()[1:] / float(v_film))[None, None, :]
+    f = np.ones(NCLS - 1) if rn is None else np.asarray(rn, float)[1:NCLS]
+    if rfilm is not None:
+        t[:, :, 1:] += np.asarray(rfilm, float)[:, :, None] * f[None, None, :]
+    if rc_film and rcpair is not None:
+        t[:, :, 1:] += np.asarray(rcpair, float)[:, :, None] * f[None, None, :]
     return t
 
 
@@ -183,7 +237,10 @@ def _list_faces(owner, solid, zper, start, fv, fax, fa, fb):
 
 
 @njit(parallel=True, cache=True)
-def _face_gaps(fv, fax, fa, fb, n1, n2, h, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper, out):
+def _face_gaps(fv, fax, fa, fb, n1, n2, h, codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper, out, nax):
+    """Per face: sd_a + sd_b at its centre (out) and |n_ax| (nax), n the unit normal of the film there,
+    grad sd_a - grad sd_b by central differences (the faces' planes for polyhedra)."""
+    d = 1e-4 * h
     for f in prange(fv.shape[0]):
         v = fv[f]
         k = v % n2
@@ -200,20 +257,66 @@ def _face_gaps(fv, fax, fa, fb, n1, n2, h, codes, centers, Rs, Ps, planes, nface
             p2 += 0.5 * h
         out[f] = (_sd_world(p0, p1, p2, fa[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
                   + _sd_world(p0, p1, p2, fb[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper))
+        g0 = ((_sd_world(p0 + d, p1, p2, fa[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+               - _sd_world(p0 - d, p1, p2, fa[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper))
+              - (_sd_world(p0 + d, p1, p2, fb[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+                 - _sd_world(p0 - d, p1, p2, fb[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)))
+        g1 = ((_sd_world(p0, p1 + d, p2, fa[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+               - _sd_world(p0, p1 - d, p2, fa[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper))
+              - (_sd_world(p0, p1 + d, p2, fb[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+                 - _sd_world(p0, p1 - d, p2, fb[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)))
+        g2 = ((_sd_world(p0, p1, p2 + d, fa[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+               - _sd_world(p0, p1, p2 - d, fa[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper))
+              - (_sd_world(p0, p1, p2 + d, fb[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)
+                 - _sd_world(p0, p1, p2 - d, fb[f], codes, centers, Rs, Ps, planes, nfaces, Lx, Ly, Lz, zper)))
+        gn = math.sqrt(g0 * g0 + g1 * g1 + g2 * g2)
+        if gn <= 0.0:
+            nax[f] = 1.0
+        elif fax[f] == 0:
+            nax[f] = abs(g0) / gn
+        elif fax[f] == 1:
+            nax[f] = abs(g1) / gn
+        else:
+            nax[f] = abs(g2) / gn
+
+
+def line_depths(ginfo, a, b, L, zper):
+    """The overlap of every pair (a[q], b[q]) on the line of their centres (um, >= 0; the nearest images), by bisection
+    on the exact shapes - the FEM's (tetfem._line_depths), so that both move a pair apart by the same depth."""
+    from .solvers import tetfem as TF
+    a = np.asarray(a, np.int64)
+    b = np.asarray(b, np.int64)
+    if not len(a):
+        return np.zeros(0)
+    parts = ginfo["particles"]
+    n = len(parts["codes"])
+    C = np.ascontiguousarray(parts["centers"], float)
+    dvec = C[b] - C[a]
+    per = np.array([True, True, bool(zper)])
+    for ax in range(3):
+        if per[ax]:
+            dvec[:, ax] -= L[ax] * np.floor(dvec[:, ax] / L[ax] + 0.5)
+    planes, nfaces = ginfo["planes"]
+    no_necks = (np.zeros(n + 1, np.int64), np.zeros(1, np.int64), np.zeros(1))
+    return TF._line_depths(a, b, np.ascontiguousarray(dvec), np.asarray(parts["codes"], np.int64), C,
+                           np.ascontiguousarray(parts["R"], float), np.ascontiguousarray(parts["P"], float), planes,
+                           nfaces, np.asarray(L, float), per, no_necks)
 
 
 def film_mask(owner, ginfo, h, t0_um, solid, no_film_pairs=None, merged_pairs=None, merged_phase=None, zper=True):
     """The contact mask with films (uint8, the shape of owner): bit 0/1/2 the +x/+y/+z face of a voxel is a face
     between two different solid particles, bits 3-7 the film class of the voxel's faces (0: no film - a pair in
-    no_film_pairs, a set of (a, b) particle indices with a < b: a true contact, which keeps its contact resistance).
+    no_film_pairs, a set of (a, b) particle indices with a < b: a true contact, which keeps its contact resistance);
+    stats["rn"]: per class the factor of the resistances in series with its films (rc_table).
     merged_pairs: pairs that are one solid (overlap permitted, bonded necks) - their faces are no contact at all;
-    merged_phase: per particle its phase where particles of that phase are joined wherever they meet, else -1.
+    merged_phase: per particle its phase where particles of that phase are joined where they overlap (a face of the
+    pair inside both, or an overlap on the line of their centres), else -1.
     solid: per particle, whether it takes part (pores drawn as particles do not). Returns (mask, stats)."""
     parts = ginfo["particles"]
     n = len(parts["codes"])
     n0, n1, n2 = owner.shape
     mask = np.zeros(owner.shape, np.uint8)
-    stats = {"faces": 0, "film_faces": 0, "pairs": 0, "film_pairs": 0, "t0_um": float(t0_um)}
+    stats = {"faces": 0, "film_faces": 0, "pairs": 0, "film_pairs": 0, "t0_um": float(t0_um), "rn": np.ones(NCLS)}
     if n == 0:
         return mask, stats
     sol = np.ascontiguousarray(np.asarray(solid, np.int8)[:n])
@@ -232,10 +335,12 @@ def film_mask(owner, ginfo, h, t0_um, solid, no_film_pairs=None, merged_pairs=No
     _list_faces(owner, sol, bool(zper), start, fv, fax, fa, fb)
     planes, nfaces = ginfo["planes"]
     geo = np.empty(m)
+    nax = np.ones(m)
     Lx, Ly, Lz = n0 * h, n1 * h, n2 * h
     _face_gaps(fv, fax, fa, fb, n1, n2, float(h), parts["codes"].astype(np.int64),
                np.ascontiguousarray(parts["centers"], float), np.ascontiguousarray(parts["R"], float),
-               np.ascontiguousarray(parts["P"], float), planes, nfaces, float(Lx), float(Ly), float(Lz), bool(zper), geo)
+               np.ascontiguousarray(parts["P"], float), planes, nfaces, float(Lx), float(Ly), float(Lz), bool(zper), geo,
+               nax)
     lo = np.minimum(fa, fb)
     hi = np.maximum(fa, fb)
     key = lo * (n + 1) + hi
@@ -243,8 +348,11 @@ def film_mask(owner, ginfo, h, t0_um, solid, no_film_pairs=None, merged_pairs=No
     stats["pairs"] = int(len(uk))
     pmin = np.full(len(uk), np.inf)
     np.minimum.at(pmin, inv, geo)
-    shift = np.maximum(0.0, -pmin)
-    gap = float(t0_um) + geo + shift[inv]                          # um, never below t0
+    # the pair's deepest overlap: on the line of its centres (the FEM's separation), the face centres' at least
+    dl = line_depths(ginfo, uk // (n + 1), uk % (n + 1), (Lx, Ly, Lz), zper)
+    shift = np.maximum(np.maximum(0.0, -pmin), dl)
+    stats["line_shift_pairs"] = int((dl > np.maximum(0.0, -pmin) + 1e-12).sum())
+    gap = np.maximum(float(t0_um), geo + shift[inv])               # um: the gap, never below t0 (the FEM's rule)
     film_pair = np.ones(len(uk), bool)
     if no_film_pairs:
         nf = np.array([a * (n + 1) + b for a, b in no_film_pairs], np.int64)
@@ -257,14 +365,16 @@ def film_mask(owner, ginfo, h, t0_um, solid, no_film_pairs=None, merged_pairs=No
     keep = keep_pair[inv]
     if merged_phase is not None:
         mp = np.asarray(merged_phase, np.int64)
-        same = (mp[fa] >= 0) & (mp[fa] == mp[fb])
+        ovl = (pmin < 0) | (dl > 0)
+        same = (mp[fa] >= 0) & (mp[fa] == mp[fb]) & ovl[inv]
         keep &= ~same
         film_pair[np.unique(inv[same])] = False
     is_film = film_pair[inv] & keep
     stats["film_pairs"] = int(film_pair.sum())
     stats["film_faces"] = int(is_film.sum())
-    stats["overlap_pairs"] = int((pmin < 0).sum())
-    g = np.maximum(gap / float(h), 1e-300)
+    stats["overlap_pairs"] = int(((pmin < 0) | (dl > 0)).sum())
+    # the film along the face's axis: a face carries the resin length its axis crosses, gap / |n_ax| (AXIAL)
+    g = np.maximum((gap / np.maximum(nax, NAX_MIN) if AXIAL else gap) / float(h), 1e-300)
     # per voxel: the geometric mean of the gaps of its film faces, and the contact bits of all its faces
     flat = mask.reshape(-1)
     bits = (np.uint8(1) << fax.astype(np.uint8))
@@ -280,6 +390,17 @@ def film_mask(owner, ginfo, h, t0_um, solid, no_film_pairs=None, merged_pairs=No
         mean_g = np.exp(s / c)
         cls = 1 + np.clip(np.rint(np.log(mean_g / G_MIN) / _LQ), 0, NCLS - 2).astype(np.int64)
         flat[uv] |= (cls.astype(np.uint8) << np.uint8(3))
+        if AXIAL:
+            # per class: faces / sum |n_ax| of its faces - the factor of R_int, R_c in series with its films
+            fc = cls[iv]
+            na = np.maximum(nax[is_film], NAX_MIN)
+            cnt_c = np.bincount(fc, minlength=NCLS).astype(float)
+            sn_c = np.bincount(fc, weights=na, minlength=NCLS)
+            rn = np.ones(NCLS)
+            ok = sn_c > 0
+            rn[ok] = cnt_c[ok] / sn_c[ok]
+            stats["rn"] = rn
+            stats["nax_mean"] = float(na.mean())
         stats["gap_median_um"] = float(np.median(gap[is_film]))
         stats["gap_min_um"] = float(np.min(gap[is_film]))
     return mask, stats

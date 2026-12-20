@@ -24,9 +24,15 @@ voltage) of the sweep:
    temperature keeps climbing (beyond 1000 C or 60 iterations without
    settling) the step is marked as thermal runaway and the sweep ends.
 
-Direct current, steady state. The thermal conductivity is taken constant;
-an electrical contact resistance between touching particles is not
-included (touching voxels conduct fully).
+Direct current, steady state. The thermal conductivity is taken constant.
+From 5.17.2 the potential carries the resin films, gap voxels and contact
+links of the voxel solves (pipeline._joule_solve), as the electrical
+conductivity does: a contact of the network conducts through its spot (with
+R_c,e), across the resin from voxel to voxel where the two particles share
+no face. Every pass takes those inputs at each material's mean temperature
+(the spots follow sigma(T) of their particles) and every voxel's and link's
+own temperature about that mean; a link's heat goes to its two voxels. Up to 5.17.1 touching voxels conducted fully and contacts
+across the resin were missing.
 """
 from __future__ import annotations
 
@@ -41,15 +47,24 @@ T_SIGMA_REF = 20.0           # C, the temperature the library's conductivities r
 T_RUNAWAY = 1000.0           # C
 
 
-def dissipation(phi, faces, gb, gt, h, v_bottom, v_top, sv=None):
+def dissipation(phi, faces, gb, gt, h, v_bottom, v_top, sv=None, links=None):
     """Joule heat per volume (W/m^3) of every voxel from the potential and
     the face conductivities (S/m) of solve_film_z(keep_faces=True). The heat
     of a face goes to its two voxels in proportion to their halves of its
     resistance (h / 2 sigma each; equal halves without sv), which a series of
-    two half cells dissipates exactly."""
+    two half cells dissipates exactly. sv: sigma per voxel, or its three
+    arrays along x, y, z. links: the links from voxel to voxel of the
+    potential's solve ({"i", "j", "g"}, g in S/m over the voxel edge), each
+    dissipating G dphi^2, half in each of its two voxels."""
     q = np.zeros(phi.shape)
-    inv = None if sv is None else 1.0 / np.asarray(sv, float)
+    if sv is None:
+        inv3 = [None, None, None]
+    elif isinstance(sv, (list, tuple)):
+        inv3 = [1.0 / np.asarray(x, float) for x in sv]
+    else:
+        inv3 = [1.0 / np.asarray(sv, float)] * 3
     for ax in range(3):
+        inv = inv3[ax]
         d = np.roll(phi, -1, axis=ax) - phi
         p = faces[ax] * h * d * d                        # W per face
         if ax == 2:
@@ -63,6 +78,12 @@ def dissipation(phi, faces, gb, gt, h, v_bottom, v_top, sv=None):
         q += np.roll((1.0 - w) * p, 1, axis=ax)
     q[:, :, 0] += gb * h * (v_bottom - phi[:, :, 0]) ** 2
     q[:, :, -1] += gt * h * (phi[:, :, -1] - v_top) ** 2
+    if links is not None and len(links["i"]):
+        pf = phi.reshape(-1)
+        p = np.asarray(links["g"], float) * h * (pf[links["j"]] - pf[links["i"]]) ** 2
+        qf = q.reshape(-1)
+        np.add.at(qf, links["i"], 0.5 * p)
+        np.add.at(qf, links["j"], 0.5 * p)
     return q / h ** 3
 
 
@@ -106,12 +127,20 @@ def lumped(steps, Rth, control):
 
 
 def run(labels, table, h_um, opts, sig_vals, k_vals, rpair=None, cmask=None, rcpair=None, log=None,
-        progress=None, should_stop=None, keep_fields=True, callback=None):
+        progress=None, should_stop=None, keep_fields=True, callback=None, thermal=None, elec=None):
     """sig_vals: electrical conductivity per label (S/m, with the insulating
     phases raised to the solver's contrast limit); k_vals, rpair, cmask,
     rcpair: the thermal analysis's conduction inputs. opts: control
     ("current", "voltage"), values (A/m^2 or V), T_amb (C), R_th (K m^2/W),
-    T_limit (C, optional: the temperature a step is judged against)."""
+    T_limit (C, optional: the temperature a step is judged against). thermal:
+    the heat flow's own inputs with the sub-voxel bridges (pipeline.bridged_inputs:
+    labels, vals, rpair, rcpair, axes) or None. elec (5.17.2): the electric
+    potential's own inputs with the films, gap voxels and contact links of
+    the voxel solves - {"labels", "vx" (3, labels) sigma at 20 C along x, y,
+    z after the contrast policy, "lat" (the material of every label, for its
+    TCR), "rcpair", "cmask", "edges", "at" (fac per material -> the same
+    inputs with every sigma divided by its fac)} - or None: the labels as
+    drawn."""
     log = log or (lambda *a: None)
     progress = progress or (lambda *a: None)
     t0 = time.time()
@@ -138,25 +167,49 @@ def run(labels, table, h_um, opts, sig_vals, k_vals, rpair=None, cmask=None, rcp
         u_prev = th_prev = d_prev = None
         predicted = None                  # the extrapolated steady state, when above T_RUNAWAY
         for it in range(1, 61):
-            fac = 1.0 + tcr[labels] * (T - T_SIGMA_REF)
-            sv = sig[labels] / np.maximum(fac, 0.05)
             if should_stop is not None and should_stop():
                 raise InterruptedError
             cbe = (lambda i_, r_: callback(f"Joule step {si + 1}: electric potential", i_, r_, 1e-9)) if callback else None
             cbt = (lambda i_, r_: callback(f"Joule step {si + 1}: temperature", i_, r_, 1e-9)) if callback else None
             # each pass starts from the last one's fields (warm start)
-            e = CD.solve_film_z(labels, sig, kvox=sv, h_m=h, t_bottom=1.0, t_top=0.0, tol=1e-9, keep_faces=True,
-                                callback=cbe, should_stop=should_stop, x0=u_prev)
+            LT = None
+            if elec is None:
+                fac = 1.0 + tcr[labels] * (T - T_SIGMA_REF)
+                sv = sig[labels] / np.maximum(fac, 0.05)
+                e = CD.solve_film_z(labels, sig, kvox=sv, h_m=h, t_bottom=1.0, t_top=0.0, tol=1e-9, keep_faces=True,
+                                    callback=cbe, should_stop=should_stop, x0=u_prev)
+            else:
+                le = elec["labels"]
+                mat = np.asarray(elec["lat"])[le]                    # the material of every voxel
+                fac = np.maximum(1.0 + tcr[mat] * (T - T_SIGMA_REF), 0.05)
+                X = elec
+                fac_m = np.ones(len(tcr))
+                if elec.get("at") is not None and np.any(tcr != 0.0):
+                    # the inputs at each material's mean temperature (the spots of its contacts with it)
+                    cnt = np.bincount(mat.ravel(), minlength=len(tcr))
+                    t_m = np.bincount(mat.ravel(), weights=T.ravel(), minlength=len(tcr)) / np.maximum(cnt, 1)
+                    fac_m = np.maximum(1.0 + tcr * (np.where(cnt > 0, t_m, Tamb) - T_SIGMA_REF), 0.05)
+                    X = elec["at"](fac_m)
+                rel = fac_m[mat] / fac                               # each voxel about its material's mean
+                sv = [np.asarray(X["vx"][ax])[le] * rel for ax in range(3)]
+                E_ = X.get("edges")
+                if E_ is not None and len(E_["i"]):
+                    rf = rel.reshape(-1)
+                    LT = dict(E_, g=np.asarray(E_["g"], float) * 0.5 * (rf[E_["i"]] + rf[E_["j"]]))
+                e = CD.solve_film_z(le, np.asarray(X["vx"][2], float), kvox=sv, h_m=h, t_bottom=1.0, t_top=0.0,
+                                    tol=1e-9, keep_faces=True, callback=cbe, should_stop=should_stop, x0=u_prev,
+                                    cmask=X.get("cmask"), rcpair=X.get("rcpair"), links=LT)
             u_prev = e["u"]
             J1 = float(e["q_top"])                                    # A/m^2 per volt
             V = val / J1 if control == "current" else val
             phi = e["u"] * V
-            qv = dissipation(phi, e["faces"], e["gb"], e["gt"], h, V, 0.0, sv)
+            qv = dissipation(phi, e["faces"], e["gb"], e["gt"], h, V, 0.0, sv, links=LT)
             P_area = float(qv.sum()) * h ** 3 / (nx * ny * h * h)     # W/m^2
             Tsink = Tamb + Rth * P_area
-            th = CD.solve_film_z(labels, np.asarray(k_vals, float), rpair=rpair, cmask=cmask, rcpair=rcpair,
-                                 source=qv, h_m=h, t_bottom=Tsink, t_top=Tsink, tol=1e-9, callback=cbt,
-                                 should_stop=should_stop, x0=th_prev)
+            tin = thermal or {"labels": labels, "vals": k_vals, "rpair": rpair, "rcpair": rcpair, "axes": None}
+            th = CD.solve_film_z(tin["labels"], np.asarray(tin["vals"], float), rpair=tin["rpair"], cmask=cmask,
+                                 rcpair=tin["rcpair"], label_axes=tin.get("axes") or None, source=qv, h_m=h, t_bottom=Tsink, t_top=Tsink, tol=1e-9, callback=cbt,
+                                 should_stop=should_stop, x0=th_prev, links=tin.get("edges"))
             Tn = th["u"]
             th_prev = Tn
             q_out = float(th["q_bottom"]) + float(th["q_top"])                 # W/m^2 leaving through the faces

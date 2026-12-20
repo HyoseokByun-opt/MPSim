@@ -678,9 +678,16 @@ def create_app(workspace=None, token=None, concurrency=1, limits=None):
             return None
         from mpsim import geometry as G
         try:
-            return G.dist_summary(p["size_um"]["d"], p["dist"])
+            out = G.dist_summary(p["size_um"]["d"], p["dist"])
         except Exception:                                    # noqa: BLE001
             return None
+        # the volume cut off by the bounds, and where the part below d_min goes (5.17.1, fines)
+        di = p.get("dist") or {}
+        out.update(vol_below=float(di.get("vol_below") or 0.0), vol_above=float(di.get("vol_above") or 0.0),
+                   fines_mode=p.get("fines_mode", "matrix"),
+                   fines_vf=float((p.get("fines") or {}).get("vf") or 0.0),
+                   vf_drawn=float(p.get("vf") or 0.0), vf_total=float(p.get("vf_total", p.get("vf")) or 0.0))
+        return out
 
     def _dists_summary(p):
         """The other dimensions' own distributions (a fibre's length, a spheroid's aspect ratios, a box's

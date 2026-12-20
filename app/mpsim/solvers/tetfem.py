@@ -1095,14 +1095,15 @@ def _tet_fields(tets, points, kt, u, per, L, G, val):
         val[t, 0], val[t, 1], val[t, 2], val[t, 3] = kt[t] * gx, kt[t] * gy, kt[t] * gz, um + xc
 
 
-def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None):
+def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None, k_film=None):
     """The stiffness matrix (CSR), the load of a unit gradient along each axis, the mesh volume, and a dict the
     solver keeps its multigrid in (one set-up for all directions).
 
     r_int: per material label, the particle-matrix interface resistance (m²K/W) of the interfaces the mesh split
     (build_mesh split_phases): an interface element of conductance area / R_int. r_c: per pair of material labels,
     a contact resistance (m²K/W) in series with the films between two particles: the film of width g conducts
-    k_m / (g + k_m R_c) per area. Both act on the property solved with them (the thermal conductivity).
+    k_m / (g + k_m (R_c + R_int,a + R_int,b)) per area - the film's two filler-resin interfaces with it (5.17.1).
+    Both act on the property solved with them (the thermal conductivity).
 
     contact (the electrical conductivity): {"rc": per pair of material labels the contact resistance per area
     (ohm m², 0 = none), "touch_um": the film width up to which two particles touch}. Electrons do not cross a resin
@@ -1130,12 +1131,21 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None):
         del rows, cols, v
         K = Kc if K is None else K + Kc
     sp, sw = mesh.get("springs"), mesh.get("spring_w")
-    km = float(np.asarray(vals, float)[0])                     # the matrix is label 0
+    # the matrix is label 0; the films are resin where the matrix carries fines (k_film, pipeline.film_value)
+    km = float(np.asarray(vals, float)[0]) if k_film is None else float(k_film)
     if sp is not None and len(sp):
         w = np.asarray(sw, float)
-        if r_c is not None and mesh.get("spring_a") is not None and len(mesh["spring_a"]) == len(w):
+        if ((r_c is not None or r_int is not None) and mesh.get("spring_a") is not None
+                and len(mesh["spring_a"]) == len(w)):
             lab = mesh["spring_lab"]
-            rc = np.asarray(r_c, float)[lab[:, 0], lab[:, 1]]
+            rc = np.zeros(len(w))
+            if r_c is not None:
+                rc += np.asarray(r_c, float)[lab[:, 0], lab[:, 1]]
+            if r_int is not None:
+                # the film's two filler-resin interfaces (5.17.1): heat leaves the one particle through its resin
+                # interface and enters the other through its own, as on every other particle-resin surface
+                ri = np.asarray(r_int, float)
+                rc += ri[lab[:, 0]] + ri[lab[:, 1]]
             if np.any(rc > 0):
                 # each spring is half a film: weight a / (mean width), the contact resistance as a width k_m R_c
                 a_ = np.asarray(mesh["spring_a"], float)

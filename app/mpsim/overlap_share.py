@@ -167,8 +167,10 @@ def auto_rule(spec, plan):
     2. A packing that stops short within GROW_PCT (2 %) of its size is drawn at its full size where it is - grown in
        place; touching neighbours then overlap by up to that share of their size. The tetrahedral FEM meets those
        overlaps as contacts (tet_overlap "separate"): on 60 vol% of spheres grown from 57 and 58.5 % the conductivity
-       read -8 and 0 % against packings made without overlap, where solid necks gave +55-75 % (alpha 150); on the voxels
-       the grown overlaps are below one voxel and the structure stays that of the touching particles.
+       read -8 and 0 % against packings made without overlap, where solid necks gave +55-75 % (alpha 150). The voxel
+       conduction solvers separate them the same way (films.py, 5.17.2: each pair moved apart by its overlap on the
+       line of the centres): random alumina spheres grown 0.5 / 1 / 2 % at 10 voxels a diameter gained +7 / +11 / +19 %
+       there against the FEM's +7 / +10 / +17 % (5.17.1: +21 / +29 / +40 %, its films had not seen the overlap).
     3. A loading further off is not forced: it is packed again with less content, sizes kept, and a size
        distribution is advised (equal spheres pack to about 64 vol%; overlapping them to more is no physical
        compound).
@@ -201,9 +203,9 @@ def auto_rule(spec, plan):
         sep = o_.get("tet_overlap", "separate") != "merged"
         el_vox = bool(an & {"cte", "thermomech"}) and o_.get("elastic_method", "fans") != "tet"
         if sep:
-            how = ("each pair separated by the thinnest resin film, on the tetrahedral FEM and on the voxel "
-                   "conduction solvers (a film on every voxel face the two share; a contact resistance R_c replaces "
-                   "it between conductive fillers)")
+            how = ("each pair moved apart by its overlap and separated by the thinnest resin film, on the tetrahedral "
+                   "FEM and on the voxel conduction solvers (a film on every voxel face the two share; between "
+                   "conductive fillers the contact spot conducts beside it)")
             if el_vox:
                 how += "; the voxel elasticity solver joins them through those faces"
         else:

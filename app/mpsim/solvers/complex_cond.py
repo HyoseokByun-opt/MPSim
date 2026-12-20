@@ -68,6 +68,36 @@ def _faces_c(labels, vals, axis, out):
 
 
 @njit(parallel=True, cache=True)
+def _faces_cx(labels, vx, cmask, rc, use_c, axis, out):
+    """_faces_c with each label's value along this axis (vx) and the contact table of the faces flagged in cmask
+    (rc[a, b, class]: a film of its class, films.rc_table) in series - conduction._faces in complex arithmetic."""
+    n0, n1, n2 = labels.shape
+    for i0 in prange(n0):
+        i = np.int64(i0)
+        for j in range(n1):
+            for k in range(n2):
+                ni, nj, nk = i, j, k
+                if axis == 0:
+                    ni = i + 1 if i + 1 < n0 else 0
+                elif axis == 1:
+                    nj = j + 1 if j + 1 < n1 else 0
+                else:
+                    nk = k + 1 if k + 1 < n2 else 0
+                a = labels[i, j, k]
+                b = labels[ni, nj, nk]
+                if a == b:
+                    res = 1.0 / vx[a]
+                else:
+                    res = 0.5 / vx[a] + 0.5 / vx[b]
+                if use_c and (cmask[i, j, k] >> axis) & 1:
+                    c = np.int64(0)
+                    if rc.shape[2] > 1:
+                        c = np.int64(cmask[i, j, k] >> 3)
+                    res += rc[a, b, c]
+                out[i, j, k] = 1.0 / res
+
+
+@njit(parallel=True, cache=True)
 def _apply_c(u, kx, ky, kz, out):
     n0, n1, n2 = u.shape
     for i0 in prange(n0):
@@ -222,14 +252,26 @@ def _threads():
 
 
 def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, should_stop=None, workers=None,
-          callback=None):
+          callback=None, vx=None, rcpair=None, cmask=None, links=None):
     """Effective complex admittivity along `direction` for a unit macroscopic
     field. kappa: complex value per label. Returns {"kappa": complex,
     "column": complex[3], "iterations", "residual", "converged", "seconds"}.
 
+    The resin films, gap voxels and contact links of the voxel solves (5.17.2,
+    pipeline.emi_inputs; periodic and film boundaries): vx (3, labels) each
+    label's value along x, y and z (kappa may then be None); rcpair the contact
+    table of the faces flagged in cmask (two or three indices, films.rc_table:
+    a film of class c adds its gap over the film resin's admittivity); links
+    {"i", "j", "d", "g"} the contacts joined from voxel to voxel across the
+    resin (bridges.values_c), as in conduction.solve_direction.
+
     For bc="plates_x" the direction must be 0: the two x faces are held at
     potentials 1 and 0 (through the half cell next to them) and kappa_eff is
     the current through the plates per unit area and field."""
+    extra = (vx is not None or (cmask is not None and rcpair is not None)
+             or (links is not None and len(links["i"]) > 0))
+    if extra and bc not in ("periodic", "film"):
+        raise ValueError("films and contact links are solved with periodic or film boundaries")
     if bc == "plates" and direction != 0:
         # plates on the faces normal to `direction`: the same problem with that
         # axis moved first
@@ -241,15 +283,38 @@ def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, shou
     if bc == "plates":
         bc = "plates_x"
     labels = np.ascontiguousarray(labels, dtype=np.uint8)
-    kap = np.asarray(kappa, dtype=np.complex128)
-    if np.any(np.abs(kap) == 0):
-        raise ValueError("an admittivity of zero")
-    scale = complex(np.exp(np.mean(np.log(kap))))          # O(1) numbers
-    v = kap / scale
+    if vx is not None:
+        vxa = np.asarray(vx, dtype=np.complex128)
+        if np.any(np.abs(vxa) == 0):
+            raise ValueError("an admittivity of zero")
+        scale = complex(np.exp(np.mean(np.log(vxa))))
+        vxs = vxa / scale
+        v = np.exp(np.mean(np.log(vxs), axis=0))           # per label, for the preconditioner
+    else:
+        kap = np.asarray(kappa, dtype=np.complex128)
+        if np.any(np.abs(kap) == 0):
+            raise ValueError("an admittivity of zero")
+        scale = complex(np.exp(np.mean(np.log(kap))))      # O(1) numbers
+        v = kap / scale
+        vxs = np.stack([v, v, v])
     shape = labels.shape
     kf = [np.empty(shape, np.complex128) for _ in range(3)]
-    for ax in range(3):
-        _faces_c(labels, v, ax, kf[ax])
+    use_c = cmask is not None and rcpair is not None
+    if extra:
+        rc = np.asarray(rcpair, np.complex128) * scale if use_c else np.zeros((1, 1, 1), np.complex128)
+        if rc.ndim == 2:
+            rc = rc[:, :, None]
+        rc = np.ascontiguousarray(rc)
+        cm = np.ascontiguousarray(cmask, dtype=np.uint8) if use_c else np.zeros((1, 1, 1), np.uint8)
+        for ax in range(3):
+            _faces_cx(labels, np.ascontiguousarray(vxs[ax]), cm, rc, use_c, ax, kf[ax])
+    else:
+        for ax in range(3):
+            _faces_c(labels, v, ax, kf[ax])
+    L = None
+    if links is not None and len(links["i"]) > 0:
+        L = (np.ascontiguousarray(links["i"], np.int64), np.ascontiguousarray(links["j"], np.int64),
+             np.ascontiguousarray(links["d"], np.float64), np.asarray(links["g"], np.complex128) / scale)
     if bc == "film":
         kinds = ["periodic", "periodic", "neumann"]
         kf[2][:, :, -1] = 0.0
@@ -280,12 +345,22 @@ def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, shou
         b = np.empty(shape, np.complex128)
         kd = kf[direction]
         b[...] = kd - np.roll(kd, 1, axis=direction)
+        if L is not None:
+            from .conduction import links_load
+            links_load(L, direction, b)
         b -= b.mean()
 
         # the mean of A x is taken out (the periodic problem fixes it) inside
         # the fused sums of the iteration
-        def A(x, out):
-            _apply_c(x, kf[0], kf[1], kf[2], out)
+        if L is None:
+            def A(x, out):
+                _apply_c(x, kf[0], kf[1], kf[2], out)
+        else:
+            from .conduction import links_apply
+
+            def A(x, out):
+                _apply_c(x, kf[0], kf[1], kf[2], out)
+                links_apply(L, x, out)
         centred = True
     # reference admittivity: volume-weighted geometric mean of the regions
     frac = np.bincount(labels.ravel(), minlength=len(v)) / labels.size
@@ -339,6 +414,10 @@ def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, shou
             if ax == direction:
                 g = g + 1.0
             col[ax] = np.mean(kf[ax] * g)
+        if L is not None:
+            li, lj, ld, lg = L
+            uf = u.reshape(-1)
+            col += ((lg * (uf[lj] - uf[li] + ld[:, direction])) @ ld) / ncell
         col = col * scale
     return {"kappa": complex(col[direction]), "column": col, "iterations": it, "residual": res,
             "converged": converged, "seconds": time.time() - t0}
@@ -387,21 +466,70 @@ def cap_contrast(labels, kap, direction, cap=1e6, cache=None):
     return kap, "dispersed"
 
 
+def cap_contrast_x(labels, X, direction, cap=1e6, cache=None):
+    """cap_contrast for the inputs of a solve with films and contact links (pipeline.emi_inputs: "vx" each label's
+    value along x, y, z, "links", "link_labels"): the best conductors percolate through the link labels and the
+    links from voxel to voxel too, as in bridges.contrast, and every axis value is limited alike; where they do
+    not, the links are limited to the lowered conductors as well. Returns ({"vx", "links"}, policy)."""
+    vx = np.array(X["vx"], np.complex128)
+    links = X.get("links")
+    a = np.abs(vx)
+    top, bot = float(a.max()), float(a.min())
+    if top / bot <= cap:
+        return {"vx": vx, "links": links}, "none"
+    cache = {} if cache is None else cache
+    if "wraps" not in cache:
+        from .conduction import wrapping_axes, spans_z
+        high = set(np.nonzero(a.max(axis=0) >= top / 1e3)[0].tolist()) | set(int(x) for x in X.get("link_labels", ()))
+        hm = np.isin(labels, np.array(sorted(high), np.int64))
+        lk = None
+        if links is not None and len(links["i"]):
+            hf = hm.reshape(-1)
+            k = hf[links["i"]] & hf[links["j"]]
+            lk = (links["i"][k], links["j"][k], links["s"][k])
+        wr = list(wrapping_axes(hm, links=lk))
+        if X.get("film"):
+            wr[2] = spans_z(hm, links=lk)
+        cache["wraps"] = wr
+    if cache["wraps"][direction]:
+        low = a < top / cap
+        vx[low] = vx[low] / a[low] * (top / cap)
+        return {"vx": vx, "links": links}, "network"
+    hi = a > bot * cap
+    vx[hi] = vx[hi] / a[hi] * (bot * cap)
+    if links is not None and len(links["i"]):
+        g = np.asarray(links["g"], np.complex128).copy()
+        ag = np.abs(g)
+        k = ag > bot * cap
+        g[k] = g[k] / ag[k] * (bot * cap)
+        links = dict(links, g=g)
+    return {"vx": vx, "links": links}, "dispersed"
+
+
 def spectrum(labels, table, freqs, directions=(0, 1), bc="periodic", tol=1e-7, should_stop=None, log=None,
-             pre=None):
+             pre=None, inputs=None):
     """kappa_eff(f) averaged over the given directions, at every frequency.
     Returns (kappa array, list of per-frequency records). pre: {(frequency
-    index, direction): result} solved beforehand in the job's pool."""
+    index, direction): result} solved beforehand in the job's pool. inputs
+    (5.17.2): f -> the solve's films and contact links at that frequency
+    (pipeline.emi_inputs) or None, the labels as drawn."""
     out, recs = [], []
     cache = {}
     pre = pre or {}
     for i, f in enumerate(freqs):
         vals, pols, its = [], [], []
+        X = inputs(f) if inputs is not None else None
         for d in directions:
-            kap, pol = cap_contrast(labels, admittivity(table, f), d, cache=cache)
+            if X is None:
+                kap, pol = cap_contrast(labels, admittivity(table, f), d, cache=cache)
+            else:
+                C, pol = cap_contrast_x(X["labels"], X, d, cache=cache)
             r = pre.get((i, d))
-            if r is None:
+            if r is None and X is None:
                 r = solve(labels, kap, d, bc=bc, tol=tol, should_stop=should_stop)
+            elif r is None:
+                r = solve(X["labels"], None, d, bc=bc, tol=tol, should_stop=should_stop, vx=C["vx"],
+                          rcpair=X["rcpair"], cmask=X["cmask"], links=C["links"])
             vals.append(r["kappa"])
             pols.append(pol)
             its.append(r["iterations"])

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.17.0-0b62c4" alt="version 5.17.0">
+  <img src="https://img.shields.io/badge/version-5.17.2-0b62c4" alt="version 5.17.2">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
@@ -160,6 +160,45 @@ The main capabilities are listed below.
   films, alumina in epoxy at 0.40 / 0.267 µm voxels: spheres 40 vol% -3 / -5 %, spheres 60 vol% -13 / -12 %, cubes
   45 vol% -11 / -9 %, polyhedra 50 vol% -14 / -10 %, where faces joined at the touching voxels read +37 to +196 %. The
   GPU worker solves the same films.
+- **Fines in the matrix (5.17.1).** The part of a size distribution below its lower bound stays a fine suspension in the
+  resin between the drawn particles instead of being drawn as larger particles: a grade with a tenth of its volume below
+  the bound, at 50 vol%, gives 45 vol% of drawn particles in a resin holding 9 vol% fines. The effective matrix takes
+  Maxwell-Garnett with the interfacial resistance on every fine particle (Nan et al., J. Appl. Phys. 81, 6692 (1997),
+  doi:10.1063/1.365209) for the conduction and Mori-Tanaka for the elasticity; the films between touching particles stay
+  pure resin, with the two particles' interfacial resistances on their faces as on the FEM. The input curve by volume is
+  drawn weighted by volume, so the few large particles of a wide distribution are sampled as well as its body.
+- **Voxel films by the FEM's rules, along each face's axis; gap voxels and contact links (5.17.2).** A film is max(t0,
+  gap) / k_matrix with the two particles' R_int and R_c in series, and an overlapping pair is moved apart by its depth
+  along the line of the centres, as on the FEM. Every face carries the film as its axis crosses it (divided by the film
+  normal's component along the axis), so a slanted film conducts as it is and not by the grid's staircase: a simple
+  cubic lattice of touching spheres turned by 53 deg reads within 1 % of the aligned one from 30 voxels a diameter (with
+  the normal gap on every face +3 to +7 %, with R_int on every face as if square +1 to +7 %). A matrix voxel in a gap
+  narrower than a voxel conducts as that gap along each axis between the two particles; the contacts of conductive
+  fillers conduct beside their films through the FEM's spot model - on the faces two particles share, or from voxel to
+  voxel across the resin (links in the finite-volume operator, as the FEM joins the vertices of its two patches).
+  Particles of a phase whose overlap is permitted are joined only where they overlap. The FEM's contact patches are found
+  around each particle's own surface point (up to 5.17.1 around the middle of the gap, which lost contacts across wide
+  gaps depending on the mesh). The EMI frequency sweep and the electric potential of Joule heating solve the same films
+  and contacts. Nickel rods 12 vol% (EMI preset) read 3.9-4.2e4 S/m in the plane on voxels of 0.3 to 0.1 um against the
+  FEM's 4.0-4.1e4; silver spheres 35 vol%, an insulator on the voxels before, read 8.1e5 S/m against the FEM's 7.7e5;
+  silver flakes 20 vol% 1.87e6 against 2.02e6 in the plane. The finite volume approaches the converged value from below
+  and the FEM from above: touching alumina spheres 60 vol% read 2.00 / 2.08 / 2.10 W/mK at 10 / 20 / 30 voxels a
+  diameter against the FEM's 2.25 / 2.22 / 2.20, irregular polyhedra 55 vol% 1.40 / 1.55 / 1.60 against 1.81 / 1.79 /
+  1.76. The Auto grid therefore puts 20 voxels across a particle (Standard; Fast 10, Accurate 30) where touching
+  particles conduct through films on the voxels, and for the voxel elasticity, which joins touching particles through
+  the faces they share and reads stiff from above (before, a run of the CTE alone kept the coarser grid): AlN spheres
+  40 vol% in epoxy E 15.4 / 10.8 / 9.7 GPa at 10 / 20 / 33 voxels a diameter against the FEM's 8.7. In dense packings the
+  voxels stay two to three times too stiff at 20-30 voxels (alumina spheres 60 vol% 65 / 55 GPa against 27); take the
+  FEM for dense, high-contrast fillers.
+- **The voxel finite volume against NASA PuMA (5.17.2).** On the same nine structures (random spheres and polyhedra,
+  touching and apart, 10 to 40 voxels a diameter) the finite volume gives PuMA's own finite-volume conductivity to
+  3e-12, 58 times faster at 160^3. Particles 3 % apart, where PuMA's plain voxels converge at 100 voxels a diameter
+  (polyhedra 1.130, spheres 1.119 W/mK), read 1.08 / 1.11 and 1.13 / 1.13 at 20 / 30 voxels a diameter with the films and
+  gap voxels, where plain voxels read 2.14 / 1.56 and 1.55 / 1.15. A property asked of the FEM on a structure the mesh
+  cannot be made of (a box that is not a cube, coated particles, a compressed structure, sections) falls back to the
+  finite volume with its films; up to 5.17.1 the fallback went without them (a turned square lattice of touching
+  alumina spheres: 3.95 W/mK against 1.65). A contact whose spot is wider than the voxel faces of its patch can carry is
+  marked in the log (-20 % for a spot 3.3 voxels across its radius against a neck resolved by PuMA).
 - **Large grids without paging (5.17.0).** The finite volume and FANS keep as little as they can: a face's conductance is
   read from a table by the labels of its voxels, the stiffness acts in the modes of the voxel element (250 operations a
   voxel instead of 1,150), and the preconditioner works in single precision, which steers the iterations and not the
@@ -760,7 +799,7 @@ in epoxy", about 8 min for the study with the thermal conductivity on the tetrah
 
 ## Verification
 
-`5_SELF_TEST.bat` solves **128 problems with known solutions** (79 in the quick set) and compares the results with the
+`5_SELF_TEST.bat` solves **158 problems with known solutions** (96 in the quick set) and compares the results with the
 reference values. A selection:
 
 | Check | Reference | Result |
@@ -839,7 +878,7 @@ reference values. A selection:
 |---|---|---|---|---|
 | Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy | Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% | [1] | 5.08 / 6.01 / 7.94 / 12.09 GPa | FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.83 / 7.62 / 10.68 / 16.16 (+14.7 %, +26.7 %, +34.6 %, +33.7 %); 48³ |
 | Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%) | Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% | [2] | 7.4 / 31.9 / 145.0 | friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9 |
-| Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), 8.85 ppm/K (+8 %, voxel elements); FEM 9.23 ppm/K (+12 %) |
+| Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 194), 8.85 ppm/K (+8 %, voxel elements); FEM 9.23 ppm/K (+12 %) |
 | mmWave substrate · PTFE + fused silica 60 wt% | Permittivity of PTFE with 60 wt% silica | [5] | Dk 2.9 | Dk 3.02 (+4.3 %) |
 | Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset) |
 
@@ -858,7 +897,7 @@ Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the 
 |---|---|---|---|---|
 | Benchmark · Rayleigh's simple cubic array of spheres (conduction) | Conductivity of a simple cubic array of spheres (15.5 vol%, 100 : 1) | [7] | 1.5324 (Rayleigh's printed coefficient 1.65: 1.5337) | FEM 1.5347 (+0.15 %); FV 1.5394 (+0.46 %) |
 | Benchmark · Hasselman–Johnson: dilute spheres with an interfacial resistance (DOE) | Conductivity of dilute spheres with an interfacial resistance (5 vol%, 20 : 1) | [8] | 1.1355 / 1.0325 / 0.9976 (α 0 / 0.5 / 1) | 1.1357 / 1.0326 / 0.9977 (max 0.02 %) |
-| Benchmark · Maxwell Garnett: permittivity of dilute spheres | Permittivity of dilute spheres (5 vol%, ε 100 in 3) | [9] | 3.4320 | 3.4355 (+0.10 %) |
+| Benchmark · Maxwell Garnett: permittivity of dilute spheres | Permittivity of dilute spheres (5 vol%, ε 100 in 3) | [9] | 3.4320 | 3.4326 (+0.02 %) |
 | Benchmark · Einstein: viscosity of a dilute rigid sphere | Viscosity of a dilute rigid sphere (1.9 vol%) | [10] | 1.0485 ([η] 2.5) | 1.0501 ([η] 2.59, +3.44 %) |
 | Benchmark · particle dynamics against Krieger–Dougherty (frictionless spheres, 50 vol%) | Viscosity of frictionless spheres, 40 / 50 / 55 vol% | [11] | 4.80 / 11.38 / 23.07 (φ_m 0.64) | 5.70 / 11.77 / 18.55 |
 | Benchmark · Trouton: compression of a resin alone | Compression of a resin alone, sides free (axial stress) | [12] | 3ηε̇ = 3 Pa | 3 Pa (exact) |

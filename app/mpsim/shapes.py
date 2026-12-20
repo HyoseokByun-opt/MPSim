@@ -644,10 +644,12 @@ def _nominal(shape, size_um, poly_meta=None, ids=None):
     return code, P, poly_meta, ids
 
 
-def draw_sample(shape, size_um, dist, dists=None, basis="shape", n=4000, seed=20260915, poly_meta=None, ids=None):
+def draw_sample(shape, size_um, dist, dists=None, basis="shape", n=4000, seed=20260915, poly_meta=None, ids=None,
+                return_scale=False):
     """What the generator draws for a phase (the same sampling): n particles' parameters, with their
     polyhedron shapes in turn (a structure's own: poly_meta with its ids) and, for a volume-equivalent size,
-    the dimensions that follow d scaled to it. Returns (code, Ps, poly_meta)."""
+    the dimensions that follow d scaled to it. Returns (code, Ps, poly_meta), and the size factors of d with
+    return_scale."""
     code, P0, meta, ids = _nominal(shape, size_um, poly_meta, ids)
     rng = np.random.default_rng(seed)
     Ps, s = sample_params(shape, P0, n, dist, dists, rng)
@@ -655,7 +657,7 @@ def draw_sample(shape, size_um, dist, dists=None, basis="shape", n=4000, seed=20
         Ps[:, 1] = np.asarray(ids)[np.arange(n) % len(ids)]
     if basis == "volume":
         to_volume_basis(shape, Ps, float(size_um["d"]) * s, dists, meta)
-    return code, Ps, meta
+    return (code, Ps, meta, s) if return_scale else (code, Ps, meta)
 
 
 def phase_stats(shape, size_um, dist, poly_meta=None, dists=None, basis="shape"):
