@@ -29,7 +29,7 @@
   "description": "Open-source simulator for the effective properties of semiconductor materials computed from their 3D microstructure on voxel representative volume elements (RVEs).",
   "applicationCategory": "ScientificApplication",
   "operatingSystem": "Windows 10, Windows 11",
-  "softwareVersion": "5.17.2",
+  "softwareVersion": "5.17.3",
   "license": "https://opensource.org/licenses/MIT",
   "url": "https://hyoseokbyun-opt.github.io/MPSim/",
   "downloadUrl": "https://github.com/HyoseokByun-opt/MPSim/releases/latest",
@@ -182,7 +182,7 @@
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf">User guide (PDF)</a>
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim">Source code</a>
     </div>
-    <div class="meta"><b>Version 5.17.2</b> · MIT License · Windows 10 / 11 ·
+    <div class="meta"><b>Version 5.17.3</b> · MIT License · Windows 10 / 11 ·
       <a href="https://doi.org/10.5281/zenodo.23120194">DOI 10.5281/zenodo.23120194</a></div>
     <figure class="banner">
       <img src="assets/banner.webp" width="1800" height="1051" fetchpriority="high"
@@ -425,11 +425,15 @@
             15.4 → 14.8 GPa from 32³ to 64³; the thermal expansion 10.3 → 15.6 ppm/K against 16.0 → 16.6. Extrapolated to an
             infinitely fine grid both reach 14.1-14.2 GPa and about 17 ppm/K (5.12.0).</li>
           <li>On the same mesh FEniCSx gives the same stiffness and thermal stress to twelve digits.</li>
+          <li>From 5.17.3 the voxel elements carry the same resin films: every element beside another particle becomes a laminate of
+            its material and half the film. Touching alumina spheres at 60 vol% read 30.5 GPa at 20 voxels a diameter against the
+            FEM's 27.0 (65 GPa up to 5.17.2), AlN spheres at 40 vol% 9.7 against 8.7; the films of the FEM now expand with their resin.</li>
           <li>Against a measurement: glass spheres in epoxy (J. C. Smith, J. Res. Natl. Bur. Stand. A 80A (1976) 45,
             <a href="https://doi.org/10.6028/jres.080A.008">doi:10.6028/jres.080A.008</a>) at 23 / 30 / 40 / 50 vol%: measured 5.08 / 6.01 / 7.94 /
-            12.09 GPa, FEM 5.13 / 6.32 / 8.22 / 11.22, voxel elements of the same grid 5.82 / 7.62 / 10.68 / 16.16.</li>
+            12.09 GPa, FEM 5.13 / 6.32 / 8.22 / 11.22, voxel elements of the same grid with the resin films 5.66 / 7.14 / 9.52 / 12.85
+            (5.82 / 7.62 / 10.68 / 16.16 with the faces joined, up to 5.17.2).</li>
           <li>Bonded contacts: particles that were sintered or pressed together are joined by a neck of the radius entered. AlSiC with
-            63 vol% SiC (measured 8.21 ppm/K): 9.23 without necks, 8.20 with a neck of 0.6 of the particle radius.</li>
+            63 vol% SiC (measured 8.21 ppm/K): 9.28 without necks, 8.22 with a neck of 0.6 of the particle radius.</li>
           <li>Every FEM result is drawn in 3D on the mesh itself, the voxel solver's field beside it with the same camera and colour scale.</li>
           <li>In the 3D view (5.11.0) a run solved on the mesh opens in the FEM mesh style: particle surfaces and RVE faces are the element
             faces, each in its element's colour, with the element edges on request; every phase has its own opacity, and Solo shows one
@@ -496,18 +500,18 @@
         <p>A 300 µm moulded underfill (8 µm silica, 50 vol%) on a 300 µm Si die, stress-free at the cure temperature of 175 °C,
           with the die side at 125 °C and the top at 95 °C. The heat flowing through the film sets the temperature of every
           voxel, every voxel expands by its own strain, and laminate theory releases the film bonded to the die
-          (70 × 70 × 375 voxels, 168 s). The film warps by −12.89 µm over 10 mm with the edges up; at its uniform mean
-          temperature it would warp by −11.97 µm, so the gradient adds −0.92 µm.</p>
+          (70 × 70 × 375 voxels, 78 s). The film warps by −15.38 µm over 10 mm with the edges up; at its uniform mean
+          temperature it would warp by −14.31 µm, so the gradient adds −1.07 µm.</p>
         <figure class="shot plots"><img src="assets/warpage_fields.webp" width="2037" height="760" loading="lazy"
              alt="Temperature and largest principal stress in the film on its faces"></figure>
         <figure class="shot plots"><img src="assets/warpage_charts.webp" width="1482" height="528" loading="lazy"
              alt="In-plane stress through the film, held and released, and the temperature through the film"></figure>
         <table class="kv">
           <tr><th>Quantity</th><th>Value</th></tr>
-          <tr><td>Warpage over 10 mm (curvature)</td><td>−12.89 µm (−1.03 1/m)</td></tr>
-          <tr><td>Heat through the film, k<sub>z</sub></td><td>51.4 kW/m², 0.514 W/m·K</td></tr>
-          <tr><td>Epoxy: largest principal / peeling stress (99.9 %)</td><td>27.2 / 25.9 MPa</td></tr>
-          <tr><td>Die: top / bottom face</td><td>−36.9 / +26.5 MPa</td></tr>
+          <tr><td>Warpage over 10 mm (curvature)</td><td>−15.38 µm (−1.23 1/m)</td></tr>
+          <tr><td>Heat through the film, k<sub>z</sub></td><td>50.3 kW/m², 0.503 W/m·K</td></tr>
+          <tr><td>Epoxy: largest principal / peeling stress (99.9 %)</td><td>25.7 / 23.9 MPa</td></tr>
+          <tr><td>Die: top / bottom face</td><td>−43.9 / +31.8 MPa</td></tr>
         </table>
       </div>
 
@@ -601,9 +605,9 @@
       <h4>Predictions against published measurements</h4>
       <table class="bench">
         <tr><th>Preset and quantity</th><th>Measured</th><th>MPSim</th></tr>
-        <tr><td>Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy<span class="src">Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% <a href=#bref1>[1]</a></span></td><td>5.08 / 6.01 / 7.94 / 12.09 GPa</td><td>FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.83 / 7.62 / 10.68 / 16.16 (+14.7 %, +26.7 %, +34.6 %, +33.7 %); 48³</td></tr>
+        <tr><td>Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy<span class="src">Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% <a href=#bref1>[1]</a></span></td><td>5.08 / 6.01 / 7.94 / 12.09 GPa</td><td>FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.66 / 7.14 / 9.52 / 12.85 (+11.4 %, +18.7 %, +19.9 %, +6.3 %); 48³</td></tr>
         <tr><td>Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%)<span class="src">Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% <a href=#bref2>[2]</a></span></td><td>7.4 / 31.9 / 145.0</td><td>friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9</td></tr>
-        <tr><td>Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC)<span class="src">Conductivity and expansion of SiC 63 vol% in Al-Si7Mg <a href=#bref3>[3]</a></span></td><td>178 W/m·K, 8.21 ppm/K</td><td>195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), 8.85 ppm/K (+8 %, voxel elements); FEM 9.23 ppm/K (+12 %)</td></tr>
+        <tr><td>Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC)<span class="src">Conductivity and expansion of SiC 63 vol% in Al-Si7Mg <a href=#bref3>[3]</a></span></td><td>178 W/m·K, 8.21 ppm/K</td><td>195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), FEM 9.28 ppm/K (+13 %); up to 5.17.2 the voxel elements, faces joined, 8.85 ppm/K</td></tr>
         <tr><td>mmWave substrate · PTFE + fused silica 60 wt%<span class="src">Permittivity of PTFE with 60 wt% silica <a href=#bref5>[5]</a></span></td><td>Dk 2.9</td><td>Dk 3.02 (+4.3 %)</td></tr>
         <tr><td>Package-level power inductor · epoxy + carbonyl iron 54 vol%<span class="src">Permeability of a printed carbonyl-iron core <a href=#bref6>[6]</a></span></td><td>μr 7.5</td><td>μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset)</td></tr>
       </table>
@@ -612,7 +616,7 @@
       <table class="bench">
         <tr><th>Preset and quantity</th><th>Measured</th><th>MPSim</th></tr>
         <tr><td>Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement)<span class="src">Conductivity of Cu + diamond 50 vol% <a href=#bref4>[4]</a></span></td><td>640 W/m·K</td><td>the paper's interface conductance 36–56 MW/m²K gives 767–794 W/m·K (+20 to +24 %); 10.6 MW/m²K reproduces the measurement (640)</td></tr>
-        <tr><td>FEM · AlSiC, SiC 63 vol%: bonded contacts fitted to the measured expansion<span class="src">Expansion of AlSiC with bonded contacts between the SiC <a href=#bref3>[3]</a></span></td><td>8.21 ppm/K</td><td>9.23 / 9.15 / 8.86 / 8.20 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: a neck of 0.6 reproduces the measurement</td></tr>
+        <tr><td>FEM · AlSiC, SiC 63 vol%: bonded contacts fitted to the measured expansion<span class="src">Expansion of AlSiC with bonded contacts between the SiC <a href=#bref3>[3]</a></span></td><td>8.21 ppm/K</td><td>9.28 / 9.19 / 8.89 / 8.22 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: a neck of 0.6 reproduces the measurement</td></tr>
       </table>
       <h4>Published and exact solutions</h4>
       <table class="bench">
