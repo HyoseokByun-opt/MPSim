@@ -48,7 +48,10 @@ if (MPSIM_AMR_CUDA)
             string(FIND "${_cll_text}" "<long2*>" _cll_bug)
             if (NOT _cll_bug EQUAL -1)
                 string(REPLACE "<long2*>" "<longlong2*>" _cll_text "${_cll_text}")
-                file(WRITE "${CMAKE_BINARY_DIR}/cccl_fix/${_cll}" "${_cll_text}")
+                # written only when it changes (configure_file): rewritten on every configure, its new date made
+                # ninja compile all of AMReX again for a change of one source file
+                file(WRITE "${CMAKE_BINARY_DIR}/cccl_fix_new/${_cll}" "${_cll_text}")
+                configure_file("${CMAKE_BINARY_DIR}/cccl_fix_new/${_cll}" "${CMAKE_BINARY_DIR}/cccl_fix/${_cll}" COPYONLY)
                 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -I\"${CMAKE_BINARY_DIR}/cccl_fix\"")
                 message(STATUS "CCCL: ${_cll} with longlong2 (Windows) in ${CMAKE_BINARY_DIR}/cccl_fix")
             endif()

@@ -19,7 +19,10 @@ built-in solver.
 
 The same worker has a second conduction solver (5.17.0, amr/src/FvCg.cpp), solve_cg(): MPSim's own conjugate gradients
 with the FFT on the uniform grid, kept to about 40 bytes per voxel so that a large grid stays in the GPU's own memory
-(the adaptive grid with its multigrid takes 140-400). It is what "Auto" uses on a GPU.
+(the adaptive grid with its multigrid takes 140-400). It is what "Auto" uses on a GPU. It takes the links from voxel to
+voxel of the contact model too (5.17.4: contacts of the network joined across the resin, bridges.py - their load, their
+part of p.Ap and of the residual, their flux and energy, as fvcg.py), after a check of its own (cg_links_on_gpu); a
+worker that does not report the links it took (an older build) is never used for them.
 
 Executable: the environment variable MPSIM_AMR_EXE, else app/bin/mpsim_amr_cuda.exe when an NVIDIA GPU is present,
 else app/bin/mpsim_amr_cpu.exe (mpsim_amr on Linux). "wsl:<path>" runs a Linux build through WSL (development).
@@ -139,6 +142,7 @@ def on_gpu():
 
 
 _CG_OK = None               # (ok, why) of the GPU's conjugate gradients in this process
+_CGL_OK = None              # (ok, why) of the same with links from voxel to voxel
 RETRY_S = 30.0              # a check that failed for want of the card's memory is made again after this time
 _CHECKED = {}               # when the checks of this process were made, by kind
 
@@ -149,6 +153,19 @@ def _stale(kind, verdict):
     solved the rest of a run on the CPU, hours of elasticity after a permittivity that had met a full card)."""
     return verdict is None or (not verdict[0] and "memory" in verdict[1].lower()
                                and time.time() - _CHECKED.get(kind, 0.0) > RETRY_S)
+
+
+def cg_links_on_gpu():
+    """(whether a solve with links from voxel to voxel runs on the GPU here, why not): the GPU's conjugate gradients
+    (cg_on_gpu) and a check of the worker's links against the built-in solver (5.17.4), kept like the others."""
+    global _CGL_OK
+    ok, why = cg_on_gpu()
+    if not ok:
+        return ok, why
+    if _stale("fvlinks", _CGL_OK):
+        _CGL_OK = _gpu_checked(_gpu_command(), "fvlinks")
+        _CHECKED["fvlinks"] = time.time()
+    return _CGL_OK
 
 
 def cg_on_gpu():
@@ -178,6 +195,7 @@ def _gpu_command():
 
 def _verdict_file(kind):
     return Path(tempfile.gettempdir()) / {"amr": "mpsim_amr_gpu_check.json", "fv": "mpsim_amr_gpu_check_fv.json",
+                                          "fvlinks": "mpsim_amr_gpu_check_fvlinks.json",
                                           "fans": "mpsim_amr_gpu_check_fans.json"}[kind]
 
 
@@ -219,8 +237,9 @@ def _verdict_keep(cmd, kind, ok, wrong, why):
 def _gpu_checked(cmd, kind):
     """The GPU worker against the built-in finite volume on a small three-phase cell (contrast 150, an interface
     resistance, contact faces, resin films of every class): the columns must agree to 1e-6. kind "amr": the adaptive
-    grid; "fv": the conjugate gradients with the FFT. A good answer, and a wrong value, are kept per executable, GPU
-    and driver in the temporary folder."""
+    grid; "fv": the conjugate gradients with the FFT; "fvlinks": the same with 120 links from voxel to voxel between
+    the particles (5.17.4). A good answer, and a wrong value, are kept per executable, GPU and driver in the temporary
+    folder."""
     if _verdict_key(cmd, kind) is None:
         return False, "the GPU worker is missing"
     kept = _verdict_kept(cmd, kind)
@@ -246,11 +265,22 @@ def _gpu_checked(cmd, kind):
     cls = rng.integers(1, FL.NCLS, lab.shape).astype(np.uint8) * (rng.random(lab.shape) < 0.5)
     cm = cm | ((cls * has).astype(np.uint8) << np.uint8(3))
     rc = FL.rc_table(rc, 3, vals[0])
+    lk = None
+    if kind == "fvlinks":
+        # links between particle voxels a few cells apart, their periodic images, conductances of 1-50 W/m.K
+        pv = np.flatnonzero(lab.ravel() != 0)
+        li = rng.choice(pv, 120)
+        off = rng.integers(-3, 4, (120, 3))
+        pos = np.stack(np.unravel_index(li, lab.shape), axis=1)
+        pj = np.mod(pos + off, 24)
+        lj = np.ravel_multi_index(pj.T, lab.shape)
+        keep = lj != li
+        lk = {"i": li[keep], "j": lj[keep], "d": off[keep].astype(float), "g": rng.uniform(1.0, 50.0, int(keep.sum()))}
     wrong = False
     try:
-        ref = CD.solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc, flux_h=1e-6)
+        ref = CD.solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc, flux_h=1e-6, links=lk)
         r = _solve_direction(lab, vals, 2, tol=1e-9, rpair=rp, cmask=cm, rcpair=rc, h_um=1.0, flux_h=1e-6,
-                             method="cg" if kind == "fv" else "amr")
+                             method="amr" if kind == "amr" else "cg", links=lk)
         dev = max(float(np.abs(np.asarray(r["column"]) - ref["column"]).max() / abs(ref["k_eff"])),
                   1e-2 * float(np.abs(r["q"] - ref["q"]).max() / np.abs(ref["q"]).max()))       # the fields (float32)
         gpu = r.get("device") == "gpu" or bool(os.environ.get("MPSIM_AMR_AS_GPU"))
@@ -457,8 +487,11 @@ def solve_cg(*args, **kw):
 
 def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000, callback=None, should_stop=None,
                      workers=None, cmask=None, rcpair=None, flux_h=None, film=False, aniso=None, h_um=1.0,
-                     keep_dir=None, log=None, threads=None, method="amr"):
+                     keep_dir=None, log=None, threads=None, method="amr", links=None):
     cg = method == "cg"
+    n_links = 0 if links is None else len(links["i"])
+    if n_links and not cg:
+        raise NotSupported("links from voxel to voxel (the contact model): the adaptive grid has none")
     cmd = _gpu_command() if cg else executable()
     if cmd is None:
         raise NotSupported("the AMReX worker is not installed")
@@ -497,6 +530,14 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
             np.ascontiguousarray(cmask, dtype=np.uint8).tofile(work / "cmask.u8")
             lines.append(f"mpamr.cmask = {_host_path(work / 'cmask.u8', cmd)}")
             lines.append("mpamr.rcpair = " + " ".join(repr(float(v)) for v in np.asarray(rcpair, float).ravel()))
+        if n_links:
+            # i, j (int64), d (n x 3 float64), g (float64, in the units of vals) one after the other (FvCg.cpp)
+            with open(work / "links.bin", "wb") as fh:
+                np.ascontiguousarray(links["i"], np.int64).tofile(fh)
+                np.ascontiguousarray(links["j"], np.int64).tofile(fh)
+                np.ascontiguousarray(np.asarray(links["d"], float).reshape(n_links, 3), np.float64).tofile(fh)
+                np.ascontiguousarray(links["g"], np.float64).tofile(fh)
+            lines += [f"mpamr.links = {_host_path(work / 'links.bin', cmd)}", f"mpamr.nlinks = {int(n_links)}"]
         fields = flux_h is not None
         # GMRES minimises the residual, the built-in CG the energy-norm error: K, an energy, converges with the
         # residual in GMRES and with its square in CG (192^3 packing, tol 1e-6: built-in K within 3e-9, GMRES within
@@ -595,6 +636,9 @@ def _solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=2000
         if cg and not res.get("fits", True):
             raise NotSupported(f"{labels.size:,} voxels need {res['need_gb']:.1f} GB on the GPU, {res['free_gb']:.1f} GB "
                                f"can be used")
+        if n_links and int(res.get("links", -1)) != int(n_links):
+            # an older worker reads no links and would return the value without them
+            raise NotSupported("this GPU worker takes no links from voxel to voxel (an older build)")
         rd = res["directions"][0]
         col = np.array([float(v) for v in rd["K"]])     # -<q> = MPSim's column, the mean of k (grad T)
         E = np.asarray(rd["energy"], float)

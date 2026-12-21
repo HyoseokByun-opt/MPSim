@@ -17,6 +17,15 @@ memory per voxel, 12 GB at 656³. A solve that does not fit ends with `"fits": f
 its own solver. The CPU build of the FFT gives the built-in solver's columns, temperatures, fluxes and energy split to
 1e-7 and better, with interface and contact resistances, resin films and axis anisotropy.
 
+Links from voxel to voxel (the contact model's contacts of the network joined across the resin, MPSim's
+`bridges.py`; `mpamr.links`, `mpamr.nlinks`, unreleased after 5.17.3) are added beside the stencil as in `fvcg.py`:
+their load, their share of p·Ap, the residual at their voxels before each step (atomic additions), and their flux
+and energy (counted with the interfaces) at the end. The result says how many links it took (`"links"`), and MPSim
+uses a worker for them only when that number is right and its check with 120 links on the 24³ cell has passed
+(`amr_fv.cg_links_on_gpu`). The CPU build with the FFT (WSL) gives the built-in solver's value to 1e-11 on that
+cell, in the same number of iterations, and to 1e-14 on filler RVEs with 64-764 links; leaving the links out of the
+reference moves it by 6.7 %, so the check finds a worker without them.
+
 ## Discretisation of the adaptive grid (`problem = conduction`)
 
 The worker reads MPSim's voxel model: the label of every voxel, the contact faces between particles, the

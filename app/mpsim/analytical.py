@@ -129,7 +129,8 @@ def hs_elastic(phi, K, Gm):
     phi, K, Gm = phi[pr], K[pr], Gm[pr]
 
     def Kb(G0):
-        s = np.sum(phi / (K + 4.0 / 3.0 * G0))
+        with np.errstate(divide="ignore"):          # a pore (K 0) beside G0 0: the bound is 0, said below
+            s = np.sum(phi / (K + 4.0 / 3.0 * G0))
         return float(1.0 / s - 4.0 / 3.0 * G0) if s > 0 and np.isfinite(s) else 0.0
 
     def zeta(K0, G0):

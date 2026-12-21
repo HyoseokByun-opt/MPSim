@@ -40,8 +40,8 @@ contact point (R the smaller particle's radius there):
   joined to every voxel of b, the spot's conductance shared over the pairs. A link crosses the resin whatever its
   length or its slant, and the periodic faces: the solvers add sum g (u_i - u_j) to their operator, g d to their
   load (d the link's length along the gradient, in voxels) and the links' flux and energy to the result
-  (conduction.solve_direction, solve_film_z, fvcg.solve; the GPU's solvers have no links, so a solve with them
-  runs on the CPU).
+  (conduction.solve_direction, solve_film_z, fvcg.solve, and the GPU's conjugate gradients amr/src/FvCg.cpp once its
+  check with links has passed - amr_fv.cg_links_on_gpu; the adaptive grid has none).
 
   Up to 5.17.1 these contacts were columns of resin voxels along one axis, each carrying at most a filler voxel face
   through its ends: a contact of the network across a gap of several voxels carried n sigma h^2 / gap, a share that

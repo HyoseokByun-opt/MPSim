@@ -4,6 +4,12 @@
 //   mem_gb                   device memory the solve may use (0: 0.95 of what is free)
 //   fields                   prefix: u (float32) and q (float32 x 3) of every direction, NumPy's C order
 //   result                   the JSON result; {"fits": false, "need_gb", "free_gb"} when the memory is too small
+//   links, nlinks            optional (5.17.4): links from voxel to voxel beside the stencil - contacts of the network
+//                            joined across the resin (MPSim's bridges.py) - as one binary file: i and j (int64 x n,
+//                            the cells in NumPy's C order), d (float64 x 3n, j's position less i's in voxels, the
+//                            periodic image) and g (float64 x n, the conductance in the units of k); the result
+//                            says how many it took ("links"), so that MPSim never takes a value from a worker
+//                            without them
 #include <cstdint>
 #include "FvCg.H"
 #include "Labels.H"
@@ -101,6 +107,13 @@ public:
     void flux (int dir, Real col[3]);
     Real energy (int dir, int target, std::vector<double> const& half);   // of a label, or of the interfaces (nlab)
     void write (int dir, std::string const& prefix, Real scale);
+    // the links from voxel to voxel (fvcg.py's): their load, their part of p.Ap and of the residual, their flux
+    void set_links (std::vector<std::int64_t> const& i, std::vector<std::int64_t> const& j,
+                    std::vector<double> const& d, std::vector<double> const& g);
+    void links_load (int dir);                    // r += g d at i, the opposite at j
+    Real links_pap ();                            // sum g (p_i - p_j)^2
+    void links_step (Real alpha);                 // r -= alpha g (p_i - p_j) at i, the opposite at j
+    void links_flux (int dir, Real col[3], Real& e);   // col += sum g dphi d / N, e = sum g dphi^2 / N
 
     FvView v;
     Box box;                                      // (n2, n1, n0): the fastest index first
@@ -114,7 +127,101 @@ public:
     Gpu::DeviceVector<Cf> zh;
     Gpu::DeviceVector<float> l0, l1, l2;
     PlanF fwd, bwd;
+    Gpu::DeviceVector<std::int64_t> li, lj;
+    Gpu::DeviceVector<double> ld, lg;             // d (n x 3) and g over the scale
+    int nl = 0;
 };
+
+void FvCg::set_links (std::vector<std::int64_t> const& i, std::vector<std::int64_t> const& j,
+                      std::vector<double> const& d, std::vector<double> const& g)
+{
+    nl = static_cast<int>(i.size());
+    li.resize(nl); lj.resize(nl); ld.resize(3 * nl); lg.resize(nl);
+    Gpu::copy(Gpu::hostToDevice, i.begin(), i.end(), li.begin());
+    Gpu::copy(Gpu::hostToDevice, j.begin(), j.end(), lj.begin());
+    Gpu::copy(Gpu::hostToDevice, d.begin(), d.end(), ld.begin());
+    Gpu::copy(Gpu::hostToDevice, g.begin(), g.end(), lg.begin());
+}
+
+// the links' load of a unit gradient along dir (conduction.links_load): their sum is zero, the mean stays
+void FvCg::links_load (int dir)
+{
+    if (nl == 0) { return; }
+    double* rp = r.data();
+    const std::int64_t* a = li.data();
+    const std::int64_t* b = lj.data();
+    const double* d = ld.data();
+    const double* g = lg.data();
+    ParallelFor(nl, [=] AMREX_GPU_DEVICE (int q) noexcept
+    {
+        const Real t = g[q] * d[3 * q + dir];
+        Gpu::Atomic::AddNoRet(rp + a[q], t);
+        Gpu::Atomic::AddNoRet(rp + b[q], -t);
+    });
+    Gpu::streamSynchronize();
+}
+
+Real FvCg::links_pap ()
+{
+    if (nl == 0) { return 0; }
+    const double* pp = p.data();
+    const std::int64_t* a = li.data();
+    const std::int64_t* b = lj.data();
+    const double* g = lg.data();
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<Real> data(op);
+    op.eval(nl, data, [=] AMREX_GPU_DEVICE (int q) noexcept -> GpuTuple<Real>
+    {
+        const Real dp = pp[a[q]] - pp[b[q]];
+        return {g[q] * dp * dp};
+    });
+    return amrex::get<0>(data.value(op));
+}
+
+// before step(): the residual at the links' voxels less alpha times their part of A p (p is not changed by step, so
+// the order does not matter; step() then sums |r|^2 with them)
+void FvCg::links_step (Real alpha)
+{
+    if (nl == 0) { return; }
+    const double* pp = p.data();
+    double* rp = r.data();
+    const std::int64_t* a = li.data();
+    const std::int64_t* b = lj.data();
+    const double* g = lg.data();
+    ParallelFor(nl, [=] AMREX_GPU_DEVICE (int q) noexcept
+    {
+        const Real t = alpha * g[q] * (pp[a[q]] - pp[b[q]]);
+        Gpu::Atomic::AddNoRet(rp + a[q], -t);
+        Gpu::Atomic::AddNoRet(rp + b[q], t);
+    });
+    Gpu::streamSynchronize();
+}
+
+// the links' flux summed along each axis and their energy (their dissipation counts with the interfaces), for the
+// field u plus the unit gradient along dir (conduction.links_flux)
+void FvCg::links_flux (int dir, Real col[3], Real& e)
+{
+    e = 0;
+    if (nl == 0) { return; }
+    const double* up = u.data();
+    const std::int64_t* a = li.data();
+    const std::int64_t* b = lj.data();
+    const double* d = ld.data();
+    const double* g = lg.data();
+    ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum> op;
+    ReduceData<Real, Real, Real, Real> data(op);
+    op.eval(nl, data, [=] AMREX_GPU_DEVICE (int q) noexcept -> GpuTuple<Real, Real, Real, Real>
+    {
+        const Real dphi = up[b[q]] - up[a[q]] + d[3 * q + dir];
+        const Real f = g[q] * dphi;
+        return {f * d[3 * q], f * d[3 * q + 1], f * d[3 * q + 2], f * dphi};
+    });
+    const auto h = data.value(op);
+    col[0] += amrex::get<0>(h) / static_cast<Real>(N);
+    col[1] += amrex::get<1>(h) / static_cast<Real>(N);
+    col[2] += amrex::get<2>(h) / static_cast<Real>(N);
+    e = amrex::get<3>(h) / static_cast<Real>(N);
+}
 
 void FvCg::init (Labels const& labels, int const nn[3], std::vector<double> const& Th, int nlab, int m)
 {
@@ -211,6 +318,7 @@ Real FvCg::load (int dir)
         return {x};
     });
     const Real mean = amrex::get<0>(data.value(op)) / static_cast<Real>(N);
+    links_load(dir);
     ReduceOps<ReduceOpSum> op2;
     ReduceData<Real> data2(op2);
     op2.eval(box, data2, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept -> GpuTuple<Real>
@@ -473,13 +581,37 @@ void run_fv ()
         }
     }
 
+    // the links from voxel to voxel, their conductance over the scale like the table's
+    std::string lkf;
+    int nlk = 0;
+    pm.query("links", lkf);
+    pm.query("nlinks", nlk);
+    std::vector<std::int64_t> la(nlk), lb(nlk);
+    std::vector<double> ldv(3 * static_cast<std::size_t>(nlk)), lgv(nlk);
+    if (nlk > 0) {
+        std::ifstream lk(lkf, std::ios::binary);
+        lk.read(reinterpret_cast<char*>(la.data()), static_cast<std::streamsize>(8) * nlk);
+        lk.read(reinterpret_cast<char*>(lb.data()), static_cast<std::streamsize>(8) * nlk);
+        lk.read(reinterpret_cast<char*>(ldv.data()), static_cast<std::streamsize>(24) * nlk);
+        lk.read(reinterpret_cast<char*>(lgv.data()), static_cast<std::streamsize>(8) * nlk);
+        if (!lk) { amrex::Abort("mpsim_amr: the links file is shorter than nlinks"); }
+        const std::int64_t ncell = static_cast<std::int64_t>(n[0]) * n[1] * n[2];
+        for (int q = 0; q < nlk; ++q) {
+            if (la[q] < 0 || la[q] >= ncell || lb[q] < 0 || lb[q] >= ncell) {
+                amrex::Abort("mpsim_amr: a link outside the grid");
+            }
+            lgv[q] /= scale;
+        }
+    }
+
     Labels labels;
     labels.load(lf, cf, n);
     FvCg S;
     S.init(labels, n, T, nlab, m);
+    S.set_links(la, lb, ldv, lgv);
     const double N = static_cast<double>(S.N);
     const double fields_b = 32.0 * N + 8.0 * n[0] * static_cast<double>(n[1]) * (n[2] / 2 + 1);
-    const double need = 1.02 * (fields_b - 4.0 * N + static_cast<double>(S.work_bytes)) + 64e6;
+    const double need = 1.02 * (fields_b - 4.0 * N + static_cast<double>(S.work_bytes)) + 64e6 + 48.0 * nlk;
 #ifdef AMREX_USE_GPU
     const double avail = static_cast<double>(Gpu::Device::freeMemAvailable());
     const double lim = mem_gb > 0 ? std::min(mem_gb * 1e9, 0.95 * avail) : 0.95 * avail;
@@ -504,7 +636,8 @@ void run_fv ()
     const double t_setup = amrex::second() - t_start;
 
     f << "{\n  \"method\": \"FV, conjugate gradients with the FFT (AMReX " << amrex::Version() << ")\",\n  \"device\": \""
-      << dev << "\", \"fits\": true, \"need_gb\": " << need / 1e9 << ",\n  \"directions\": [";
+      << dev << "\", \"fits\": true, \"need_gb\": " << need / 1e9 << ", \"links\": " << S.nl
+      << ",\n  \"directions\": [";
     for (std::size_t iq = 0; iq < dirs.size(); ++iq) {
         const int dir = dirs[iq];
         const double t0 = amrex::second();
@@ -523,10 +656,12 @@ void run_fv ()
             for (int it = 1; it <= maxiter; ++it) {
                 its = it;
                 S.apply_dots(s);
+                s[1] += S.links_pap();                // the links' share of p.Ap (their sum of A p is zero)
                 const Real ma = s[0] / N;
                 const Real pap = s[1] - ma * s[2];
                 if (!(pap > 0)) { break; }
                 const Real alpha = rz / pap;
+                S.links_step(alpha);
                 res = std::sqrt(std::max(S.step(alpha, ma), Real(0))) / bn;
                 amrex::Print() << "fv: dir " << dir << " it " << it << " res " << res << std::endl;
                 if (res < tol) { conv = true; break; }
@@ -543,9 +678,13 @@ void run_fv ()
         S.center();
         Real col[3];
         S.flux(dir, col);
+        Real elk = 0;
+        S.links_flux(dir, col, elk);
         std::vector<double> E(nlab + 1);
         double etot = 0;
         for (int a = 0; a <= nlab; ++a) { E[a] = S.energy(dir, a, half); etot += E[a]; }
+        E[nlab] += elk;
+        etot += elk;
         const double gap = std::abs(etot - col[dir]) / std::max(std::abs(col[dir]), Real(1e-300));
         if (!fields.empty()) { S.write(dir, fields, scale); }
         const double sec = amrex::second() - t0;

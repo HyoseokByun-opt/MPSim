@@ -274,6 +274,84 @@ def t_fv_choice():
     return "eight routes; verdicts of the GPU's check kept only when it ran"
 
 
+@check("GPU calls with every argument the runs pass (5.17.4): the finite volume's GPU solve takes the keywords of the "
+       "pipeline's and the parallel pool's solves (contact links, films, faces, axes, fields), and FANS's GPU batch the "
+       "elasticity's; the GPU's answer is the CPU's", quick=True)
+def t_gpu_call_interfaces():
+    # 5.17.2-5.17.3 passed links= to every finite-volume solve; the GPU's call did not take it, and every thermal solve
+    # on a computer whose GPU passed its check stopped with a TypeError. The stubs of t_fv_choice took any argument. Here
+    # the GPU's own function signatures must accept the call; the solve itself is the CPU's.
+    import inspect
+    from mpsim.solvers import amr_fv as AF
+    from mpsim.solvers import conduction as CD
+    from mpsim.solvers import fans as FA
+    from mpsim.solvers import fv as FVS
+    rng = np.random.default_rng(4)
+    lab = (rng.random((12, 12, 12)) < 0.45).astype(np.uint8)
+    vals = np.array([0.2, 30.0])
+    cm = np.zeros(lab.shape, np.uint8)
+    nb = np.roll(lab, -1, axis=2)
+    cm |= ((lab == 1) & (nb == 1)).astype(np.uint8) << 2
+    rc = np.zeros((2, 2))
+    rc[1, 1] = 0.5
+    pv = np.flatnonzero(lab.ravel() == 1)
+    li = rng.choice(pv, 20)
+    off = rng.integers(-2, 3, (20, 3))
+    pos = np.stack(np.unravel_index(li, lab.shape), axis=1)
+    lj = np.ravel_multi_index(np.mod(pos + off, 12).T, lab.shape)
+    k = lj != li
+    links = {"i": li[k], "j": lj[k], "d": off[k].astype(float), "g": rng.uniform(1, 20, int(k.sum()))}
+    sig = inspect.signature(AF._solve_direction)
+    calls = []
+
+    def gpu(*a, **kw):
+        sig.bind(*a, **kw)                          # a keyword the GPU's call does not take: TypeError, as on a GPU
+        calls.append(sorted(kw))
+        cpu = {n: v for n, v in kw.items() if n in inspect.signature(CD.solve_direction).parameters}
+        r = CD.solve_direction(*a, **cpu)
+        r["device"], r["solver"] = "gpu", "gpu-cg" if kw.get("method") == "cg" else "amrex"   # as the worker's
+        return r
+    keep = (AF.cg_on_gpu, AF.cg_links_on_gpu, AF._solve_direction, AF.gpu_name, AF.fans_on_gpu, AF.fans_batch)
+    try:
+        AF.cg_on_gpu = AF.cg_links_on_gpu = lambda: (True, "")
+        AF.gpu_name = lambda: "stand-in"
+        AF._solve_direction = gpu
+        cb = lambda it, res: None                   # noqa: E731
+        common = dict(tol=1e-8, rpair=np.array([[0, 0.3], [0.3, 0]]), cmask=cm, rcpair=rc, callback=cb,
+                      should_stop=lambda: False)
+        for lk in (links, None):
+            for fields in (1e-6, None):
+                lines = []
+                # the stage (pipeline._cond_solve / _fv) and the parallel pool (parallel.cond_task) pass these
+                r = FVS.solve(lab, vals, 2, "auto", log=lines.append, name="k", h_um=0.5, threads=2, flux_h=fields,
+                              film=False, aniso=None, links=lk, **common)
+                ref = CD.solve_direction(lab, vals, 2, flux_h=fields, links=lk, **common)
+                expect(r.get("solver") == "gpu-cg", f"links {lk is not None}: not the GPU's solve: {lines}")
+                expect(abs(r["k_eff"] - ref["k_eff"]) < 1e-9 * abs(ref["k_eff"]), "the GPU route changed the value")
+        ax = {"label_axes": {1: (30.0, 30.0, 10.0)}}
+        FVS.solve(lab, vals, 0, "auto", log=None, h_um=0.5, aniso=ax, links=links, **common)
+        expect(len(calls) == 5, f"{len(calls)} GPU calls, 5 expected")
+        # FANS: the elasticity's batch on the worker, with the arguments fans.FANS passes
+        fsig = inspect.signature(AF.fans_batch)
+        fcalls = []
+
+        def fans(*a, **kw):
+            fsig.bind(*a, **kw)
+            fcalls.append(1)
+            raise AF.NotSupported("stand-in: the CPU solves it")
+        AF.fans_on_gpu = lambda: True
+        AF.fans_batch = fans
+        lab2 = (rng.random((40, 40, 40)) < 0.3).astype(np.uint8)
+        sol = FA.FANS(lab2, [3.0, 70.0], [0.35, 0.22], [50e-6, 5e-6])     # Auto: the GPU's, 40^3 voxels
+        expect(sol.worker is not None, "FANS took no GPU worker")
+        sol.solve([0.01, 0, 0, 0, 0, 0], 0.0, tol=1e-4, maxiter=50)
+        expect(fcalls and sol.worker is None and "stand-in" in (sol.worker_note or ""),
+               f"FANS's GPU batch was not called as the worker is: {sol.worker_note}")
+    finally:
+        AF.cg_on_gpu, AF.cg_links_on_gpu, AF._solve_direction, AF.gpu_name, AF.fans_on_gpu, AF.fans_batch = keep
+    return f"{len(calls)} finite-volume calls (with and without contact links and fields, axes) and FANS's batch accepted"
+
+
 @check("The finite volume without its arrays (5.17.0, fvcg.py): columns, temperature, flux and energies of the array-based "
        "solver, with interface and contact resistances, resin films and direction-dependent values", quick=True)
 def t_fv_lean():

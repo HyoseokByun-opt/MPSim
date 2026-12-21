@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.17.3-0b62c4" alt="version 5.17.3">
+  <img src="https://img.shields.io/badge/version-5.17.4-0b62c4" alt="version 5.17.4">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
@@ -214,6 +214,14 @@ The main capabilities are listed below.
   voxels and wider bands were tried and read stiffer. On the FEM each film now expands with its resin (the opening
   alpha (1 + nu) / (1 - nu) per width of a layer held in its plane), which raises alpha of dense packings by 3-5 %
   (alumina spheres 60 vol% 16.5 -> 17.1 ppm/K, polyhedra 19.8 -> 20.6).
+- **The GPU's finite volume again, with the contact links (5.17.4).** In 5.17.2 and 5.17.3 a finite-volume solve on a
+  computer whose GPU passed MPSim's check stopped with an error: every solve passes the contact links of the network, and
+  the GPU's call did not take them (there, set *Finite-volume solves* to *On the CPU*; the values are the same). The GPU
+  worker's conjugate gradients now take the links from voxel to voxel of the conductive network, checked before their
+  first use against the CPU's solver on a cell with 120 random links (on the worker's CPU build to 1e-11, with the same
+  iterations). A new self-test runs the GPU's calls with every argument the runs pass, on any computer. Beside a GPU,
+  FANS with resin films, turned conductivity tensors, films between walls, the electro-thermal steps of Joule heating
+  and the tetrahedral FEM still solve on the CPU; the log names the reason at the voxel solves.
 - **Large grids without paging (5.17.0).** The finite volume and FANS keep as little as they can: a face's conductance is
   read from a table by the labels of its voxels, the stiffness acts in the modes of the voxel element (250 operations a
   voxel instead of 1,150), and the preconditioner works in single precision, which steers the iterations and not the

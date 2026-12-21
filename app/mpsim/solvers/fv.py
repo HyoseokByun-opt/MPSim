@@ -10,7 +10,8 @@ Three solvers of the same discretisation (conduction.solve_direction's arguments
 options.fv_solver: "auto" takes the GPU when one answers and the grid fits in its free memory, the CPU otherwise;
 "builtin" the CPU; "amrex" AMReX's grid where its memory fits, else as "auto". The run's log says before each solve
 where it runs, with what memory, and why not on the GPU. A solve with links from voxel to voxel (contacts of the
-network joined across the resin, bridges.py, 5.17.2) runs on the CPU: the GPU's solvers have no links.
+network joined across the resin, bridges.py, 5.17.2) runs on the GPU's conjugate gradients where its worker has
+passed the check with links (5.17.4, amr_fv.cg_links_on_gpu), on the CPU otherwise; the adaptive grid has no links.
 """
 from __future__ import annotations
 
@@ -49,10 +50,14 @@ def solve(labels, vals, direction, mode="auto", log=None, name="", h_um=1.0, thr
                                         and len((kw.get("aniso") or {}).get("K", ())))
     why = ""
     lk = kw.get("links")
-    if lk is not None and len(lk["i"]):
-        if mode != "builtin" and AF._gpu_command() is not None:
-            why = "contacts joined from voxel to voxel run on the CPU"
-        mode = "builtin"
+    if lk is not None and len(lk["i"]) and mode != "builtin":
+        ok_l, why_l = AF.cg_links_on_gpu()
+        if not ok_l:
+            if AF._gpu_command() is not None:
+                why = f"contacts joined from voxel to voxel: {why_l or 'the GPU worker has no links'}"
+            mode = "builtin"
+        elif mode == "amrex":
+            mode = "auto"                           # the adaptive grid has no links: the GPU's conjugate gradients
     if mode == "amrex" and plain:
         try:
             r = AF.solve_direction(labels, vals, direction, h_um=h_um, threads=threads, **kw)
