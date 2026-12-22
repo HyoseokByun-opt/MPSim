@@ -692,8 +692,8 @@ def write(out_dir, r):
         P.append(_table(["Frequency", "SE (dB)"], [[f"{k} Hz", _fmt(v)] for k, v in p["at"].items()]))
         fw = p.get("fullwave")
         if fw and not fw.get("error"):
-            P.append(f"<h4>Full-wave check (openEMS, {_fmt(fw['thickness_um'])} µm slab of the RVE)</h4>")
-            P.append(_svg_lines([("openEMS (voxel structure)", fw["freq_hz"], fw["se_fullwave_db"], "#d1242f", ""),
+            P.append(f"<h4>Full-wave check ({e(fw.get('engine') or 'openEMS')}, {_fmt(fw['thickness_um'])} µm slab of the RVE)</h4>")
+            P.append(_svg_lines([("Full wave (voxel structure)", fw["freq_hz"], fw["se_fullwave_db"], "#d1242f", ""),
                                  ("Homogenised slab", fw["freq_hz"], fw["se_model_db"], "#0b62c4", "6 4")],
                                 "Frequency (Hz)", "SE (dB)", xlog=False))
             P.append(f"<p>Largest difference {_fmt(fw['max_diff_db'])} dB (mean {_fmt(fw['mean_diff_db'])} dB), "
@@ -1141,8 +1141,9 @@ def _methods(r):
     if "emi" in an:
         out.append("EMI shielding: the RVE solved with complex admittivities σ + jωε at each frequency (COCG), the slab "
                    "evaluated with a scikit-rf transmission-line model"
-                   + ("; an openEMS full-wave (FDTD) simulation of the RVE slab as a check" if (o.get("emi") or {}).get(
-                       "fullwave") else "") + ".")
+                   + ("; a full-wave (FDTD) simulation of the RVE slab as a check, by "
+                      + ("openEMS" if (o.get("emi") or {}).get("fullwave_engine") == "openems" else "the built-in solver (Yee's "
+                         "scheme, Mur's absorbing planes)") if (o.get("emi") or {}).get("fullwave") else "") + ".")
     out.append("Rendering: PyVista (VTK) for the report figures, vtk.js in the browser viewer.")
     return out
 

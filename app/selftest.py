@@ -158,7 +158,6 @@ def t_gpu_fv():
     lab = ndimage.binary_opening(rng.random((40, 44, 36)) < 0.45).astype(np.uint8)
     rp = np.array([[0, 0.05], [0.05, 0]])
     cp = GPU.cupy_or_none()
-    xp = cp if cp is not None else np
     out = []
     for d, rpair in ((0, None), (2, None), (2, rp)):
         ref = CD.solve_direction(lab, [0.2, 30.0], d, rpair=rpair, tol=1e-8)
@@ -352,6 +351,561 @@ def t_gpu_call_interfaces():
     return f"{len(calls)} finite-volume calls (with and without contact links and fields, axes) and FANS's batch accepted"
 
 
+@check("GPU calls of 5.18.0 with every argument the runs pass: a film between walls (in-plane, through the thickness, and "
+       "the Joule heating's and the thermal stress's solves between plates), turned conductivity tensors and FANS with "
+       "resin films reach the GPU's functions as they are; the GPU route's answers are the CPU's", quick=True)
+def t_gpu_calls_518():
+    import inspect
+    from mpsim.solvers import amr_fv as AF
+    from mpsim.solvers import conduction as CD
+    from mpsim.solvers import elfilm as EF
+    from mpsim.solvers import fans as FA
+    from mpsim.solvers import fv as FVS
+    from mpsim.solvers import joule as JO
+    from mpsim.solvers import thermomech as TM
+    rng = np.random.default_rng(6)
+    lab = (rng.random((10, 10, 12)) < 0.45).astype(np.uint8)
+    vals = np.array([0.2, 30.0])
+    pv = np.flatnonzero(lab.ravel() == 1)
+    li = rng.choice(pv, 20)
+    off = rng.integers(-2, 3, (20, 3))
+    off[:, 2] = 0                                   # a film is not periodic in z
+    pos = np.stack(np.unravel_index(li, lab.shape), axis=1)
+    lj = np.ravel_multi_index(np.mod(pos + off, lab.shape).T, lab.shape)
+    k = lj != li
+    links = {"i": li[k], "j": lj[k], "d": off[k].astype(float), "g": rng.uniform(1, 20, int(k.sum()))}
+    sig = inspect.signature(AF._solve_direction)
+    p_dir = inspect.signature(CD.solve_direction).parameters
+    p_film = inspect.signature(CD.solve_film_z).parameters
+    calls = []
+
+    def gpu(*a, **kw):
+        sig.bind(*a, **kw)                          # a keyword the GPU's call does not take: TypeError, as on a GPU
+        calls.append(kw.get("plates"))
+        if kw.get("plates") is not None:            # solve_film_cg: the film between plates
+            cpu = {n: v for n, v in kw.items() if n in p_film}
+            cpu["t_bottom"], cpu["t_top"] = kw["plates"]
+            r = CD.solve_film_z(a[0], a[1], **cpu)
+        else:
+            r = CD.solve_direction(*a, **{n: v for n, v in kw.items() if n in p_dir})
+        r["device"], r["solver"] = "gpu", "gpu-cg"
+        return r
+    keep = (AF.cg_on_gpu, AF.cg_links_on_gpu, AF.cg_turned_on_gpu, AF.cg_film_on_gpu, AF._solve_direction, AF.gpu_name,
+            AF.fans_on_gpu, AF.fans_films_on_gpu, AF.fans_batch)
+    keep_min, keep_cmd = FVS.FILM_GPU_MIN, AF._gpu_command
+    out = []
+    try:
+        FVS.FILM_GPU_MIN = 0                        # the cells below are small
+        AF.cg_on_gpu = AF.cg_links_on_gpu = AF.cg_turned_on_gpu = AF.cg_film_on_gpu = lambda: (True, "")
+        AF.gpu_name = lambda: "stand-in"
+        AF._solve_direction = gpu
+        common = dict(tol=1e-9, rpair=np.array([[0, 0.3], [0.3, 0]]), callback=lambda it, res: None,
+                      should_stop=lambda: False)
+        ax = {"label_axes": {0: (0.2, 0.25, 0.3)}, "aid": None, "K": np.zeros((0, 3, 3))}
+        for d in (0, 2):                            # the film in-plane and through the thickness
+            lines = []
+            r = FVS.solve(lab, vals, d, "auto", log=lines.append, name="k", h_um=0.5, threads=2, flux_h=1e-6,
+                          film=True, aniso=ax, links=links, **common)
+            ref = CD.solve_direction(lab, vals, d, flux_h=1e-6, film=True, aniso=ax, links=links, **common)
+            expect(r.get("solver") == "gpu-cg" and "a film" in lines[0], f"film {d}: not the GPU's solve: {lines}")
+            expect(abs(r["k_eff"] - ref["k_eff"]) < 1e-9 * abs(ref["k_eff"]), "the GPU route changed the value")
+        aid = np.where(lab == 1, 0, -1).astype(np.int32)
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        tur = {"aid": aid, "K": (q @ np.diag([300.0, 300.0, 3.0]) @ q.T)[None], "label_axes": None}
+        lines = []
+        r = FVS.solve(lab, vals, 1, "auto", log=lines.append, h_um=0.5, aniso=tur, **common)
+        expect(r.get("solver") == "gpu-cg" and "turned tensors" in lines[0], f"turned tensors: {lines}")
+        n_dir = len(calls)
+        # the Joule heating and the thermal stress: their own calls, against the same runs on the CPU
+        labj = np.zeros((4, 4, 10), np.uint8)
+        labj[:, :, 5:] = 1
+        tj = [{"name": "a", "props": {"sigma": 1e5, "k": 1.0, "tcr": 0.004}},
+              {"name": "b", "props": {"sigma": 2e4, "k": 3.0, "tcr": 0.002}}]
+        oj = {"control": "current", "values": [2e8], "T_amb": 25.0, "R_th": 1e-5}
+        jg = JO.run(labj, tj, 1.0, oj, [1e5, 2e4], [1.0, 3.0], keep_fields=False)
+        jc = JO.run(labj, tj, 1.0, oj, [1e5, 2e4], [1.0, 3.0], keep_fields=False, fv_mode="builtin")
+        dj = max(abs(jg["steps"][0][key] / jc["steps"][0][key] - 1) for key in ("V", "T_max", "P_W_m2"))
+        expect(dj < 1e-9, f"Joule heating, GPU route against the CPU: {dj:.1e}")
+        tm = [{"name": "resin", "props": {"E": 3.0, "nu": 0.35, "alpha": 60.0, "k": 0.2}},
+              {"name": "filler", "props": {"E": 70.0, "nu": 0.22, "alpha": 5.0, "k": 1.4}}]
+        ot = {"T_ref": 75.0, "T_bottom": 100.0, "T_top": 50.0, "support": "free", "span_mm": 10}
+        tg_ = TM.run(labj, tm, 1.0, ot, [0.2, 1.4], tol=1e-9, compare_uniform=False, keep_fields=False)
+        tc_ = TM.run(labj, tm, 1.0, ot, [0.2, 1.4], tol=1e-9, compare_uniform=False, keep_fields=False,
+                     fv_mode="builtin")
+        dt = max(abs(tg_["k_eff"] / tc_["k_eff"] - 1), abs(tg_["kappa_1_m"] / tc_["kappa_1_m"] - 1))
+        expect(dt < 1e-9, f"thermal stress, GPU route against the CPU: {dt:.1e}")
+        n_pl = sum(1 for c in calls[n_dir:] if c is not None)
+        expect(n_pl >= 3, f"{n_pl} solves between plates went to the GPU's call, 3 or more expected")
+        # a small film stays on the CPU with "Auto"
+        FVS.FILM_GPU_MIN, AF._gpu_command = keep_min, (lambda: ["stand-in"])
+        for md, want in (("auto", "built-in"), ("amrex", "gpu-cg")):
+            lines = []
+            r = FVS.solve_film(labj, [1.0, 3.0], mode=md, log=lines.append, name="T", tol=1e-9)
+            expect(r["solver"] == want and (md != "auto" or "fewer than" in lines[0]), f"a small film, {md}: {lines}")
+        out.append(f"{n_dir} finite-volume calls (film in-plane and through, turned tensors), {n_pl} between plates "
+                   f"(Joule {dj:.0e}, thermal stress {dt:.0e} from the CPU)")
+        # FANS with resin films: the worker after its film check, the batch called as the worker is
+        fsig = inspect.signature(AF.fans_batch)
+        fcalls = []
+
+        def fans(*a, **kw):
+            fsig.bind(*a, **kw)
+            fcalls.append(1)
+            raise AF.NotSupported("stand-in: the CPU solves it")
+        AF.fans_on_gpu = lambda: True
+        AF.fans_batch = fans
+        lab2 = (rng.random((40, 40, 40)) < 0.3).astype(np.uint8)
+        idx = np.flatnonzero(lab2.reshape(-1) == 1)[:400]
+        kk = len(idx)
+        nn = np.tile(np.array([0.6, 0.8, 0.0]), (kk, 1))
+        z = np.zeros(0)
+        geo = {"p_v": idx.astype(np.int64), "p_la": np.ones(kk, np.int64), "p_lb": np.ones(kk, np.int64),
+               "p_g": np.full(kk, 0.6 * 1.4), "p_s": np.zeros(kk), "p_n": nn, "g_v": np.zeros(0, np.int64),
+               "g_la": np.zeros(0, np.int64), "g_lb": np.zeros(0, np.int64), "g_g": z, "g_s": z,
+               "g_n": np.zeros((0, 3)), "stats": {}}
+        AF.fans_films_on_gpu = lambda: (False, "stand-in: the film check failed")
+        sol = FA.FANS(lab2, [3.0, 70.0], [0.35, 0.22], [50e-6, 5e-6], films=EF.Films(geo))
+        expect(sol.worker is None, "FANS with films took the GPU without its film check")
+        AF.fans_films_on_gpu = lambda: (True, "")
+        sol = FA.FANS(lab2, [3.0, 70.0], [0.35, 0.22], [50e-6, 5e-6], films=EF.Films(geo))
+        expect(sol.worker is not None, "FANS with films took no GPU worker")
+        sol.solve([0.01, 0, 0, 0, 0, 0], 0.0, tol=1e-4, maxiter=50)
+        expect(fcalls and sol.worker is None and "stand-in" in (sol.worker_note or ""),
+               f"FANS's GPU batch with films was not called as the worker is: {sol.worker_note}")
+        out.append("FANS with films: the GPU after its film check")
+    finally:
+        (AF.cg_on_gpu, AF.cg_links_on_gpu, AF.cg_turned_on_gpu, AF.cg_film_on_gpu, AF._solve_direction, AF.gpu_name,
+         AF.fans_on_gpu, AF.fans_films_on_gpu, AF.fans_batch) = keep
+        FVS.FILM_GPU_MIN, AF._gpu_command = keep_min, keep_cmd
+    return "; ".join(out)
+
+
+@check("The GPU worker's checks of 5.18.0 (where a GPU worker is installed): FANS with resin films, turned conductivity "
+       "tensors and a film between walls against MPSim's own solvers", quick=False)
+def t_gpu_worker_518():
+    from mpsim.solvers import amr_fv as AF
+    cmd = AF._gpu_command()
+    if cmd is None:
+        return "not run: no GPU worker here (an NVIDIA GPU and app/bin/mpsim_amr_cuda.exe)"
+    ok1, why1 = AF.fans_film_check()
+    ok2, why2 = AF._gpu_checked(cmd, "fvturned")
+    ok3, why3, _ = AF._film_checked()
+    expect(ok1 and ok2 and ok3, f"FANS films: {ok1} {why1}; turned tensors: {ok2} {why2}; film: {ok3} {why3}")
+    return "FANS with films, turned tensors and the film between walls agree with the CPU"
+
+
+@check("A film between plates (5.18.0): k_zz from the dissipation is within 1e-7 of the exact answer at the runs' "
+       "tolerance 1e-6 and above it (a variational bound), on Cu cylinders and spheres through an FR-4-like laminate; "
+       "at convergence the heat through the bottom plate gives the same", quick=True)
+def t_film_dissipation():
+    from mpsim.solvers import conduction as CD
+    n0, n1, n2 = 40, 40, 48
+    x = np.arange(n0) + 0.5
+    X, Y = np.meshgrid(x, x, indexing="ij")
+    lab = np.zeros((n0, n1, n2), np.uint8)
+    for cx, cy, r in ((12, 14, 5.5), (29, 27, 4.0)):
+        lab[(X - cx) ** 2 + (Y - cy) ** 2 <= r * r, :] = 1
+    rng = np.random.default_rng(3)
+    Z = np.arange(n2) + 0.5
+    for _ in range(14):
+        c = rng.uniform(0, [n0, n1, n2])
+        r = rng.uniform(2.5, 4.5)
+        d2 = (X[..., None] - c[0]) ** 2 + (Y[..., None] - c[1]) ** 2 + (Z[None, None, :] - c[2]) ** 2
+        lab[(d2 <= r * r) & (lab == 0)] = 2
+    vals = np.array([0.81, 400.0, 30.0])
+    la = {0: (0.81, 0.81, 0.29)}
+    ref = CD.solve_film_z(lab, vals, tol=1e-12, label_axes=la)
+    r = CD.solve_film_z(lab, vals, tol=1e-6, label_axes=la)
+    rel = r["k_eff"] / ref["k_eff"] - 1
+    expect(-1e-11 < rel < 1e-7, f"k_zz at tolerance 1e-6 is {rel:+.2e} from the exact one")
+    expect(ref["hill_mandel_gap"] < 1e-10, f"plate heat and dissipation differ by {ref['hill_mandel_gap']:.1e} at "
+                                           "convergence")
+    return (f"k_zz {ref['k_eff']:.6g}; at tolerance 1e-6 {rel:+.1e} from it (the plate's heat {r['hill_mandel_gap']:.1e})")
+
+
+@check("The structure analyses on every core (5.18.0): shortest paths against scikit-image, drainage, imbibition, chords and "
+       "the pore network against PoreSpy, the surface area against PuMA, pairs of spheres against a k-d tree, the "
+       "statistics of a field against NumPy, on random structures", quick=True)
+def t_structure_kernels():
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    from skimage.graph import MCP_Geometric
+    from mpsim import fieldops as FO, generate as G, geodesic as GD, morphology as MO, porenet as PN, poro as PO
+    from mpsim import voxops as VX
+    PB = _puma()
+    import pumapy as pm
+    ps = MO._ps()
+    rng = np.random.default_rng(4)
+    n_path = n_pore = 0
+    for c in range(6):
+        shape = tuple(int(v) for v in rng.integers(12, 34, 3))
+        f = ndimage.gaussian_filter(rng.random(shape), (0.7, 1.5, 2.5)[c % 3], mode="wrap")
+        m = f > np.quantile(f, (0.3, 0.6)[c % 2])
+        ax = c % 3
+        # the shortest path from the first slice to every voxel: Dijkstra's, exactly
+        first = [slice(None)] * 3
+        first[ax] = 0
+        ini = np.zeros(shape, bool)
+        ini[tuple(first)] = m[tuple(first)]
+        D = GD.distances(m, ax)
+        ref = (MCP_Geometric(np.where(m, 1.0, np.inf), fully_connected=True).find_costs(np.argwhere(ini))[0] if ini.any()
+               else np.full(shape, np.inf))
+        expect(np.array_equal(D, ref), f"shortest paths on {shape} along {ax}")
+        fin = np.argwhere(np.isfinite(D))
+        if len(fin):
+            e = tuple(fin[len(fin) // 2])
+            p = GD.path_to(D, e)
+            d = np.sqrt((np.diff(p, axis=0) ** 2).sum(1)).sum() if len(p) > 1 else 0.0
+            expect(abs(d - D[e]) < 1e-9 and m[tuple(p.T)].all() and p[0][ax] == 0, f"the path read back: {d} against {D[e]}")
+            n_path += 1
+        # porosimetry
+        dt = VX.edt(m)
+        pc = np.where(m, 1.0 / np.maximum(dt, 0.5), np.inf)
+        P = np.geomspace(pc[m].min() * 0.999, pc[m].max() * 1.001, 25)
+        inl = np.zeros(shape, bool)
+        for a in range(3):
+            s = [slice(None)] * 3
+            for end in (0, -1):
+                s[a] = end
+                inl[tuple(s)] = True
+        inl &= m
+        with MO._quiet():
+            dr = ps.simulations.drainage(im=m, pc=pc.copy(), inlets=inl, steps=P.tolist())
+            im = ps.simulations.imbibition(im=m, pc=pc.copy(), inlets=inl, steps=P.tolist())
+        seq, Pd, (p1, S1) = PO.drain(m, dt, pc, P)
+        b = np.concatenate([[np.inf], Pd])[seq]
+        expect(np.array_equal(np.where(m, np.asarray(dr.im_pc, float), 0), np.where(m, b, 0)), f"drainage on {shape}")
+        p2, S2 = PO.imbibe(m, dt, pc, P)
+        for r, p_, S_, nm in ((dr, p1, S1, "drainage"), (im, p2, S2, "imbibition")):
+            ok = np.isfinite(r.pc)
+            expect(len(p_) == ok.sum() and np.array_equal(np.asarray(r.pc)[ok], p_)
+                   and np.abs(np.asarray(r.snwp)[ok] - S_).max() < 1e-14, f"{nm} curve on {shape}")
+        # the network read from PoreSpy's regions (its own numbers, and a renumbering with gaps)
+        with MO._quiet():
+            reg = np.asarray(ps.filters.snow_partitioning(m, r_max=3, sigma=0.4).regions) * (1 + 2 * (c % 2))
+            try:
+                net = ps.networks.regions_to_network(reg, phases=m.astype(int), voxel_size=0.7)
+            except IndexError:                       # PoreSpy stops at a pore without a throat
+                net = None
+        own = PN.network(reg, m, 0.7)
+        expect(net is not None or len(own["throat.conns"]) == 0, f"PoreSpy found no throat on {shape}")
+        for q in PN.KEYS if net is not None else ():
+            x, y = np.asarray(net[q], float), np.asarray(own[q], float)
+            expect(x.shape == y.shape and np.abs(x - y).max() <= 1e-12 * np.abs(x).max(), f"{q} of the network on {shape}")
+        n_pore += len(own["pore.coords"])
+        # chords and surface area
+        with MO._quiet():
+            ch = ps.filters.apply_chords(m, axis=ax, trim_edges=True, label=False)
+        st = np.zeros((3, 3, 3), bool)
+        for k in range(3):
+            i = [1, 1, 1]
+            i[ax] = k
+            st[tuple(i)] = True
+        lab, n = ndimage.label(ch, structure=st)
+        H = VX.chords(m, ax)
+        want = np.bincount(np.bincount(lab.ravel())[1:], minlength=len(H)) if n else np.zeros(len(H), int)
+        expect(np.array_equal(want, H), f"chords on {shape} along {ax}")
+        ws = pm.Workspace.from_array(m.astype(np.uint16))
+        ws.voxel_length = 1.0
+        with PB._tapped():
+            a, _ = pm.compute_surface_area(ws, (1, 1))
+        expect(abs(a - VX.surface_area(m)) < 2e-5 * a, f"surface area {VX.surface_area(m)} against PuMA's {a}")
+        # the statistics of a field per label, percentiles included
+        g = rng.lognormal(0, 1, shape).astype(np.float32)
+        g[tuple(rng.integers(0, s_, 9) for s_ in shape)] = np.nan
+        L = (rng.random(shape) * 3).astype(np.uint8)
+        cnt, mean, mn, mx, Q = FO.summary(g, L, 3, (1, 50, 99))
+        for q in range(3):
+            v = g[(L == q) & np.isfinite(g)].astype(float)
+            r = np.array([v.mean(), v.min(), v.max(), *np.percentile(v, (1, 50, 99))])
+            expect(cnt[q] == v.size and np.abs(r - [mean[q], mn[q], mx[q], *Q[q]]).max() < 1e-12 * r.max(),
+                   "the statistics of a field differ from NumPy's")
+    for n, spread in ((400, 0.0), (900, 0.8)):
+        rad = np.exp(rng.normal(0, spread, n)) * 0.4
+        box = np.array([9.0, 11.0, 10.0])
+        pos = rng.uniform(-2, 14, (n, 3))
+        i, j, d = G._sphere_pairs(pos, rad, box, 1.1)
+        t = cKDTree(np.mod(pos, box), boxsize=box).query_pairs(1.1 * 2 * rad.max(), output_type="ndarray")
+        dv = pos[t[:, 1]] - pos[t[:, 0]]
+        dv = np.linalg.norm(dv - box * np.round(dv / box), axis=1)
+        k = dv < 1.1 * (rad[t[:, 0]] + rad[t[:, 1]])
+        a = {(min(p), max(p)) for p in zip(i.tolist(), j.tolist())}
+        b = {(min(p), max(p)) for p in t[k].tolist()}
+        expect(b <= a and len(a) == len(i), f"{len(b - a)} pairs of {len(b)} missed among {n} spheres")
+    return (f"6 structures: paths ({n_path} read back), drainage, imbibition, chords and networks ({n_pore} pores) equal; "
+            f"every pair of spheres found")
+
+
+@check("The FEM's passes on every core (5.18.0, femkern.py): the conduction and elastic matrices and loads of a mesh of "
+       "spheres and of irregular grains against a plain NumPy assembly, the same bits on one thread and on all", quick=True)
+def t_fem_passes():
+    import numba
+    import scipy.sparse as sps
+    from mpsim import generate as G
+    from mpsim.solvers import tetelast as TE, tetfem as TF, tetmesh as TM
+    worst, n_tet = 0.0, 0
+    for shape, mod in (("sphere", TM), ("polyhedron", TF)):
+        part = dict(name="s", shape=shape, size_um={"d": 6.0}, dist={"type": "mono"}, vf=0.2, orientation={"mode": "iso"},
+                    overlap=False, gap_frac=0.0)
+        _, info = G.generate(14, 12.0 / 14, [part], seed=3, log=lambda *a: None, gap_vox=3.0)
+        m = mod.build_mesh(14, 12.0 / 14, info, [part], [1], overlap="separate")
+        expect(len(m["springs"]) == 0, "the particles of this check should not touch (film elements between them)")
+        pts, tets, mat, box = np.asarray(m["points"]), np.asarray(m["tets"]), np.asarray(m["mat"]), np.asarray(m["L"], float)
+        X = pts[tets]
+        X = X[:, :1] + (X - X[:, :1]) - box * np.round((X - X[:, :1]) / box)         # unwrapped about the first vertex
+        J = X[:, 1:] - X[:, :1]
+        V = np.linalg.det(J) / 6.0
+        g = np.empty((len(tets), 4, 3))
+        g[:, 1:] = np.linalg.inv(J).transpose(0, 2, 1)
+        g[:, 0] = -g[:, 1:].sum(1)
+        V = np.abs(V)
+        k = np.array([0.2, 30.0])
+        nv = len(pts)
+        I, Jc = np.repeat(tets, 4, axis=1), np.tile(tets, (1, 4))
+        ke = np.einsum("t,tia,tja->tij", k[mat] * V, g, g)
+        K0 = sps.coo_matrix((ke.reshape(len(tets), -1).ravel(), (I.ravel(), Jc.ravel())), (nv, nv)).tocsr()
+        F0 = np.zeros((nv, 3))
+        np.add.at(F0, tets, -(k[mat] * V)[:, None, None] * g)
+        E, nu, al = np.array([3.0, 70.0]), np.array([0.35, 0.22]), np.array([6e-5, 5e-6])
+        lam, mu = E * nu / ((1 + nu) * (1 - 2 * nu)), E / (2 * (1 + nu))
+        gg = np.einsum("tia,tjb->tijab", g, g)
+        be = V[:, None, None, None, None] * (lam[mat][:, None, None, None, None] * gg
+                                             + mu[mat][:, None, None, None, None] * (gg.transpose(0, 1, 2, 4, 3)
+                                                                                     + np.eye(3) * np.einsum("tijcc->tij", gg)[..., None, None]))
+        ii = (3 * I.reshape(-1, 4, 4)[..., None, None] + np.arange(3)[:, None]) + np.zeros(3, int)
+        jj = (3 * Jc.reshape(-1, 4, 4)[..., None, None] + np.arange(3)) + np.zeros((3, 1), int)
+        A0 = sps.coo_matrix((be.ravel(), (ii.ravel(), jj.ravel())), (3 * nv, 3 * nv)).tocsr()
+        bits = []
+        n0 = numba.get_num_threads()
+        try:
+            for t in (1, n0):
+                numba.set_num_threads(t)
+                K, F, vol, _ = TF.assemble(m, k)
+                s = TE.assemble(m, E, nu, al)
+                bits.append((K.tocsr().data.tobytes(), np.asarray(F).tobytes(), s["K"].tobsr((3, 3)).data.tobytes()))
+        finally:
+            numba.set_num_threads(n0)
+        expect(bits[0] == bits[1], f"the assembly of the {shape} mesh differs between 1 and {n0} threads")
+        e = [abs(K - K0).max() / abs(K0).max(), np.abs(np.asarray(F) - F0).max() / np.abs(F0).max(),
+             abs(sps.csr_matrix(s["K"]) - A0).max() / abs(A0).max()]
+        worst, n_tet = max(worst, *map(float, e)), n_tet + len(tets)
+        expect(max(e) < 1e-12, f"the {shape} mesh: conduction {e[0]:.1e}, its load {e[1]:.1e}, elasticity {e[2]:.1e} off")
+    return f"{n_tet:,} tetrahedra: matrices and loads within {worst:.0e}"
+
+
+@check("Permeability at a run's tolerance (5.18.0): the diagonal within 1e-6 of the converged value and the off-diagonals "
+       "symmetric, on overlapping spheres and on irregular grains (5.17.4 stopped 0.2 % off at 72 voxels)", quick=True)
+def t_stokes_accuracy():
+    from mpsim import generate as G
+    PB = _puma()
+    out = []
+    for shape in ("sphere", "polyhedron"):
+        part = dict(name="s", shape=shape, size_um={"d": 7.0}, dist={"type": "mono"}, vf=0.4, orientation={"mode": "iso"},
+                    overlap=False, gap_frac=0.0)
+        lab, _ = G.generate(28, 0.5, [part], seed=2, log=lambda *a: None)
+        K, it = np.zeros((3, 3)), 0
+        for c, d in enumerate("xyz"):
+            r = PB.permeability(np.asarray(lab, np.uint8), [0], 0.5e-6, d, tol=1e-5)
+            K[:, c] = np.asarray(r["K"])[:, c]                     # the mean velocity a pressure gradient along c drives
+            it = max(it, r["iterations"])
+            if c == 0:
+                ref = np.asarray(PB.permeability(np.asarray(lab, np.uint8), [0], 0.5e-6, d, tol=1e-10)["K"])
+        e = abs(K[0, 0] / ref[0, 0] - 1)
+        s = np.abs(K - K.T).max() / K[0, 0]
+        expect(e < 1e-6, f"{shape}: the permeability is {e:.1e} from the converged one")
+        expect(0 < s < 2e-5, f"{shape}: K is not symmetric ({s:.1e} of its diagonal)")
+        out.append(f"{shape} {K[0, 0]:.4e} m² ({e:.0e} off, asymmetry {s:.0e}, {it} iterations)")
+    return "; ".join(out)
+
+
+@check("The multigrid solves on the GPU (5.18.0, gpu_krylov.py): its kernels - run here on the CPU through Taichi - give the "
+       "CPU's temperatures, displacements and velocities within 1e-8, and a system too large for the card stays on the CPU",
+       quick=False)
+def t_gpu_krylov():
+    import subprocess
+    code = """
+import sys
+sys.path.insert(0, '.')
+from mpsim.solvers import gpu_krylov as GK
+print('RESULT', GK.self_check(log=print), 'WANTED', GK.wanted(10 ** 7), GK.where())
+"""
+    env = dict(os.environ, MPSIM_KRYLOV_GPU="cpu", PYTHONIOENCODING="utf-8")
+    p = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)), env=env,
+                       capture_output=True, text=True, timeout=900)
+    txt = (p.stdout or "") + (p.stderr or "")
+    line = next((ln.strip() for ln in txt.splitlines() if "self-check" in ln), txt.strip()[-300:])
+    expect("RESULT True WANTED True" in txt, line)
+    return line
+
+
+@check("The EMI frequency sweep on the GPU (5.18.0, cv_gpu.py): the batch is called as the runs call it - with contact "
+       "faces, links and films, periodic and between walls - and gives the CPU's admittivities; a failure leaves the CPU",
+       quick=True)
+def t_emi_gpu_calls():
+    import inspect
+    from mpsim.solvers import complex_cond as CC, cv_gpu as CG
+    rng = np.random.default_rng(8)
+    lab = (rng.random((12, 11, 10)) < 0.4).astype(np.uint8)
+    table = [{"name": "m", "kind": "matrix", "props": {"sigma": 1e-9, "eps_r": 3.5, "tan_d": 0.01}},
+             {"name": "f", "kind": "core", "props": {"sigma": 5e4, "eps_r": 1.0, "tan_d": 0.0}}]
+    f = np.array([1e6, 1e8, 1e10])
+    ref = {bc: CC.spectrum(lab, table, f, directions=(0, 1), bc=bc, tol=1e-9, log=lambda *a: None)[0]
+           for bc in ("periodic", "film")}
+    sig = inspect.signature(CG.batch)
+    keep = CG.wanted, CG.batch
+    calls = []
+
+    def batch(*a, **kw):
+        b = sig.bind(*a, **kw)
+        b.apply_defaults()
+        calls.append(len(b.arguments["cases"]))
+        out = []
+        for c in b.arguments["cases"]:
+            out.append(CC.solve(b.arguments["labels"], c["kap"], c["d"], bc="film" if b.arguments["film"] else "periodic",
+                                tol=b.arguments["tol"]))
+        return out
+    worst = 0.0
+    try:
+        CG.wanted, CG.batch = (lambda *a, **kw: True), batch
+        for bc in ref:
+            k, rec = CC.spectrum(lab, table, f, directions=(0, 1), bc=bc, tol=1e-9, log=lambda *a: None)
+            worst = max(worst, float(np.abs(k / ref[bc] - 1).max()))
+        expect(sum(calls) == 12, f"{calls} cases reached the GPU's batch, 12 expected")
+
+        def fails(*a, **kw):
+            raise RuntimeError("stand-in: the worker failed")
+        CG.batch = fails
+        lines = []
+        k, _ = CC.spectrum(lab, table, f, directions=(0, 1), tol=1e-9, log=lines.append)
+        worst = max(worst, float(np.abs(k / ref["periodic"] - 1).max()))
+        expect(any("stand-in" in ln for ln in lines), f"the log does not say why the CPU took over: {lines}")
+    finally:
+        CG.wanted, CG.batch = keep
+    expect(worst < 1e-9, f"the GPU route's admittivities are {worst:.1e} off")
+    return f"12 cases in {len(calls)} batches, within {worst:.0e}; a failed batch solved on the CPU"
+
+
+@check("EMI full wave by the built-in solver (5.18.0, fdtd.py): homogeneous slabs, magnetic too, against the exact "
+       "transmission; the voltages do not depend on the steps and planes advanced together", quick=True)
+def t_fdtd_slab():
+    from mpsim.solvers import emi as EMI, fdtd as FD, fullwave as FW
+    f = np.linspace(10e9, 100e9, 7)
+    worst = [0.0, 0.0]
+    for shape, eps, sig, mu in (((4, 4, 10), 4.0, 2000.0, 1.0), ((3, 5, 10), 2.0, 500.0, 3.0)):
+        r = FD.run(np.zeros(shape, np.uint8), {"eps": [eps], "sig": [sig], "mu": [mu]}, 2.0, 60.0, 55e9, 46e9, f, device="cpu")
+        a, l21 = EMI.slab_transmission(f, [(20e-6, eps, mu, sig)])
+        worst[0] = max(worst[0], float(np.abs(20 * np.log10(np.abs(r["u_out"] / r["ref_out"])) - 20 * l21).max()))
+        worst[1] = max(worst[1], float(np.abs(np.abs((r["u_in"] - r["ref_in"]) / r["ref_in"]) - np.abs(a)).max()))
+    expect(worst[0] < 2e-3 and worst[1] < 1e-4, f"SE {worst[0]:.1e} dB, |S11| {worst[1]:.1e} from the exact slab")
+    # any number of steps at once, any number of blocks: the same bits
+    lab = np.random.default_rng(2).integers(0, 3, (7, 6, 9)).astype(np.uint8)
+    S = FD._setup(lab, {"eps": [3.5, 1.0, 9.0], "sig": [0.0, 2000.0, 10.0], "mu": [1.0, 1.0, 3.0]}, 1.0, 30.0, 55e9, 46e9)
+    S["sig"], S["n_exc"] = FD._pulse(2e12, 1.5e12, S["dt"])
+    n = S["n"][2] + 1
+    u = [FD._on_cpu(S, 0.0, 1200, None, None, plan=(T, np.linspace(0, n, b + 1).round().astype(np.int64)))[0]
+         for T, b in ((1, 1), (2, 5), (3, 4), (4, 3), (1, 9))]
+    expect(np.abs(u[0]).max() > 0 and all(np.array_equal(u[0], v) for v in u[1:]), "the blocks change the voltages")
+    # the comparison of a run: the RVE of one material is its own homogenised slab
+    table = [{"name": "slab", "props": {"sigma": 2000.0, "eps_r": 4.0, "mu_r": 1.0, "tan_d": 0.0}}]
+    r = FW.check(np.zeros((6, 6, 10), np.uint8), table, 2.0, "", n_f=7, log=lambda *a: None)
+    expect(r["max_diff_db"] < 2e-3 and "built-in" in r["engine"], f"{r['engine']}: {r['max_diff_db']:.1e} dB")
+    return (f"20 µm slabs, 10-100 GHz: SE within {worst[0]:.0e} dB, |S11| within {worst[1]:.0e}; 5 ways to advance the "
+            f"planes, the same bits; {r['engine']}")
+
+
+@check("EMI full wave: the GPU's kernels (Taichi, run here on the CPU) give the CPU's voltages; openEMS and the built-in "
+       "solver agree on a plate beside the magnetic wall and on a random structure (openEMS where installed)", quick=False)
+def t_fdtd_engines():
+    import tempfile
+    from scipy import ndimage
+    from mpsim.solvers import fdtd as FD, fullwave as FW
+    lines = []
+    FD._STATE.update(checked=None)
+    ok = FD.self_check("taichi", log=lines.append)
+    FD._STATE.update(checked=None, why="")
+    expect(ok, lines[-1] if lines else "no answer")
+    out = [lines[-1].strip()]
+    if not FW.find_openems():
+        return out[0] + "; openEMS not installed - not compared"
+    rng = np.random.default_rng(1)
+    g = ndimage.gaussian_filter(rng.random((8, 7, 9)), 1.2)
+    plate = np.zeros((4, 7, 9), np.uint8)
+    plate[:, 5:, :] = 1                              # half a voxel of it was missing up to 5.17.4
+    table = [{"name": "m", "props": {"sigma": 0.0, "eps_r": 3.5, "mu_r": 1.0}},
+             {"name": "f", "props": {"sigma": 2000.0, "eps_r": 1.0, "mu_r": 1.0}}]
+    for nm, lab, tol in (("plate at the wall", plate, 0.02), ("random structure", (g > np.quantile(g, 0.7)).astype(np.uint8),
+                                                               0.15)):
+        with tempfile.TemporaryDirectory() as d:
+            a = FW.check(lab, table, 2.0, d, n_f=5, log=lambda *a: None, engine="openems")
+        b = FW.check(lab, table, 2.0, "", n_f=5, log=lambda *a: None)
+        e = float(np.abs(np.subtract(a["se_fullwave_db"], b["se_fullwave_db"])).max())
+        expect(e < tol, f"{nm}: openEMS {a['se_fullwave_db'][0]:.3f} dB, built-in {b['se_fullwave_db'][0]:.3f} dB ({e:.3f} apart)")
+        out.append(f"{nm} {e:.3f} dB from openEMS ({a['seconds']:.0f} s there, {b['seconds']:.0f} s here)")
+    return "; ".join(out)
+
+
+@check("Grain analysis on the GPU (5.18.0, gpu_morph.py): its kernels - run here on the CPU through Taichi - give the "
+       "CPU's squared distances and local-thickness radii exactly and its structure tensor to 1e-10 on overlapping "
+       "turned platelets, and on platelets aligned with the grid; an analysis the card's memory does not hold, or whose "
+       "kernels fail, runs on the CPU and says why", quick=False)
+def t_gpu_morph():
+    import subprocess
+    code = """
+import os, sys
+sys.path.insert(0, '.')
+import numpy as np
+from mpsim import gpu_morph as GM, orientation as OR, thickness as TH
+from mpsim.solvers import suspension as SU
+ok = GM.self_check(log=print)
+# platelets aligned with the grid: the direction is not defined in their middle (orientation.TIE)
+g = np.stack(np.meshgrid(*[np.arange(40)] * 3, indexing='ij'), -1)
+m = np.zeros((40,) * 3, bool)
+for c in ((9, 10, 6), (28, 30, 20), (12, 31, 33)):
+    d = g - np.array(c)
+    m |= (d[..., 0] ** 2 + d[..., 1] ** 2 <= 49) & (abs(d[..., 2]) <= 1)
+A, n = OR.structure_tensor_axes(m)
+note = GM.take_notes()
+r = TH.radii(m)
+SU.init_backend('cpu')                                     # Taichi started and ended by another part, twice
+k1 = GM.radii(m) is not None and GM._STATE['kern']
+SU.release()
+SU.init_backend('cpu')
+k2 = GM.radii(m) is not None and GM._STATE['kern']
+SU.release()
+os.environ['MPSIM_MORPH_GPU'] = 'off'
+A0, n0 = OR.structure_tensor_axes(m)
+r0 = TH.radii(m)
+os.environ['MPSIM_MORPH_GPU'] = 'cpu'
+dt = abs(A - A0).max() / n0
+print('ALIGNED', n == n0 and dt < 1e-8 and np.array_equal(r, r0) and len(note) == 1, dt)
+print('RESTART', bool(k1) and bool(k2) and k1 is not k2)
+# no room on the card, then kernels that fail: the CPU's answer and the reason in the log
+keep = GM._reserve
+GM.begin()
+GM._reserve = lambda b, log=None: (None, 'it needs 9.0 GB on the GPU, 2.0 GB can be used')
+r1 = TH.radii(m)
+GM._reserve = keep
+def boom():
+    raise RuntimeError('CUDA_ERROR_OUT_OF_MEMORY')
+start, GM._start = GM._start, boom
+r2 = TH.radii(m)
+GM._start = start
+t = GM.take_notes()
+print('FALLBACK', np.array_equal(r1, r0) and np.array_equal(r2, r0) and len(t) == 2 and 'needs 9.0 GB' in t[0]
+      and 'OUT_OF_MEMORY' in t[1], t)
+print('RESULT', ok)
+"""
+    env = dict(os.environ, MPSIM_MORPH_GPU="cpu", PYTHONIOENCODING="utf-8")
+    p = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)), env=env,
+                       capture_output=True, text=True, timeout=900)
+    txt = (p.stdout or "") + (p.stderr or "")
+    line = next((ln.strip() for ln in txt.splitlines() if "self-check" in ln), txt.strip()[-300:])
+    expect("RESULT True" in txt, f"the kernels' self-check: {line}")
+    for tag in ("ALIGNED", "RESTART", "FALLBACK"):
+        expect(f"{tag} True" in txt, next((ln for ln in txt.splitlines() if ln.startswith(tag)), txt.strip()[-300:]))
+    return line
+
+
 @check("The finite volume without its arrays (5.17.0, fvcg.py): columns, temperature, flux and energies of the array-based "
        "solver, with interface and contact resistances, resin films and direction-dependent values", quick=True)
 def t_fv_lean():
@@ -393,6 +947,80 @@ def t_fv_lean():
                 expect(e < 1e-6 and new["iterations"] <= old["iterations"] + 5,
                        f"{shape} film {film} direction {d}: {e:.1e}, {new['iterations']} / {old['iterations']} iterations")
     return f"{n} cells: largest difference {worst:.0e}"
+
+
+@check("Turned anisotropic particles (5.18.0, fvturn.py): conductivity, flux and energies of the finite volume against the "
+       "minimum of its energy written out cell by cell in NumPy, with interface and contact resistances; the same bits on "
+       "one thread and on all", quick=True)
+def t_fv_turned():
+    import numba
+    from mpsim.solvers import conduction as CD
+    rng = np.random.default_rng(12)
+    shape = (7, 6, 5)
+    ncell = int(np.prod(shape))
+    # two particles that touch, in a matrix: tensors turned at random
+    aid = np.full(shape, -1, np.int32)
+    aid[1:4, 1:5, 1:4], aid[4:6, 2:6, 0:3] = 0, 1
+    lab = (aid >= 0).astype(np.uint8)
+    K = np.empty((2, 3, 3))
+    for p in range(2):
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        K[p] = q @ np.diag([30.0, 30.0, 2.0]) @ q.T
+    vals, rp = np.array([0.2, 21.0]), np.array([[0, 0.4], [0.4, 0]])
+    cm = np.zeros(shape, np.uint8)
+    rc = np.array([[0, 0], [0, 0.7]])
+    half, kf = [], []
+    for a in range(3):
+        kv = np.where(aid >= 0, K[np.maximum(aid, 0), a, a], vals[0])
+        half.append(0.5 / kv)
+        nb, nl = np.roll(aid, -1, axis=a), np.roll(lab, -1, axis=a)
+        touch = (aid >= 0) & (nb >= 0) & (aid != nb)
+        cm |= touch.astype(np.uint8) << a
+        kf.append(1.0 / (half[a] + np.roll(half[a], -1, axis=a) + np.where(nl != lab, 0.4, 0.0) + np.where(touch, 0.7, 0.0)))
+    kc = [np.where(aid >= 0, K[np.maximum(aid, 0), i, j], 0.0) for i, j in ((0, 1), (0, 2), (1, 2))]
+
+    def energy(u, g):
+        e, A, W = 0.0, [], []
+        for a in range(3):
+            D = np.roll(u, -1, axis=a) - u + g[a]
+            e += 0.5 * (kf[a] * D * D).sum()
+            wp = 0.5 * ((np.roll(aid, -1, axis=a) == aid) & (aid >= 0))
+            wm = np.roll(wp, 1, axis=a)
+            A.append(wp * D + wm * np.roll(D, 1, axis=a))
+            W.append(wp + wm)
+        return e + (kc[0] * A[0] * A[1] * W[2] + kc[1] * A[0] * A[2] * W[1] + kc[2] * A[1] * A[2] * W[0]).sum()
+    one = np.eye(ncell).reshape((ncell,) + shape)
+    zero = np.zeros(3)
+    e1 = np.array([energy(one[i], zero) for i in range(ncell)])
+    H = np.diag(2 * e1)
+    for i in range(ncell):
+        for j in range(i):
+            H[i, j] = H[j, i] = energy(one[i] + one[j], zero) - e1[i] - e1[j]
+    expect(np.linalg.eigvalsh(H)[0] > -1e-9, "the operator is not positive")
+    worst = 0.0
+    for d in range(3):
+        g = np.eye(3)[d]
+        e0 = energy(np.zeros(shape), g)
+        b = np.array([energy(one[i], g) for i in range(ncell)]) - e1 - e0
+        u = -np.linalg.lstsq(H, b, rcond=None)[0].reshape(shape)
+        u -= u.mean()
+        want = 2 * energy(u, g) / ncell
+        kw = dict(rpair=rp, cmask=cm, rcpair=rc, tol=1e-11, flux_h=1e-6, aniso={"aid": aid, "K": K, "label_axes": None})
+        r = CD.solve_direction(lab, vals, d, **kw)
+        n0 = numba.get_num_threads()
+        try:
+            numba.set_num_threads(1)
+            r1 = CD.solve_direction(lab, vals, d, workers=1, **kw)
+        finally:
+            numba.set_num_threads(n0)
+        e = max(abs(r["k_eff"] / want - 1), np.abs(r["u"] - u).max() / np.abs(u).max(),
+                abs(sum(r["energy_frac"]) + r["energy_frac_interface"] - 1), r["hill_mandel_gap"],
+                np.abs(-r["q"].mean(axis=(0, 1, 2)) * shape[d] * 1e-6 / r["column"] - 1).max() * 1e-2)    # single precision
+        worst = max(worst, float(e))
+        expect(e < 1e-8, f"direction {d}: {r['k_eff']} against {want}, field and fluxes within {e:.1e}")
+        expect(r1["k_eff"] == r["k_eff"] and np.array_equal(r1["u"], r["u"]) and np.array_equal(r1["q"], r["q"]),
+               f"direction {d}: one thread and {n0} threads differ")
+    return f"k {r['k_eff']:.6f} W/m\u00b7K in z; the conductivity, the field and the energies within {worst:.0e}"
 
 
 @check("The field files on every core (5.17.0, fieldops.py): a flux's magnitude to the last bit of NumPy's, the 16-bit "
@@ -481,6 +1109,44 @@ def t_fans_modes():
     out.append(f"operator and preconditioner exact to 1e-11; single against double precision {d:.0e} (mean stress), "
                f"{f:.0e} (field)")
     return "; ".join(out)
+
+
+@check("The GPU worker's files (5.18.0): a solve runs from a folder with spaces and Korean letters in its path; the folders of "
+       "ended processes and those earlier versions left are removed, others stay", quick=True)
+def t_worker_files():
+    import subprocess
+    from mpsim import worktmp
+    from mpsim.solvers import amr_fv as AF
+    old, k = tempfile.tempdir, []
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        try:
+            if AF.available():
+                lab = (np.random.default_rng(1).random((16, 16, 16)) < 0.3).astype(np.uint8)
+                for name in ("plain", "two words", "\ud55c\uae00 \uacc4\uc815"):
+                    tempfile.tempdir = os.path.join(td, name)
+                    os.makedirs(tempfile.tempdir)
+                    k.append(AF._solve_direction(lab, np.array([0.2, 20.0]), 2)["k_eff"])
+                    left = [f for x in os.scandir(tempfile.tempdir) if x.is_dir() for f in os.listdir(x)]
+                    expect(not left, f"the solve left {left}")
+                expect(k[0] == k[1] == k[2], f"the path changes the result: {k}")
+            tempfile.tempdir = td
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            p.wait()
+            mine = worktmp.make("fans")
+            dead, former, fresh, other = (os.path.join(td, x) for x in (
+                f"mpsim_amr_p{p.pid}_abcd1234", "mpsim_fans_abcd1234", "mpsim_fans_abcd5678", "mpsim_par_abcd1234"))
+            for x in (dead, former, fresh, other):
+                os.makedirs(x)
+                with open(os.path.join(x, "field_0_stress.f32"), "wb") as fh:
+                    fh.write(b"0" * 1000)
+            for x in (former, other):
+                os.utime(x, (time.time() - 3 * 86400,) * 2)
+            n = worktmp.sweep()
+            have = [os.path.exists(x) for x in (dead, former, fresh, other, mine)]
+            expect(n == 2 and have == [False, False, True, True, True], f"{n} removed, left {have}")
+        finally:
+            tempfile.tempdir = old
+    return (f"k {k[0]:.6f} from all three folders; " if k else "no worker installed here; ") + "2 of 5 folders removed"
 
 
 @check("GPU solves side by side (5.15.0): as many as the card's memory holds, at most three; a solve larger than the "
@@ -2288,7 +2954,8 @@ def _sphere_lab(n, r, c=None):
     return (np.linalg.norm(g - c, axis=-1) < r).astype(np.int32)
 
 
-@check("Elasticity FANS (v5 default): a homogeneous RVE and a laminate exactly, free expansion stress-free")
+@check("Elasticity FANS (v5 default): a homogeneous RVE and a laminate exactly, free expansion stress-free; materials "
+       "within 1 % of each other converge at the runs' tolerance")
 def t_fans_exact():
     from mpsim.solvers import fans as FA
     from mpsim.solvers import elastic as EL
@@ -2313,7 +2980,17 @@ def t_fans_exact():
     s = rf["thermal_stress"].reshape(6, -1)
     mean = float(np.abs(s.mean(1)).max())
     expect(mean < 1e-6 * np.abs(s).max(), f"mean stress {mean:.3g} of a free composite")
-    return f"homogeneous {e1:.0e} · laminate C33, C44 {e2:.0e} · free expansion mean stress {mean:.0e}"
+    # (5.18.0) nearly equal materials: the net force that round-off leaves in the load stopped the residual above 1e-6
+    its = []
+    for c in (1.0001, 1.001, 1.01):
+        sol = FA.FANS(_sphere_lab(32, 10.0), [70.0, 70.0 * c], [0.22, 0.22], None, worker=False)
+        sb, info, _ = sol.solve(np.array([0.001, 0, 0, 0, 0, 0]), 0.0, 1e-6, 200)
+        s8, _, _ = sol.solve(np.array([0.001, 0, 0, 0, 0, 0]), 0.0, 1e-9, 200)
+        expect(info["converged"] and np.abs(sb - s8).max() < 1e-7 * np.abs(s8).max(),
+               f"moduli {c:g} apart: {info['iterations']} iterations, residual {info['residual']:.1e}")
+        its.append(info["iterations"])
+    return (f"homogeneous {e1:.0e} · laminate C33, C44 {e2:.0e} · free expansion mean stress {mean:.0e} · nearly equal "
+            f"materials in {max(its)} iterations")
 
 
 @check("Elasticity FANS with resin films (5.17.3, solvers/elfilm.py): elements of resin fraction 1 equal resin voxels "
@@ -5561,8 +6238,13 @@ def t_porous_parallel():
     (t0, C0, K0, u0, i0), (t1, C1, K1, u1, i1) = res[False], res[True]
     dt, dC = abs(t1 - t0) / t0, float(np.abs(C1 - C0).max())
     dK, du = abs(K1 - K0) / K0, float(np.abs(u1 - u0).max() / np.abs(u0).max())
-    expect(dt < 1e-10 and dC < 1e-10, f"tortuosity {t0} vs {t1} (field {dC:.1e})")
-    expect(dK < 1e-7 and du < 1e-6, f"permeability {K0:.6e} vs {K1:.6e} (field {du:.1e})")
+    # PuMA's own diffusion solve ends some 3e-6 from the solution, whatever its tolerance (5.18.0 solves to a relative
+    # residual: the last digits below)
+    expect(dt < 1e-5 and dC < 3e-4, f"tortuosity {t0} vs {t1} (field {dC:.1e})")
+    expect(dK < 1e-7 and du < 3e-5, f"permeability {K0:.6e} vs {K1:.6e} (field {du:.1e})")
+    tight = PB.tortuosity(lab, [0], 1e-6, "y", tol=1e-12)["tortuosity"]
+    loose = PB.tortuosity(lab, [0], 1e-6, "y", tol=1e-6)["tortuosity"]
+    expect(abs(loose / tight - 1) < 1e-8, f"tortuosity at a run's tolerance {loose} vs converged {tight}")
     # the threaded sums are blocked: one thread or all give the same numbers
     n0 = numba.get_num_threads()
     try:
@@ -6254,7 +6936,7 @@ def t_image_separate():
     ph = _gen_phase("spheroid", {"d": 16.0, "aspect": 0.4, "aspect_y": 0.7}, 0.2, dist={"type": "mono"})
     lab, info = GEN.generate(80, 1.0, [ph], seed=3, log=lambda *a: None, contacts="keep", gap_vox=0.0)
     s = GR.separate(lab == 1, 1.0)
-    P, Rr, C = info["particles"]["P"], info["particles"]["R"], info["particles"]["centers"]
+    Rr, C = info["particles"]["R"], info["particles"]["centers"]
     ii = cKDTree(np.mod(C, 80), boxsize=80).query(np.mod(s["centers_um"], 80))[1]
     med = np.median(s["semi_um"], axis=0)
     cos_a = float(np.median([abs(np.dot(s["axes"][k, 0], Rr[ii[k], 0])) for k in range(s["n"])]))

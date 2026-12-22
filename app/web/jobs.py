@@ -26,6 +26,8 @@ import time
 import traceback
 import uuid
 
+from mpsim import worktmp
+
 MAX_EVENTS = 6000
 # written into a run's directory when it is stopped (see JobQueue.stop)
 STOPPED_FILE = "stopped.json"
@@ -573,6 +575,7 @@ class JobQueue:
             kill_tree(p.pid)
             p.join(timeout=5)
         shutil.rmtree(os.path.join(job.out_dir, TMP_DIR), ignore_errors=True)
+        worktmp.sweep()                                       # the GPU worker's files of the solves it ended
 
     @staticmethod
     def default_threads(cores, concurrency):

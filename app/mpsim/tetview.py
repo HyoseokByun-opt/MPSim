@@ -14,6 +14,100 @@ from __future__ import annotations
 import os
 
 import numpy as np
+from numba import njit, prange
+
+# face l of a tetrahedron is the one opposite its corner l
+FACE_LOCAL = np.array([[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]], np.int64)
+
+
+# the passes over every tetrahedron (millions of them) run on every core (5.18.0); NumPy took them on one
+@njit(parallel=True, cache=True)
+def _unwrap_all(P, T, sel, per, L, X, K):
+    for q in prange(sel.shape[0]):
+        t = sel[q]
+        for a in range(3):
+            o = P[T[t, 0], a]
+            c = 0.0
+            for m in range(4):
+                d = P[T[t, m], a] - o
+                if per[a]:
+                    d -= L[a] * np.floor(d / L[a] + 0.5)
+                X[q, m, a] = o + d
+                c += o + d
+            f = np.floor(0.25 * c / L[a]) if per[a] else 0.0
+            if f != 0.0:
+                for m in range(4):
+                    X[q, m, a] -= L[a] * f
+            K[q, a] = np.int8(-f)
+
+
+@njit(parallel=True, cache=True)
+def _cuts(X, a, c, out):
+    """Whether the plane x_a = c passes between the corners of every tetrahedron."""
+    for t in prange(X.shape[0]):
+        lo = hi = X[t, 0, a] - c
+        for m in range(1, 4):
+            z = X[t, m, a] - c
+            lo, hi = min(lo, z), max(hi, z)
+        out[t] = lo < 0.0 and hi > 0.0
+
+
+@njit(parallel=True, cache=True)
+def _face_keys(T, F, nv, start):
+    """The corners of every face in ascending order (F), and where the faces of every lowest corner start."""
+    n = T.shape[0]
+    for t in prange(n):
+        for l in range(4):
+            a, b, c = T[t, FACE_LOCAL[l, 0]], T[t, FACE_LOCAL[l, 1]], T[t, FACE_LOCAL[l, 2]]
+            if a > b:
+                a, b = b, a
+            if b > c:
+                b, c = c, b
+            if a > b:
+                a, b = b, a
+            F[4 * t + l, 0], F[4 * t + l, 1], F[4 * t + l, 2] = a, b, c
+    for f in range(4 * n):
+        start[F[f, 0] + 1] += 1
+    for v in range(nv):
+        start[v + 1] += start[v]
+
+
+@njit(parallel=True, cache=True)
+def _match(F, start, nv, partner):
+    """Faces with the same three corners are partners: those of one lowest corner sorted by the other two (and by their
+    number), each with the next equal one."""
+    order = np.empty(F.shape[0], np.int64)
+    at = start[:nv].copy()
+    for f in range(F.shape[0]):
+        order[at[F[f, 0]]] = f
+        at[F[f, 0]] += 1
+    for v in prange(nv):
+        a, b = start[v], start[v + 1]
+        for i in range(a + 1, b):                          # an insertion sort: a few tens of faces a corner
+            f = order[i]
+            j = i - 1
+            while j >= a and (F[order[j], 1] > F[f, 1] or (F[order[j], 1] == F[f, 1] and F[order[j], 2] > F[f, 2])):
+                order[j + 1] = order[j]
+                j -= 1
+            order[j + 1] = f
+        for i in range(a, b - 1):
+            f, g = order[i], order[i + 1]
+            if F[f, 1] == F[g, 1] and F[f, 2] == F[g, 2]:
+                partner[f] = g
+                partner[g] = f
+
+
+@njit(parallel=True, cache=True)
+def _bins(v, w, lo, hi, n, H):
+    """Per part of the values the weight in every one of n equal bins of [lo, hi]."""
+    k = H.shape[0]
+    m = v.shape[0]
+    s = n / (hi - lo) if hi > lo else 0.0
+    for q in prange(k):
+        for i in range(q * m // k, (q + 1) * m // k):
+            x = float(v[i])
+            if lo <= x <= hi:
+                H[q, min(int((x - lo) * s), n - 1)] += w[i]
 
 
 def _unwrap(mesh, sel=None, shifts=False):
@@ -22,29 +116,25 @@ def _unwrap(mesh, sel=None, shifts=False):
     periods (n, 3) it was moved by from where the solver placed it (around its first corner) - a potential, which
     rises by one across the RVE, is one higher in a tetrahedron moved up by one period."""
     P, T, per, L = mesh["points"], mesh["tets"], mesh["per"], mesh["L"]
-    X = P[T if sel is None else T[sel]]
-    d = X - X[:, :1, :]
-    for a in range(3):
-        if per[a]:
-            d[:, :, a] -= L[a] * np.floor(d[:, :, a] / L[a] + 0.5)
-    X = X[:, :1, :] + d
-    c = X.mean(axis=1)
-    k = np.zeros((len(X), 3), np.int8)
-    for a in range(3):
-        if per[a]:
-            f = np.floor(c[:, a] / L[a])
-            X[:, :, a] -= (L[a] * f)[:, None]
-            k[:, a] = -f.astype(np.int8)
+    sel = np.arange(len(T)) if sel is None else np.asarray(sel)
+    if sel.dtype == bool:
+        sel = np.flatnonzero(sel)
+    X = np.empty((len(sel), 4, 3))
+    k = np.empty((len(sel), 3), np.int8)
+    _unwrap_all(np.ascontiguousarray(P, float), np.ascontiguousarray(T), np.ascontiguousarray(sel, np.int64),
+                np.asarray(per, bool), np.asarray(L, float), X, k)
     return (X, k) if shifts else X
 
 
 def _section(X, val, a, c):
     """The polygons the plane x_a = c leaves in the tetrahedra X: (points (k, 4, 3), corners per polygon, values)."""
-    z = X[:, :, a] - c
-    hit = np.flatnonzero((z.min(axis=1) < 0) & (z.max(axis=1) > 0))
+    on = np.empty(len(X), bool)
+    _cuts(np.ascontiguousarray(X), int(a), float(c), on)
+    hit = np.flatnonzero(on)
     if not len(hit):
         return np.zeros((0, 4, 3)), np.zeros(0, np.int64), np.zeros(0)
-    x, z = X[hit], z[hit]
+    x = X[hit]
+    z = x[:, :, a] - c
     above = z > 0
     na = above.sum(axis=1)
     order = np.argsort(above, axis=1, kind="stable")              # below first
@@ -71,8 +161,7 @@ def _section(X, val, a, c):
 
 def box_faces(mesh, val, eps=1e-6):
     """The faces x = L, y = L, z = L of the RVE as the polygons the tetrahedra leave on them: (points (m, 3),
-    VTK face array, value per polygon)."""
-    import pyvista as pv
+    triangles (k, 3), value per triangle)."""
     X = _unwrap(mesh)
     L, per = mesh["L"], mesh["per"]
     pts, cells, vals = [], [], []
@@ -107,34 +196,16 @@ def box_faces(mesh, val, eps=1e-6):
         nc = np.concatenate([p[1] for p in reps])
         v = np.concatenate([p[2] for p in reps])
         P4[:, :, a] = L[a]
-        k = len(P4)
-        idx = np.arange(4 * k).reshape(k, 4)
-        fa = np.empty((k, 5), np.int64)
-        fa[:, 0] = nc
-        fa[:, 1:] = idx
-        tri = nc == 3
-        # triangles as their own cells (a padded quadrilateral would repeat a corner)
-        faces = np.concatenate([np.column_stack([np.full(int(tri.sum()), 3), idx[tri, :3]]).ravel(),
-                                fa[~tri].ravel()])
-        poly = pv.PolyData(P4.reshape(-1, 3), faces=faces)
-        poly.cell_data["f"] = np.concatenate([v[tri], v[~tri]])
-        for b in range(3):
-            if b == a:
-                continue
-            nrm = [0.0, 0.0, 0.0]
-            nrm[b] = 1.0
-            poly = poly.clip(normal=nrm, origin=[0.0, 0.0, 0.0], invert=False)
-            org = [0.0, 0.0, 0.0]
-            org[b] = float(L[b])
-            poly = poly.clip(normal=nrm, origin=org, invert=True)
-        poly = poly.triangulate() if poly.n_cells else poly
-        if not poly.n_cells:
+        q4 = nc == 4
+        tri = np.concatenate([P4[:, [0, 1, 2]], P4[q4][:, [0, 2, 3]]])
+        # only the triangles across an edge of the box go through VTK's cut, which runs on one core (5.18.0)
+        tri, i, _s = _clip_box(tri, np.concatenate([np.arange(len(v)), np.flatnonzero(q4)]), L)
+        if not len(tri):
             continue
-        f = np.asarray(poly.faces).reshape(-1, 4)[:, 1:] + n0
-        pts.append(np.asarray(poly.points))
-        cells.append(f)
-        vals.append(np.asarray(poly.cell_data["f"]))
-        n0 += poly.n_points
+        pts.append(tri.reshape(-1, 3))
+        cells.append(np.arange(3 * len(tri)).reshape(-1, 3) + n0)
+        vals.append(v[i])
+        n0 += 3 * len(tri)
     if not pts:
         return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32), np.zeros(0, np.float32)
     return (np.concatenate(pts).astype(np.float32), np.concatenate(cells).astype(np.int32),
@@ -144,8 +215,6 @@ def box_faces(mesh, val, eps=1e-6):
 # =========================================================================
 # the mesh in the 3D viewer (5.11.0)
 # =========================================================================
-# face l of a tetrahedron is the one opposite its corner l
-FACE_LOCAL = np.array([[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]], np.int64)
 FEM_MAGIC = b"FEM1"
 FEM_TRI_MAX = 2_500_000          # triangles the browser is given; above, a corner region of the RVE
 
@@ -155,24 +224,14 @@ def _partners(T):
     mesh's outer boundary, or a film whose two sides do not share vertices). A periodic mesh shares the vertices
     of opposite box faces, so its box faces have partners."""
     n = len(T)
-    F = np.sort(T[:, FACE_LOCAL].reshape(-1, 3), axis=1).astype(np.int64)
-    nv = int(T.max()) + 1 if n else 1
-    if nv < 2_000_000:
-        k = (F[:, 0] * nv + F[:, 1]) * nv + F[:, 2]
-        o = np.argsort(k, kind="stable")
-        ks = k[o]
-        same = ks[1:] == ks[:-1]
-        del k, ks
-    else:
-        o = np.lexsort((F[:, 2], F[:, 1], F[:, 0]))
-        ks = F[o]
-        same = np.all(ks[1:] == ks[:-1], axis=1)
-        del ks
-    del F
-    i = np.flatnonzero(same)
     partner = np.full(4 * n, -1, np.int64)
-    partner[o[i]] = o[i + 1]
-    partner[o[i + 1]] = o[i]
+    if not n:
+        return partner
+    nv = int(T.max()) + 1
+    F = np.empty((4 * n, 3), T.dtype)
+    start = np.zeros(nv + 1, np.int64)
+    _face_keys(np.ascontiguousarray(T), F, nv, start)
+    _match(F, start, nv, partner)
     return partner
 
 
@@ -422,10 +481,40 @@ def tet_volumes(mesh, chunk=400_000):
 def weighted_percentiles(v, w, qs):
     """Percentiles of v weighted by w (a field's range over the volume, not over the element count: the small
     elements at a contact are many and carry the extremes)."""
-    o = np.argsort(v)
-    cw = np.cumsum(w[o])
-    cw /= cw[-1] if cw[-1] > 0 else 1.0
-    return [float(v[o][min(len(o) - 1, int(np.searchsorted(cw, q / 100.0)))]) for q in qs]
+    v, w = np.ascontiguousarray(v, float), np.ascontiguousarray(w, float)
+    if len(v) < 100_000 or not np.isfinite(v).all() or not v.max() > v.min():
+        o = np.argsort(v)
+        cw = np.cumsum(w[o])
+        cw /= cw[-1] if cw[-1] > 0 else 1.0
+        return [float(v[o][min(len(o) - 1, int(np.searchsorted(cw, q / 100.0)))]) for q in qs]
+    # (5.18.0) without sorting them all: the weight in 4,096 bins, then the bin the percentile lies in the same way,
+    # until few enough values are left to sort
+    n = 4096
+
+    def bins(v, w):
+        lo, hi = float(v.min()), float(v.max())
+        H = np.zeros((64, n))
+        _bins(v, w, lo, hi, n, H)
+        return lo, n / (hi - lo), np.concatenate([[0.0], np.cumsum(H.sum(axis=0))])
+
+    first = bins(v, w)
+    tot = first[2][-1] if first[2][-1] > 0 else 1.0
+    out = []
+    for q in qs:
+        x, y, (lo, s, C), t = v, w, first, q / 100.0 * tot
+        while True:
+            k = int(min(np.searchsorted(C[1:], t), n - 1))
+            i = np.flatnonzero(np.minimum(((x - lo) * s).astype(np.int64), n - 1) == k)
+            if not len(i):                                 # round-off at the top end
+                out.append(float(x.max()))
+                break
+            x, y, t = x[i], y[i], t - C[k]
+            if len(x) < 100_000 or not x.max() > x.min():
+                o = np.argsort(x)
+                out.append(float(x[o][min(len(o) - 1, int(np.searchsorted(np.cumsum(y[o]), t)))]))
+                break
+            lo, s, C = bins(x, y)
+    return out
 
 
 def write_fem(path, P):

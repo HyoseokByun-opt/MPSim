@@ -194,61 +194,114 @@ def _ccg_direction(p, z, shift, beta):
                 p[i0, i1, i2] = (z[i0, i1, i2] - shift) + beta * p[i0, i1, i2]
 
 
+@njit(parallel=True, cache=True)
+def _csingle(r, z):
+    for i in prange(r.shape[0]):
+        for j in range(r.shape[1]):
+            for k in range(r.shape[2]):
+                z[i, j, k] = np.complex64(r[i, j, k])
+
+
+@njit(parallel=True, cache=True)
+def _cscale(R, l0, l1, l2, s):
+    """R over k0 times the eigenvalues of the Laplacian (s = 1 / k0); a mode of eigenvalue zero is dropped."""
+    n0, n1, n2 = R.shape
+    for i in prange(n0):
+        for j in range(n1):
+            a = l0[i] + l1[j]
+            for k in range(n2):
+                d = a + l2[k]
+                R[i, j, k] = np.complex64(R[i, j, k] * (s / d)) if d > 0.0 else np.complex64(0.0)
+
+
+@njit(parallel=True, cache=True)
+def _form_rows(u, kx, ky, kz, d, out):
+    """Per slab the sum over its + faces of k (du + the unit field along d)^2 (d = -1: none)."""
+    n0, n1, n2 = u.shape
+    for i in prange(n0):
+        ip = i + 1 if i + 1 < n0 else 0
+        s = 0j
+        for j in range(n1):
+            jp = j + 1 if j + 1 < n1 else 0
+            l = 0j
+            for k in range(n2):
+                kp = k + 1 if k + 1 < n2 else 0
+                c = u[i, j, k]
+                gx = u[ip, j, k] - c + (1.0 if d == 0 else 0.0)
+                gy = u[i, jp, k] - c + (1.0 if d == 1 else 0.0)
+                gz = u[i, j, kp] - c + (1.0 if d == 2 else 0.0)
+                l += kx[i, j, k] * gx * gx + ky[i, j, k] * gy * gy + kz[i, j, k] * gz * gz
+            s += l
+        out[i] = s
+
+
+def _form(u, kf, d):
+    """The bilinear form of the field, sum of k (du + e_d)^2 over the faces. The problem is complex symmetric, and at
+    its solution this form is stationary: read from it the effective admittivity is off by the square of the field's
+    error, where the mean flux is off by the error itself (as the energy of the real solves, fvcg.py)."""
+    out = np.empty(u.shape[0], np.complex128)
+    _form_rows(u, kf[0], kf[1], kf[2], d, out)
+    return complex(out.sum())
+
+
 class _Precond:
     """(k0 L)^-1 with L the 7-point Laplacian on the grid's own boundaries:
     periodic -> FFT, insulated -> cosine transform, fixed potential half a cell
-    beyond the last cell -> sine transform, one choice per axis."""
+    beyond the last cell -> sine transform, one choice per axis. In single precision (5.18.0; the residual and the
+    solution stay in double), the periodic axes in one transform and the division threaded."""
 
     def __init__(self, shape, k0, kinds, workers):
         self.shape, self.k0, self.kinds, self.w = shape, complex(k0), kinds, workers
-        lam = 0.0
-        for ax, (n, kind) in enumerate(zip(shape, kinds)):
-            if kind == "periodic":
-                l = 4.0 * np.sin(np.pi * np.arange(n) / n) ** 2
-            elif kind == "neumann":
-                l = 4.0 * np.sin(np.pi * np.arange(n) / (2.0 * n)) ** 2
-            else:
-                l = 4.0 * np.sin(np.pi * (np.arange(n) + 1) / (2.0 * n)) ** 2
-            sh = [1, 1, 1]
-            sh[ax] = n
-            lam = lam + l.reshape(sh)
-        lam = np.broadcast_to(lam, shape).copy()
+        self.l = []
+        for n, kind in zip(shape, kinds):
+            m, d = ((np.arange(n), 1.0) if kind == "periodic" else (np.arange(n), 2.0) if kind == "neumann"
+                    else (np.arange(n) + 1, 2.0))
+            self.l.append(4.0 * np.sin(np.pi * m / (d * n)) ** 2)
+        self.per = tuple(ax for ax, k in enumerate(kinds) if k == "periodic")
         self.singular = all(k != "dirichlet" for k in kinds)
-        if self.singular:
-            lam[0, 0, 0] = 1.0
-        inv = 1.0 / lam
-        if self.singular:
-            inv[0, 0, 0] = 0.0
-        self.inv = inv
-
-    def _fwd(self, a):
-        for ax, kind in enumerate(self.kinds):
-            if kind == "periodic":
-                a = sfft.fft(a, axis=ax, workers=self.w if self.w is not None else _threads())
-            elif kind == "neumann":
-                a = sfft.dct(a, type=2, axis=ax, norm="ortho", workers=self.w if self.w is not None else _threads())
-            else:
-                a = sfft.dst(a, type=2, axis=ax, norm="ortho", workers=self.w if self.w is not None else _threads())
-        return a
-
-    def _inv(self, a):
-        for ax, kind in reversed(list(enumerate(self.kinds))):
-            if kind == "periodic":
-                a = sfft.ifft(a, axis=ax, workers=self.w if self.w is not None else _threads())
-            elif kind == "neumann":
-                a = sfft.idct(a, type=2, axis=ax, norm="ortho", workers=self.w if self.w is not None else _threads())
-            else:
-                a = sfft.idst(a, type=2, axis=ax, norm="ortho", workers=self.w if self.w is not None else _threads())
-        return a
 
     def __call__(self, r):
         # the real transforms act on the real and imaginary parts alike
-        return self._inv(self._fwd(r) * self.inv) / self.k0
+        w = self.w if self.w is not None else _threads()
+        a = np.empty(r.shape, np.complex64)
+        _csingle(r, a)
+        for ax, kind in enumerate(self.kinds):
+            if kind != "periodic":
+                a = (sfft.dct if kind == "neumann" else sfft.dst)(a, type=2, axis=ax, norm="ortho", workers=w,
+                                                                  overwrite_x=True)
+        if self.per:
+            a = sfft.fftn(a, axes=self.per, workers=w, overwrite_x=True)
+        _cscale(a, self.l[0], self.l[1], self.l[2], 1.0 / self.k0)
+        if self.per:
+            a = sfft.ifftn(a, axes=self.per, workers=w, overwrite_x=True)
+        for ax, kind in reversed(list(enumerate(self.kinds))):
+            if kind != "periodic":
+                a = (sfft.idct if kind == "neumann" else sfft.idst)(a, type=2, axis=ax, norm="ortho", workers=w,
+                                                                    overwrite_x=True)
+        return a
 
 
 def _threads():
     from .conduction import _threads as t
     return t()
+
+
+def reference(labels, kappa, vx=None):
+    """(scale, the values of every label along x, y, z over it (3, labels), the reference value of the preconditioner over
+    it: the volume-weighted geometric mean of the regions) of a solve - O(1) numbers."""
+    if vx is not None:
+        vxa = np.asarray(vx, dtype=np.complex128)
+    else:
+        kap = np.asarray(kappa, dtype=np.complex128)
+        vxa = np.stack([kap, kap, kap])
+    if np.any(np.abs(vxa) == 0):
+        raise ValueError("an admittivity of zero")
+    scale = complex(np.exp(np.mean(np.log(vxa if vx is not None else kap))))
+    vxs = vxa / scale
+    v = np.exp(np.mean(np.log(vxs), axis=0)) if vx is not None else vxs[0]
+    from .. import voxops as VX
+    frac = VX.counts(np.asarray(labels), len(v)) / np.asarray(labels).size
+    return scale, vxs, complex(np.exp(np.sum(frac * np.log(v))))
 
 
 def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, should_stop=None, workers=None,
@@ -283,20 +336,8 @@ def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, shou
     if bc == "plates":
         bc = "plates_x"
     labels = np.ascontiguousarray(labels, dtype=np.uint8)
-    if vx is not None:
-        vxa = np.asarray(vx, dtype=np.complex128)
-        if np.any(np.abs(vxa) == 0):
-            raise ValueError("an admittivity of zero")
-        scale = complex(np.exp(np.mean(np.log(vxa))))
-        vxs = vxa / scale
-        v = np.exp(np.mean(np.log(vxs), axis=0))           # per label, for the preconditioner
-    else:
-        kap = np.asarray(kappa, dtype=np.complex128)
-        if np.any(np.abs(kap) == 0):
-            raise ValueError("an admittivity of zero")
-        scale = complex(np.exp(np.mean(np.log(kap))))      # O(1) numbers
-        v = kap / scale
-        vxs = np.stack([v, v, v])
+    scale, vxs, k0 = reference(labels, kappa, vx)
+    v = np.ascontiguousarray(vxs[0])                       # every axis the same when vx is None
     shape = labels.shape
     kf = [np.empty(shape, np.complex128) for _ in range(3)]
     use_c = cmask is not None and rcpair is not None
@@ -362,21 +403,19 @@ def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, shou
                 _apply_c(x, kf[0], kf[1], kf[2], out)
                 links_apply(L, x, out)
         centred = True
-    # reference admittivity: volume-weighted geometric mean of the regions
-    frac = np.bincount(labels.ravel(), minlength=len(v)) / labels.size
-    k0 = complex(np.exp(np.sum(frac * np.log(v))))
     M = _Precond(shape, k0, kinds, workers)
 
     u = np.zeros(shape, np.complex128)
     r = b.copy()
-    z = M(r)
-    if M.singular:
-        z -= z.mean()
-    p = z.copy()
-    Ap = np.empty(shape, np.complex128)
-    rho = complex(np.sum(r * z))
-    bnorm = float(np.linalg.norm(b)) or 1.0
     ncell = float(labels.size)
+    z = M(r)
+    s_z, s_rz, s_r = _csums3(z, r)
+    m_z = s_z / ncell if M.singular else 0j
+    p = np.zeros(shape, np.complex128)
+    _ccg_direction(p, z, m_z, 0j)
+    Ap = np.empty(shape, np.complex128)
+    rho = s_rz - m_z * s_r
+    bnorm = float(np.linalg.norm(b)) or 1.0
     it, res, converged = 0, 1.0, False
     for it in range(1, maxiter + 1):
         A(p, Ap)
@@ -404,7 +443,8 @@ def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, shou
     if bc == "plates_x":
         # current through the x = 0 plate per cell, over the face, for a unit
         # potential drop across n0 cells: kappa_eff = I / (A * 1 / L)
-        cur = np.sum(gb * (1.0 - u[0, :, :]))
+        # (5.18.0) by the stationary form of the field: the faces' and the plates' half cells
+        cur = _form(u, kf, -1) + np.sum(gb * (1.0 - u[0, :, :]) ** 2) + np.sum(gt * u[-1, :, :] ** 2)
         kx = complex(cur / (shape[1] * shape[2]) * n0)
         col = np.array([kx, 0.0, 0.0], np.complex128) * scale
     else:
@@ -414,10 +454,14 @@ def solve(labels, kappa, direction, bc="periodic", tol=1e-7, maxiter=20000, shou
             if ax == direction:
                 g = g + 1.0
             col[ax] = np.mean(kf[ax] * g)
+        form = _form(u, kf, direction)
         if L is not None:
             li, lj, ld, lg = L
             uf = u.reshape(-1)
-            col += ((lg * (uf[lj] - uf[li] + ld[:, direction])) @ ld) / ncell
+            dphi = uf[lj] - uf[li] + ld[:, direction]
+            col += ((lg * dphi) @ ld) / ncell
+            form += complex(np.sum(lg * dphi * dphi))
+        col[direction] = form / ncell                  # the stationary form (5.18.0, _form)
         col = col * scale
     return {"kappa": complex(col[direction]), "column": col, "iterations": it, "residual": res,
             "converged": converged, "seconds": time.time() - t0}
@@ -515,7 +559,30 @@ def spectrum(labels, table, freqs, directions=(0, 1), bc="periodic", tol=1e-7, s
     (pipeline.emi_inputs) or None, the labels as drawn."""
     out, recs = [], []
     cache = {}
-    pre = pre or {}
+    pre = dict(pre or {})
+    from . import cv_gpu as CG
+    if not pre and CG.wanted(np.asarray(labels).size, bc):
+        # the whole sweep in one run on the GPU (5.18.0)
+        cases = []
+        X = None
+        for i, f in enumerate(freqs):
+            X = inputs(f) if inputs is not None else None
+            for d in directions:
+                if X is None:
+                    cases.append({"i": i, "d": d, "kap": cap_contrast(labels, admittivity(table, f), d, cache=cache)[0]})
+                else:
+                    C = cap_contrast_x(X["labels"], X, d, cache=cache)[0]
+                    cases.append({"i": i, "d": d, "vx": C["vx"], "rcpair": X["rcpair"], "links": C["links"]})
+        try:
+            got = CG.batch(labels if X is None else X["labels"], cases, None if X is None else X["cmask"], bc == "film", tol,
+                           should_stop=should_stop, log=log)
+            pre = {(c["i"], c["d"]): r for c, r in zip(cases, got)}
+        except InterruptedError:
+            raise
+        except Exception as e:                                          # noqa: BLE001
+            if log:
+                log(f"    EMI: the sweep runs on the CPU, not on the GPU ({e})")
+        cache = {}
     for i, f in enumerate(freqs):
         vals, pols, its = [], [], []
         X = inputs(f) if inputs is not None else None

@@ -41,7 +41,7 @@ import time
 
 import numpy as np
 
-from . import conduction as CD
+from . import fv as FV
 
 T_SIGMA_REF = 20.0           # C, the temperature the library's conductivities refer to
 T_RUNAWAY = 1000.0           # C
@@ -127,7 +127,7 @@ def lumped(steps, Rth, control):
 
 
 def run(labels, table, h_um, opts, sig_vals, k_vals, rpair=None, cmask=None, rcpair=None, log=None,
-        progress=None, should_stop=None, keep_fields=True, callback=None, thermal=None, elec=None):
+        progress=None, should_stop=None, keep_fields=True, callback=None, thermal=None, elec=None, fv_mode="auto"):
     """sig_vals: electrical conductivity per label (S/m, with the insulating
     phases raised to the solver's contrast limit); k_vals, rpair, cmask,
     rcpair: the thermal analysis's conduction inputs. opts: control
@@ -140,7 +140,8 @@ def run(labels, table, h_um, opts, sig_vals, k_vals, rpair=None, cmask=None, rcp
     z after the contrast policy, "lat" (the material of every label, for its
     TCR), "rcpair", "cmask", "edges", "at" (fac per material -> the same
     inputs with every sigma divided by its fac)} - or None: the labels as
-    drawn."""
+    drawn. fv_mode: options.fv_solver - the film's solves run on the GPU where
+    its worker has passed the film check (5.18.0, solvers/fv.solve_film)."""
     log = log or (lambda *a: None)
     progress = progress or (lambda *a: None)
     t0 = time.time()
@@ -171,13 +172,15 @@ def run(labels, table, h_um, opts, sig_vals, k_vals, rpair=None, cmask=None, rcp
                 raise InterruptedError
             cbe = (lambda i_, r_: callback(f"Joule step {si + 1}: electric potential", i_, r_, 1e-9)) if callback else None
             cbt = (lambda i_, r_: callback(f"Joule step {si + 1}: temperature", i_, r_, 1e-9)) if callback else None
-            # each pass starts from the last one's fields (warm start)
+            # each pass starts from the last one's fields (warm start); where the first pass runs is logged
             LT = None
+            lg = log if (si == 0 and it == 1) else None
             if elec is None:
                 fac = 1.0 + tcr[labels] * (T - T_SIGMA_REF)
                 sv = sig[labels] / np.maximum(fac, 0.05)
-                e = CD.solve_film_z(labels, sig, kvox=sv, h_m=h, t_bottom=1.0, t_top=0.0, tol=1e-9, keep_faces=True,
-                                    callback=cbe, should_stop=should_stop, x0=u_prev)
+                e = FV.solve_film(labels, sig, mode=fv_mode, log=lg, name="Joule heating, electric potential",
+                                  kvox=sv, h_m=h, t_bottom=1.0, t_top=0.0, tol=1e-9, keep_faces=True,
+                                  callback=cbe, should_stop=should_stop, x0=u_prev)
             else:
                 le = elec["labels"]
                 mat = np.asarray(elec["lat"])[le]                    # the material of every voxel
@@ -196,9 +199,10 @@ def run(labels, table, h_um, opts, sig_vals, k_vals, rpair=None, cmask=None, rcp
                 if E_ is not None and len(E_["i"]):
                     rf = rel.reshape(-1)
                     LT = dict(E_, g=np.asarray(E_["g"], float) * 0.5 * (rf[E_["i"]] + rf[E_["j"]]))
-                e = CD.solve_film_z(le, np.asarray(X["vx"][2], float), kvox=sv, h_m=h, t_bottom=1.0, t_top=0.0,
-                                    tol=1e-9, keep_faces=True, callback=cbe, should_stop=should_stop, x0=u_prev,
-                                    cmask=X.get("cmask"), rcpair=X.get("rcpair"), links=LT)
+                e = FV.solve_film(le, np.asarray(X["vx"][2], float), mode=fv_mode, log=lg,
+                                  name="Joule heating, electric potential", kvox=sv, h_m=h, t_bottom=1.0, t_top=0.0,
+                                  tol=1e-9, keep_faces=True, callback=cbe, should_stop=should_stop, x0=u_prev,
+                                  cmask=X.get("cmask"), rcpair=X.get("rcpair"), links=LT)
             u_prev = e["u"]
             J1 = float(e["q_top"])                                    # A/m^2 per volt
             V = val / J1 if control == "current" else val
@@ -207,9 +211,11 @@ def run(labels, table, h_um, opts, sig_vals, k_vals, rpair=None, cmask=None, rcp
             P_area = float(qv.sum()) * h ** 3 / (nx * ny * h * h)     # W/m^2
             Tsink = Tamb + Rth * P_area
             tin = thermal or {"labels": labels, "vals": k_vals, "rpair": rpair, "rcpair": rcpair, "axes": None}
-            th = CD.solve_film_z(tin["labels"], np.asarray(tin["vals"], float), rpair=tin["rpair"], cmask=cmask,
-                                 rcpair=tin["rcpair"], label_axes=tin.get("axes") or None, source=qv, h_m=h, t_bottom=Tsink, t_top=Tsink, tol=1e-9, callback=cbt,
-                                 should_stop=should_stop, x0=th_prev, links=tin.get("edges"))
+            th = FV.solve_film(tin["labels"], np.asarray(tin["vals"], float), mode=fv_mode, log=lg,
+                               name="Joule heating, temperature", rpair=tin["rpair"], cmask=cmask,
+                               rcpair=tin["rcpair"], label_axes=tin.get("axes") or None, source=qv, h_m=h,
+                               t_bottom=Tsink, t_top=Tsink, tol=1e-9, callback=cbt,
+                               should_stop=should_stop, x0=th_prev, links=tin.get("edges"))
             Tn = th["u"]
             th_prev = Tn
             q_out = float(th["q_bottom"]) + float(th["q_top"])                 # W/m^2 leaving through the faces

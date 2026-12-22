@@ -26,6 +26,15 @@ uses a worker for them only when that number is right and its check with 120 lin
 cell, in the same number of iterations, and to 1e-14 on filler RVEs with 64-764 links; leaving the links out of the
 reference moves it by 6.7 %, so the check finds a worker without them.
 
+## The frequency sweep of the EMI shielding (`problem = cv`, 5.18.0)
+
+`CvCg.cpp` solves the same finite volume with a complex value per label, σ + jωε, for many cases on one structure in one
+run: every frequency and in-plane direction of a sweep. The iterations are conjugate orthogonal conjugate gradients with
+the Fourier preconditioner of `app/mpsim/solvers/complex_cond.py` - periodic, or a film with insulated faces (a cosine
+transform by the mirrored box) - and carry the contact faces, resin films and links of the voxel solves. About 76 bytes of
+device memory per voxel. The CPU build with the FFT gives the built-in solver's admittivities to 1e-11 on twelve cases;
+MPSim checks two of them before the first use (`cv_gpu.self_check`).
+
 ## Discretisation of the adaptive grid (`problem = conduction`)
 
 The worker reads MPSim's voxel model: the label of every voxel, the contact faces between particles, the

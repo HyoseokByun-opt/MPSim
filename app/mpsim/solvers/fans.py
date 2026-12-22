@@ -198,10 +198,11 @@ def _strain(u, lab, Bbar, eps):
 FANS_WORKER_MIN = 40 ** 3
 
 
-def _fans_worker(nvox, want):
+def _fans_worker(nvox, want, films=False):
     """amr_fv when this structure's FANS runs on the AMReX worker, else None. want: None (Auto: the GPU worker after
-    its FANS check, for a grid of FANS_WORKER_MIN voxels or more), True (the worker on any device: the self-test and
-    the GPU check), False (here). MPSIM_FANS_GPU=off keeps it here; MPSIM_FANS_WORKER=1 sends it to any worker."""
+    its FANS check - and with films its film check, 5.18.0 - for a grid of FANS_WORKER_MIN voxels or more), True (the
+    worker on any device: the self-test and the GPU check), False (here). MPSIM_FANS_GPU=off keeps it here;
+    MPSIM_FANS_WORKER=1 sends it to any worker."""
     if want is False:
         return None
     try:
@@ -213,6 +214,8 @@ def _fans_worker(nvox, want):
     if os.environ.get("MPSIM_FANS_GPU", "auto").strip().lower() == "off" or nvox < FANS_WORKER_MIN:
         return None
     try:
+        if films:
+            return AF if AF.fans_films_on_gpu()[0] else None
         return AF if AF.fans_on_gpu() else None
     except Exception:                                                   # noqa: BLE001
         return None
@@ -231,8 +234,8 @@ class FANS:
         B-bar elements (see element). worker: None (Auto), True or False - the
         solves on the AMReX worker on the GPU (_fans_worker). films: the resin
         films between touching particles (elfilm.Films, 5.17.3) - the elements
-        that carry one take a laminate of their own; those solves run on the
-        CPU (the GPU worker has no such elements)."""
+        that carry one take a laminate of their own; on the GPU too since
+        5.18.0 (the worker's film elements, checked once against these)."""
         if lam_mu is not None:
             lam, mu = (np.asarray(a, float).copy() for a in lam_mu)
             E = mu * (3 * lam + 2 * mu) / (lam + mu)
@@ -265,7 +268,8 @@ class FANS:
         self.modes = FC.lame_modes(lam, mu, self.bbar)                  # the materials of fanscg.py's operator
         # reference medium: geometric means of the shear and bulk moduli of
         # the phases present (the contrast to either end is then balanced)
-        present = np.unique(self.lab)
+        from .. import voxops as VX
+        present = np.flatnonzero(VX.counts(self.lab, len(E)))
         # one material (or several alike): no load has a fluctuation, so solve() answers without iterating
         self.uniform = all(np.array_equal(self.C[m], self.C[present[0]]) and self.alpha[m] == self.alpha[present[0]]
                            for m in present[1:])
@@ -282,7 +286,7 @@ class FANS:
         if self.films is not None:
             self.films.bbar = self.bbar
             self.uniform = False
-        self.worker = _fans_worker(self.lab.size, worker) if self.films is None else None
+        self.worker = _fans_worker(self.lab.size, worker, self.films is not None)
         self.device = "cpu"
         self.worker_note = ""
 
@@ -291,12 +295,14 @@ class FANS:
         n = self.lab.size
         try:
             from . import amr_fv as AF
+            fm = self.films
             if self.worker is not None:
-                return (f"on the GPU ({AF.gpu_name()}): {n:,} voxels, about {n * AF.FANS_BYTES_PER_VOXEL / 1e9:.1f} GB of "
-                        "its memory")
+                gb = (n * AF.FANS_BYTES_PER_VOXEL + (fm.n * AF.FILM_BYTES if fm is not None else 0)) / 1e9
+                return (f"on the GPU ({AF.gpu_name()}): {n:,} voxels, about {gb:.1f} GB of its memory"
+                        + (f", {fm.n:,} elements with a resin film ({100.0 * fm.n / n:.1f} %)" if fm is not None else ""))
             why = AF.fans_gpu_note() if n >= FANS_WORKER_MIN else ""
-            if self.films is not None and n >= FANS_WORKER_MIN and AF.fans_on_gpu():
-                why = "its solver has no film elements"
+            if fm is not None and n >= FANS_WORKER_MIN and AF.fans_on_gpu():
+                why = AF.fans_films_on_gpu()[1]
         except Exception:                                               # noqa: BLE001
             why = ""
         nt = self.workers if self.workers and self.workers > 0 else numba.get_num_threads()

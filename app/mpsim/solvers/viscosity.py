@@ -79,15 +79,18 @@ def phase_viscosities(table, mu_resin=1.0):
 
 
 def effective_viscosity(labels, mu, tol=1e-6, maxiter=20000, progress=None, should_stop=None, workers=-1,
-                        keep_field=True, extension=True):
+                        keep_field=True, extension=True, log=None):
     """Relative viscosity of the suspension (mu given per label, the resin
     1). Returns shear viscosities in the yz, xz, xy planes, the extensional
     viscosity over 3 (= the shear viscosity of an isotropic fluid), their
     isotropic mean, the local shear-rate magnification field of the xy shear
-    and the solver record."""
+    and the solver record. log: a line that says where it is solved (the GPU
+    worker or the CPU cores, with the memory)."""
     mu = np.asarray(mu, float)
     lam = np.full_like(mu, PENALTY * float(mu.max()))
     sol = FA.FANS(labels, None, None, None, workers=workers, lam_mu=(lam, mu), bbar=True)
+    if log is not None:
+        log(f"    resin flow, FANS {sol.where()}")
     out = {"shear": {}, "stats": {}}
     field = None
     for k, plane in ((3, "yz"), (4, "xz"), (5, "xy")):

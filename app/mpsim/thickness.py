@@ -157,6 +157,12 @@ def radii(mask, n=N_SIZES):
     mask = np.ascontiguousarray(mask, bool)
     if not mask.any():
         return np.zeros(mask.shape, np.float32)
+    from . import gpu_morph as GM
+    if GM.wanted(mask.size):
+        # (5.18.0) the same steps on the GPU, the same radii bit for bit (gpu_morph.py); None: it could not run there
+        r = GM.radii(mask, n)
+        if r is not None:
+            return r
     D2, top = distance2(mask)
     near = np.empty(mask.shape, np.int32)
     code = np.zeros(mask.shape, np.uint8)

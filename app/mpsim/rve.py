@@ -553,7 +553,8 @@ def plan(phases, rve=None, props=None, limits=None):
                                       "(Generated structure).")})
 
     mem = memory_estimate(N, props, nz=Nz, elastic=rve.get("elastic_method", "tet"),
-                          thermal=rve.get("thermal_method", "tet"), cond=rve.get("cond_method", "tet"))
+                          thermal=rve.get("thermal_method", "tet"), cond=rve.get("cond_method", "tet"),
+                          film=bool(rve.get("film")), turned=bool(rve.get("turned_k")))
     # Once the ceilings are raised or switched off, the grid is no longer what
     # stops a run - memory is. So it is reported in the same place and with the
     # actual number, which leaves the decision with whoever knows the machine
@@ -605,7 +606,7 @@ def image_plan(rve, props, q):
     # an image has no particle shapes: its conduction stays on the voxels (a particle list is meshed)
     mem = memory_estimate(1, props, nz=n, elastic=rve.get("elastic_method", "tet"),
                           thermal=rve.get("thermal_method", "tet") if im.get("kind") == "particles" else "fv",
-                          cond=rve.get("cond_method", "tet"))
+                          cond=rve.get("cond_method", "tet"), film=bool(rve.get("film")), turned=bool(rve.get("turned_k")))
     if props & {"grains", "viscosity"} and im.get("kind") != "particles":
         # its particles separated (grains.separate): about 100 bytes per voxel of the image at the peak, measured
         mem["particle separation (image)"] = n * 100 / 1e9
@@ -676,12 +677,23 @@ def elastic_bytes(method="fans"):
 
 
 FV_BYTES = 40                # the periodic finite volume per voxel (solvers/fvcg.py)
+# with turned anisotropic particles (solvers/fvturn.py), and a film along and through its thickness (conduction.py's
+# arrays): the peak above the start of one solve, 2026-12-22 on 200^3 and 200 x 200 x 150 voxels: 65, 135 and 219
+FV_TURNED_BYTES, FV_FILM_BYTES, FV_FILM_Z_BYTES = 70, 140, 220
 
 
-def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv"):
+def fv_bytes(film=False, turned=False, direction=None):
+    """Peak bytes per voxel of one finite-volume solve (direction None: the most of the three)."""
+    if film:
+        return FV_FILM_BYTES if direction in (0, 1, "x", "y") else FV_FILM_Z_BYTES
+    return FV_TURNED_BYTES if turned else FV_BYTES
+
+
+def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv", film=False, turned=False):
     """Rough peak memory per solver, GB. From the array counts of each
     solver, not from a probe run. nz: a film's voxels in z (N otherwise).
-    elastic, thermal, cond: the elasticity, thermal-conductivity and other conduction methods (options)."""
+    elastic, thermal, cond: the elasticity, thermal-conductivity and other conduction methods (options). film: a film
+    between walls; turned: particles whose conductivity turns with them."""
     n = N * N * (N if nz is None else nz)
     out = {"structure": n * (4 + 1 + 8) / 1e9}
     # the multi-core FE path adds its DOF incidence tables: ~80 bytes per
@@ -691,7 +703,7 @@ def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv")
     cond_props = props & {"thermal", "electrical", "dielectric", "magnetic", "emi"}
     if cond_props:
         fe = (thermal == "fe" and "thermal" in props) or (cond == "fe" and cond_props - {"thermal", "emi"})
-        out["conduction"] = n * (230 if fe else FV_BYTES) / 1e9
+        out["conduction"] = n * (230 if fe else fv_bytes(film, turned and "thermal" in props)) / 1e9
     if "emi" in props:
         out["EMI (complex finite volume)"] = n * 250 / 1e9
     if ("thermal" in props and thermal == "tet") or (cond == "tet" and cond_props - {"thermal", "emi"}):
@@ -702,7 +714,7 @@ def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv")
             elastic, "thermo-elasticity (FANS)")
         out[lab] = n * elastic_bytes(elastic) / 1e9 + (TET_ELASTIC_BASE_GB if elastic == "tet" else 0.0)
     if props & {"permeability", "acoustics"}:
-        out["Stokes flow (PuMA FE)"] = n * 4 * 24 * 8 * 3 / 1e9
+        out["Stokes flow (PuMA FE)"] = n * 2200 / 1e9           # every voxel a pore; about 2.1 kB per pore voxel (5.18.0)
     if props & {"porosimetry", "pore_network", "morphology", "grains"}:
         out["structure analysis (PoreSpy)"] = n * 48 / 1e9
     return out

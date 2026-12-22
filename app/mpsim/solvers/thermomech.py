@@ -45,8 +45,9 @@ from __future__ import annotations
 import time
 
 import numpy as np
+from numba import njit, prange
 
-from . import conduction as CD
+from . import fv as FV
 from . import fans as FA
 
 
@@ -62,15 +63,30 @@ def thermal_strain(T, T_ref, alpha1, alpha2=None, tg=None):
     return (F(T) - F(np.asarray(T_ref, float))) * 1e-6
 
 
+@njit(parallel=True, cache=True)
+def _principal(s, out):
+    for q in prange(s.shape[1]):
+        a, b, c = float(s[0, q]), float(s[1, q]), float(s[2, q])
+        yz, xz, xy = float(s[3, q]), float(s[4, q]), float(s[5, q])
+        m = (a + b + c) / 3.0
+        o = yz * yz + xz * xz + xy * xy
+        a, b, c = a - m, b - m, c - m
+        p = np.sqrt((a * a + b * b + c * c + 2.0 * o) / 6.0)
+        if p == 0.0:
+            out[q] = m
+            continue
+        det = a * (b * c - yz * yz) - xy * (xy * c - yz * xz) + xz * (xy * yz - b * xz)
+        r = min(max(0.5 * det / (p * p * p), -1.0), 1.0)
+        out[q] = m + 2.0 * p * np.cos(np.arccos(r) / 3.0)
+
+
 def principal_max(s):
-    """Largest principal stress of a Voigt field (6, ...)."""
-    sh = s.shape[1:]
-    m = np.empty(sh + (3, 3), np.float32)
-    m[..., 0, 0], m[..., 1, 1], m[..., 2, 2] = s[0], s[1], s[2]
-    m[..., 1, 2] = m[..., 2, 1] = s[3]
-    m[..., 0, 2] = m[..., 2, 0] = s[4]
-    m[..., 0, 1] = m[..., 1, 0] = s[5]
-    return np.linalg.eigvalsh(m.reshape(-1, 3, 3))[:, 2].reshape(sh).astype(np.float32)
+    """Largest principal stress of a Voigt field (6, ...): the largest root of the characteristic polynomial (in double
+    precision, on every core; up to 5.17.4 by LAPACK in single precision on one)."""
+    s = np.ascontiguousarray(s)
+    out = np.empty(int(np.prod(s.shape[1:])), np.float32)
+    _principal(s.reshape(6, -1), out)
+    return out.reshape(s.shape[1:])
 
 
 def von_mises(s):
@@ -103,7 +119,8 @@ def laminate(Q, sT, h, z, substrate=None, support="free"):
 
 
 def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, log=None, progress=None,
-        should_stop=None, tol=1e-6, keep_fields=True, compare_uniform=True, callback=None, thermal=None, films=None):
+        should_stop=None, tol=1e-6, keep_fields=True, compare_uniform=True, callback=None, thermal=None, films=None,
+        fv_mode="auto"):
     """labels: film labels (nx, ny, nz); table: label table (props E [GPa],
     nu, alpha [ppm/K], optional tg [C], E_r [GPa], alpha2 [ppm/K]); opts:
     T_ref, T_bottom, T_top (C), support ("free", "substrate", "held"),
@@ -111,7 +128,9 @@ def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, 
     rpair, cmask, rcpair: the thermal analysis's conduction inputs. thermal:
     the heat flow's own inputs with the sub-voxel bridges (pipeline.bridged_inputs:
     labels, vals, rpair, rcpair, axes) or None. films: the resin films between
-    touching particles (elfilm.Films on these labels) or None."""
+    touching particles (elfilm.Films on these labels) or None. fv_mode:
+    options.fv_solver - the heat flow runs on the GPU where its worker has
+    passed the film check (5.18.0, solvers/fv.solve_film)."""
     log = log or (lambda *a: None)
     progress = progress or (lambda *a: None)
     t0 = time.time()
@@ -121,9 +140,10 @@ def run(labels, table, h_um, opts, k_vals, rpair=None, cmask=None, rcpair=None, 
     # 1. heat: the unit drop's field, scaled to the face temperatures
     progress("heat", 0.0)
     th = thermal or {"labels": labels, "vals": k_vals, "rpair": rpair, "rcpair": rcpair, "axes": None}
-    r = CD.solve_film_z(th["labels"], np.asarray(th["vals"], float), rpair=th["rpair"], cmask=cmask,
-                        rcpair=th["rcpair"], tol=1e-8, should_stop=should_stop, label_axes=th.get("axes") or None,
-                        links=th.get("edges"),
+    r = FV.solve_film(th["labels"], np.asarray(th["vals"], float), mode=fv_mode, log=log,
+                      name="Heat flow through the film", rpair=th["rpair"], cmask=cmask,
+                      rcpair=th["rcpair"], tol=1e-8, should_stop=should_stop, label_axes=th.get("axes") or None,
+                      links=th.get("edges"),
                         callback=(lambda it, res: callback("Heat flow through the film", it, res, 1e-8)) if callback else None)
     heat = {"iterations": int(r["iterations"]), "residual": float(r["residual"]), "converged": bool(r["converged"])}
     u = r["u"]

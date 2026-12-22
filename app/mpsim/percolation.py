@@ -23,13 +23,11 @@ from __future__ import annotations
 import time
 
 import numpy as np
-from scipy import ndimage
+
+from . import geodesic as GD
+from . import voxops as VX
 
 SOLID, ISOLATED, DEAD_END, SPANNING = 0.0, 1.0, 2.0, 3.0
-
-
-def _structure(full):
-    return np.ones((3, 3, 3), bool) if full else ndimage.generate_binary_structure(3, 1)
 
 
 def classify(mask, axis, full_connectivity=False):
@@ -38,7 +36,7 @@ def classify(mask, axis, full_connectivity=False):
     out = np.zeros(mask.shape, np.float32)
     if not mask.any():
         return out, None
-    lab, n = ndimage.label(mask, structure=_structure(full_connectivity))
+    lab, n = VX.label(mask, full_connectivity)
     if n == 0:
         return out, None
     first = np.unique(np.take(lab, 0, axis=axis))
@@ -50,31 +48,20 @@ def classify(mask, axis, full_connectivity=False):
     kind = np.zeros(n + 1, np.float32)
     for i in range(1, n + 1):
         kind[i] = SPANNING if i in span else (DEAD_END if i in touch else ISOLATED)
-    out = kind[lab]
-    spanning = np.isin(lab, list(span)) if span else None
+    out = VX.take(kind, lab)
+    spanning = VX.take(np.isin(np.arange(n + 1), list(span)), lab) if span else None
     return out, spanning
 
 
 def geodesic(spanning, axis, voxel_um):
-    """Shortest path length from the inlet face through the spanning cluster.
+    """Shortest path length from the inlet face through the spanning cluster (geodesic.distances).
 
     Returns (distance map in um with NaN outside the cluster, tortuosity).
     """
-    from skimage.graph import MCP_Geometric
-    costs = np.where(spanning, 1.0, np.inf)
-    sl = [slice(None)] * 3
-    sl[axis] = 0
-    inlet = np.zeros(spanning.shape, bool)
-    inlet[tuple(sl)] = spanning[tuple(sl)]
-    starts = np.argwhere(inlet)
-    if starts.size == 0:
+    if not np.take(spanning, 0, axis=axis).any():
         return None, None
-    mcp = MCP_Geometric(costs, fully_connected=True)
-    cum, _ = mcp.find_costs([tuple(s) for s in starts])
-    sl[axis] = spanning.shape[axis] - 1
-    outlet = np.zeros(spanning.shape, bool)
-    outlet[tuple(sl)] = spanning[tuple(sl)]
-    ends = cum[outlet]
+    cum = GD.distances(spanning, axis)
+    ends = np.take(cum, spanning.shape[axis] - 1, axis=axis)[np.take(spanning, spanning.shape[axis] - 1, axis=axis)]
     ends = ends[np.isfinite(ends)]
     if ends.size == 0:
         return None, None
@@ -89,7 +76,7 @@ def _spanning_centres(dt, r, axis):
     centres = dt >= r
     if not centres.any():
         return None, 0
-    lab, n = ndimage.label(centres, structure=np.ones((3, 3, 3), bool))
+    lab, n = VX.label(centres, True)
     if n == 0:
         return None, 0
     first = set(int(v) for v in np.unique(np.take(lab, 0, axis=axis)) if v > 0)
@@ -97,7 +84,7 @@ def _spanning_centres(dt, r, axis):
     span = sorted(first & last)
     if not span:
         return None, 0
-    return np.isin(lab, span), len(span)
+    return VX.take(np.isin(np.arange(n + 1), span), lab), len(span)
 
 
 def _shortest_path(region, axis, voxel_um):
@@ -106,24 +93,15 @@ def _shortest_path(region, axis, voxel_um):
     Returns (polyline in um, length in um, tortuosity) using a geodesic
     (Dijkstra) traversal with 26 neighbours and Euclidean step costs.
     """
-    from skimage.graph import MCP_Geometric
-    sl = [slice(None)] * 3
-    sl[axis] = 0
-    inlet = np.zeros(region.shape, bool)
-    inlet[tuple(sl)] = region[tuple(sl)]
-    starts = np.argwhere(inlet)
-    if starts.size == 0:
+    if not np.take(region, 0, axis=axis).any():
         return None, None, None
-    mcp = MCP_Geometric(np.where(region, 1.0, np.inf), fully_connected=True)
-    cum, _ = mcp.find_costs([tuple(s) for s in starts])
-    sl[axis] = region.shape[axis] - 1
-    outlet = np.zeros(region.shape, bool)
-    outlet[tuple(sl)] = region[tuple(sl)]
-    cand = np.argwhere(outlet & np.isfinite(cum))
-    if cand.size == 0:
+    cum = GD.distances(region, axis)
+    last = np.take(cum, region.shape[axis] - 1, axis=axis)
+    if not np.isfinite(last).any():
         return None, None, None
-    end = cand[np.argmin([cum[tuple(c)] for c in cand])]
-    path = np.asarray(mcp.traceback(tuple(end)), float)
+    end = [int(v) for v in np.unravel_index(int(np.argmin(last)), last.shape)]
+    end.insert(axis, region.shape[axis] - 1)
+    path = GD.path_to(cum, end).astype(float)
     length = float(cum[tuple(end)]) * voxel_um
     straight = (region.shape[axis] - 1) * voxel_um
     poly = [[float((p[0] + 0.5) * voxel_um), float((p[1] + 0.5) * voxel_um), float((p[2] + 0.5) * voxel_um)]
@@ -137,7 +115,8 @@ def _max_radius(dt, axis):
     Bisection over the distinct distance-transform values; each test is one
     connected-component labelling of {dt >= r}.
     """
-    vals = np.unique(dt[dt > 0])
+    vals = np.sqrt(VX.distinct(np.rint(np.square(dt)).astype(np.int32)).astype(float))
+    vals = vals[vals > 0]
     if vals.size == 0 or _spanning_centres(dt, float(vals[0]), axis)[0] is None:
         return None
     lo, hi = 0, vals.size - 1
@@ -172,7 +151,7 @@ def sphere_paths(mask, axis, voxel_um, dt=None, levels=8, path_rows=3, max_point
     """
     mask = np.asarray(mask, bool)
     if dt is None:
-        dt = ndimage.distance_transform_edt(mask)
+        dt = VX.edt(mask)
     r_max = _max_radius(dt, axis)
     if r_max is None:
         return []
@@ -202,7 +181,7 @@ def analyse(mask, voxel_um, directions="xyz", full_connectivity=False, want_fiel
     res = {"volume_fraction": float(mask.mean()), "connectivity": 26 if full_connectivity else 6,
            "by_direction": {}}
     fields = {}
-    dt = ndimage.distance_transform_edt(mask) if want_paths and mask.any() else None
+    dt = VX.edt(mask) if want_paths and mask.any() else None
     for d in directions:
         ax = "xyz".index(d)
         cls, spanning = classify(mask, ax, full_connectivity)

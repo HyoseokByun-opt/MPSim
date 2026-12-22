@@ -4,7 +4,10 @@ core (5.17.0).
 The definition is that of NASA PuMA (compute_orientation_st with edt=True, sigma 0.7 and rho 1.4 voxels): the gradient g
 of the distance to the phase's boundary (Gaussian derivatives of width sigma), the products g_i g_j smoothed over rho,
 and in every voxel of the phase the eigenvector of the smallest eigenvalue - the direction along which the distance
-varies least: the axis of a fibre, a direction in the plane of a platelet. PuMA keeps the nine products and the vectors
+varies least: the axis of a fibre, a direction in the plane of a platelet. Where two or three eigenvalues share the
+smallest value - the middle of a particle aligned with the grid, by symmetry - the direction is not defined, and an
+eigenvector routine returns any of them: n n is then the mean over them (5.18.0; TIE), so that it does not depend on
+the routine (the CPU's and the GPU's differed by up to 2e-3 on platelets aligned with the grid). PuMA keeps the nine products and the vectors
 of the whole box in double precision, some 200 bytes per voxel (55 GB at 656^3), and works on one core. The filters
 reach a few voxels, so here the box is taken in blocks with that margin, each on its own core, and only the sum of n n
 is kept. The distance and the blocks' margins are periodic, as the box is.
@@ -17,6 +20,7 @@ import numpy as np
 
 SIGMA, RHO = 0.7, 1.4
 BLOCK = 64                      # voxels along an edge of a block
+TIE = 1e-9                      # eigenvalues within this share of the largest one are equal
 
 
 def _reach(s):
@@ -30,6 +34,12 @@ def structure_tensor_axes(mask, sigma=SIGMA, rho=RHO, workers=None, block=BLOCK)
     mask = np.ascontiguousarray(mask, bool)
     if not mask.any() or mask.all():
         return np.zeros((3, 3)), 0
+    from . import gpu_morph as GM
+    if GM.wanted(mask.size):
+        # (5.18.0) on the GPU: the same filters, the eigenvectors by Jacobi rotations in double precision
+        r = GM.structure_tensor_axes(mask, sigma, rho)
+        if r is not None:
+            return r
     D2, _ = distance2(mask)
     if workers is None:
         import numba
@@ -51,8 +61,16 @@ def structure_tensor_axes(mask, sigma=SIGMA, rho=RHO, workers=None, block=BLOCK)
         for a in range(3):
             for b in range(a, 3):
                 S[:, a, b] = S[:, b, a] = gaussian_filter(g[a] * g[b], rho, mode="nearest")[inner][core]
-        v = np.linalg.eigh(S)[1][:, :, 0]
-        return v.T @ v, n
+        w, V = np.linalg.eigh(S)
+        # the eigenvectors that share the smallest eigenvalue
+        eq = w <= w[:, :1] + TIE * np.maximum(w[:, 2:], 0.0)
+        one_ = ~eq[:, 1]
+        v = V[one_, :, 0]
+        s = v.T @ v
+        if not one_.all():
+            Vt, et = V[~one_], eq[~one_]
+            s += np.einsum("nik,nk,njk->ij", Vt, et / et.sum(axis=1, keepdims=True), Vt)
+        return s, n
 
     starts = [(i, j, k) for i in range(0, mask.shape[0], block) for j in range(0, mask.shape[1], block)
               for k in range(0, mask.shape[2], block)]

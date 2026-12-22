@@ -28,7 +28,7 @@ Additions over the TIM solver:
 * anisotropic conductivity (v5.2): a particle's tensor in its own axes,
   turned with the particle; the diagonal on the faces (harmonic, with the
   interface resistances), the off-diagonal terms inside each particle by a
-  positive one-sided-difference form (_cross_flux), so the operator stays
+  positive one-sided-difference form (fvturn.py), so the operator stays
   symmetric positive definite;
 * a film (v4): periodic in x and y, the real thickness in z. In-plane the top
   and bottom faces are insulated (no flux through them); through the
@@ -43,9 +43,11 @@ import time
 import numpy as np
 from numba import njit, prange
 from scipy import fft as sfft
-from scipy import ndimage
+
+from .. import voxops as VX
 
 from . import fvcg as FVCG
+from . import fvturn as FVT
 from . import gpu_fv as GPU
 
 
@@ -146,119 +148,6 @@ def _faces_v(labels, kv, rpair, cmask, rcpair, use_c, axis, out):
                         c = np.int64(cmask[i, j, k] >> 3)
                     res += rcpair[a, b, c]
                 out[i, j, k] = 1.0 / res
-
-
-@njit(parallel=True, cache=True)
-def _cross_flux(u, aid, koff, direction, add, F):
-    """The off-diagonal part of an anisotropic particle's tensor, cell by cell.
-
-    The diagonal part of every tensor sits on the faces (_faces_v, harmonic,
-    with the interface resistances). The off-diagonal part k_de (d != e) acts
-    inside each particle only: a cell's gradient is taken from its one-sided
-    differences D_d+ = u(+d) - u, D_d- = u - u(-d) towards neighbours of the
-    same particle, each side weighted 1/2, and its energy
-        E_c = 1/2 sum over side choices s of (prod of weights) sum_{d != e} k_de D_d^s D_e^s
-    is added. With the diagonal of the same weighted sum this is a positive
-    form, and no face carries more of it than the face term holds, so the
-    operator stays symmetric positive definite (the CG converges) whatever
-    the tensor. A layer one cell thick in a direction has no difference
-    there: its cross terms in that direction drop out.
-    F[2d + 0/1] = dE_c / dD_d+ / dD_d- (direction: the unit gradient `add`
-    is part of the differences along it). aid: the particle's row in koff
-    (rows kxy, kxz, kyz), -1 for every other cell."""
-    n0, n1, n2 = u.shape
-    for i0 in prange(n0):
-        i = np.int64(i0)
-        ip = i + 1 if i + 1 < n0 else 0
-        im = i - 1 if i > 0 else n0 - 1
-        for j in range(n1):
-            jp = j + 1 if j + 1 < n1 else 0
-            jm = j - 1 if j > 0 else n1 - 1
-            for k in range(n2):
-                kp = k + 1 if k + 1 < n2 else 0
-                km = k - 1 if k > 0 else n2 - 1
-                p = aid[i, j, k]
-                if p < 0:
-                    for q in range(6):
-                        F[q, i, j, k] = 0.0
-                    continue
-                c = u[i, j, k]
-                # weights of the two sides of each direction and the weighted difference
-                wp0 = 0.5 if aid[ip, j, k] == p else 0.0
-                wm0 = 0.5 if aid[im, j, k] == p else 0.0
-                wp1 = 0.5 if aid[i, jp, k] == p else 0.0
-                wm1 = 0.5 if aid[i, jm, k] == p else 0.0
-                wp2 = 0.5 if aid[i, j, kp] == p else 0.0
-                wm2 = 0.5 if aid[i, j, km] == p else 0.0
-                g0 = add if direction == 0 else 0.0
-                g1 = add if direction == 1 else 0.0
-                g2 = add if direction == 2 else 0.0
-                A0 = wp0 * (u[ip, j, k] - c + g0) + wm0 * (c - u[im, j, k] + g0)
-                A1 = wp1 * (u[i, jp, k] - c + g1) + wm1 * (c - u[i, jm, k] + g1)
-                A2 = wp2 * (u[i, j, kp] - c + g2) + wm2 * (c - u[i, j, km] + g2)
-                W0 = wp0 + wm0
-                W1 = wp1 + wm1
-                W2 = wp2 + wm2
-                kxy = koff[p, 0]
-                kxz = koff[p, 1]
-                kyz = koff[p, 2]
-                s0 = kxy * A1 * W2 + kxz * A2 * W1
-                s1 = kxy * A0 * W2 + kyz * A2 * W0
-                s2 = kxz * A0 * W1 + kyz * A1 * W0
-                F[0, i, j, k] = wp0 * s0
-                F[1, i, j, k] = wm0 * s0
-                F[2, i, j, k] = wp1 * s1
-                F[3, i, j, k] = wm1 * s1
-                F[4, i, j, k] = wp2 * s2
-                F[5, i, j, k] = wm2 * s2
-
-
-@njit(parallel=True, cache=True)
-def _cross_gather(F, out, sign):
-    """out += sign * dE_cross/du: each cell's own sides and its neighbours'."""
-    n0, n1, n2 = out.shape
-    for i0 in prange(n0):
-        i = np.int64(i0)
-        ip = i + 1 if i + 1 < n0 else 0
-        im = i - 1 if i > 0 else n0 - 1
-        for j in range(n1):
-            jp = j + 1 if j + 1 < n1 else 0
-            jm = j - 1 if j > 0 else n1 - 1
-            for k in range(n2):
-                kp = k + 1 if k + 1 < n2 else 0
-                km = k - 1 if k > 0 else n2 - 1
-                g = (-F[0, i, j, k] + F[1, i, j, k] - F[2, i, j, k] + F[3, i, j, k] - F[4, i, j, k] + F[5, i, j, k]
-                     + F[0, im, j, k] - F[1, ip, j, k] + F[2, i, jm, k] - F[3, i, jp, k]
-                     + F[4, i, j, km] - F[5, i, j, kp])
-                out[i, j, k] += sign * g
-
-
-@njit(cache=True)
-def _cross_energy(u, aid, F, labels, direction, nlab):
-    """The cross terms' part of sum q g per label (as _energy counts the faces,
-    twice the energy): sum D F, the form being quadratic."""
-    n0, n1, n2 = u.shape
-    E = np.zeros(nlab)
-    for i in range(n0):
-        ip = i + 1 if i + 1 < n0 else 0
-        im = i - 1 if i > 0 else n0 - 1
-        for j in range(n1):
-            jp = j + 1 if j + 1 < n1 else 0
-            jm = j - 1 if j > 0 else n1 - 1
-            for k in range(n2):
-                if aid[i, j, k] < 0:
-                    continue
-                kp = k + 1 if k + 1 < n2 else 0
-                km = k - 1 if k > 0 else n2 - 1
-                c = u[i, j, k]
-                g0 = 1.0 if direction == 0 else 0.0
-                g1 = 1.0 if direction == 1 else 0.0
-                g2 = 1.0 if direction == 2 else 0.0
-                e = (F[0, i, j, k] * (u[ip, j, k] - c + g0) + F[1, i, j, k] * (c - u[im, j, k] + g0)
-                     + F[2, i, j, k] * (u[i, jp, k] - c + g1) + F[3, i, j, k] * (c - u[i, jm, k] + g1)
-                     + F[4, i, j, k] * (u[i, j, kp] - c + g2) + F[5, i, j, k] * (c - u[i, j, km] + g2))
-                E[labels[i, j, k]] += e
-    return E
 
 
 @njit(cache=True)
@@ -420,50 +309,60 @@ def _energy(u, kx, ky, kz, labels, vals, direction, nlab):
 # =========================================================================
 # preconditioner and CG
 # =========================================================================
+@njit(parallel=True, cache=True)
+def _single(r, z):
+    for i in prange(r.shape[0]):
+        for j in range(r.shape[1]):
+            for k in range(r.shape[2]):
+                z[i, j, k] = np.float32(r[i, j, k])
+
+
 class FFTPreconditioner:
     """Exact inverse of k0 * (-Laplacian_7pt) on a periodic grid.
 
     zbc selects the z boundary of a film: "periodic" (FFT), "neumann" -
     insulated faces, the cosine transform (DCT-II) - or "dirichlet" - faces
     at a fixed potential half a cell beyond the last cells, the sine transform
-    (DST-II); x and y stay periodic (FFT)."""
+    (DST-II); x and y stay periodic (FFT).
+
+    (5.18.0) In single precision, as the periodic cell's (fvcg.py, 5.17.0) and the GPU worker's: it steers the
+    iterations, the residual and the solution stay in double. The division by the eigenvalues between the transforms
+    was a pass of NumPy on one core and is threaded. Returns float32."""
 
     def __init__(self, shape, k0, workers=-1, zbc="periodic"):
         self.shape = shape
         self.workers = workers
         self.zbc = zbc
         n0, n1, n2 = shape
-        l0 = 4.0 * np.sin(np.pi * np.arange(n0) / n0) ** 2
+        self.s = 1.0 / float(k0)
+        self.l0 = 4.0 * np.sin(np.pi * np.arange(n0) / n0) ** 2
         if zbc == "periodic":
-            l1 = 4.0 * np.sin(np.pi * np.arange(n1) / n1) ** 2
-            l2 = 4.0 * np.sin(np.pi * np.arange(n2 // 2 + 1) / n2) ** 2
+            self.l1 = 4.0 * np.sin(np.pi * np.arange(n1) / n1) ** 2
+            self.l2 = 4.0 * np.sin(np.pi * np.arange(n2 // 2 + 1) / n2) ** 2
         else:
-            l1 = 4.0 * np.sin(np.pi * np.arange(n1 // 2 + 1) / n1) ** 2
+            self.l1 = 4.0 * np.sin(np.pi * np.arange(n1 // 2 + 1) / n1) ** 2
             m = np.arange(n2) + (1 if zbc == "dirichlet" else 0)
-            l2 = 4.0 * np.sin(np.pi * m / (2.0 * n2)) ** 2
-        lam = k0 * (l0[:, None, None] + l1[None, :, None] + l2[None, None, :])
-        singular = zbc != "dirichlet"
-        if singular:
-            lam[0, 0, 0] = 1.0
-        inv = 1.0 / lam
-        if singular:
-            inv[0, 0, 0] = 0.0
-        self.inv = inv
+            self.l2 = 4.0 * np.sin(np.pi * m / (2.0 * n2)) ** 2
 
     def __call__(self, r):
         # None: the threads of the moment (a parallel-solve worker may be given
         # more cores while it solves, when other solves have finished)
         w = self.workers if self.workers is not None else _threads()
+        z = np.empty(r.shape, np.float32)
+        _single(r, z)
         if self.zbc == "periodic":
-            R = sfft.rfftn(r, workers=w)
-            R *= self.inv
-            return sfft.irfftn(R, s=self.shape, workers=w)
+            R = sfft.rfftn(z, workers=w)
+            del z
+            FVCG._scale_spec(R, self.l0, self.l1, self.l2, self.s)
+            R = sfft.ifftn(R, axes=(0, 1), workers=w, overwrite_x=True)
+            return sfft.irfft(R, n=self.shape[2], axis=2, workers=w)
         tr, itr = (sfft.dct, sfft.idct) if self.zbc == "neumann" else (sfft.dst, sfft.idst)
-        R = tr(r, type=2, axis=2, norm="ortho", workers=w)
-        R = sfft.rfftn(R, axes=(0, 1), workers=w)
-        R *= np.transpose(self.inv, (0, 1, 2))
-        R = sfft.irfftn(R, s=self.shape[:2], axes=(0, 1), workers=w)
-        return itr(R, type=2, axis=2, norm="ortho", workers=w)
+        z = tr(z, type=2, axis=2, norm="ortho", workers=w, overwrite_x=True)
+        R = sfft.rfftn(z, axes=(0, 1), workers=w)
+        del z
+        FVCG._scale_spec(R, self.l0, self.l1, self.l2, self.s)
+        z = sfft.irfftn(R, s=self.shape[:2], axes=(0, 1), workers=w)
+        return itr(z, type=2, axis=2, norm="ortho", workers=w, overwrite_x=True)
 
 
 # ---- the vector work of the conjugate gradients, threaded ------------------
@@ -564,13 +463,17 @@ def links_prep(links, scale):
             np.ascontiguousarray(links["d"], np.float64), np.asarray(links["g"], np.float64) / scale)
 
 
+@njit(cache=True)
+def _links_add(i, j, g, p, out):
+    for q in range(i.shape[0]):
+        t = g[q] * (p[i[q]] - p[j[q]])
+        out[i[q]] += t
+        out[j[q]] -= t
+
+
 def links_apply(L, p, out):
     """out += the links' part of A p: g (p_i - p_j) at i, the opposite at j."""
-    i, j, _, g = L
-    pf, of = p.reshape(-1), out.reshape(-1)
-    t = g * (pf[i] - pf[j])
-    np.add.at(of, i, t)
-    np.add.at(of, j, -t)
+    _links_add(L[0], L[1], L[3], p.reshape(-1), out.reshape(-1))
 
 
 def links_load(L, direction, b):
@@ -616,7 +519,7 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
              the label_axes count (the particles' turned tensors do not).
     links  : links from voxel to voxel (bridges.values "edges": {"i", "j",
              "d", "g"}, g in the units of vals) - contacts of the network
-             joined across the resin; they run on the CPU.
+             joined across the resin.
     Returns a dict with the effective column, the energy split, the field and
     solver statistics.
     """
@@ -654,18 +557,18 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
         return FVCG.solve(labels, vx, direction, scale, rp, rc if use_c else None, cm if use_c else None, tol=tol,
                           maxiter=maxiter, callback=callback, should_stop=should_stop, workers=workers,
                           threads=_threads, flux_h=flux_h, links=L)
+    if not film and turned:
+        # (5.18.0) turned particles: their conductances and cross terms formed while the operator runs, 65 bytes per
+        # voxel instead of 200 (fvturn.py)
+        return FVT.solve(labels, v, aniso, direction, scale, rp, rc if use_c else None, cm if use_c else None, tol=tol,
+                         maxiter=maxiter, callback=callback, should_stop=should_stop, workers=workers, threads=_threads,
+                         flux_h=flux_h, links=L)
     kf = [np.empty(shape) for _ in range(3)]
-    aid = koff = Fx = kv = None
+    kv = None
     if aniso is not None:
         kv = aniso_axes(labels, v, aniso, scale)
         for ax in range(3):
             _faces_v(labels, kv[ax], rp, cm, rc, use_c, ax, kf[ax])
-        if aniso.get("aid") is not None and len(aniso["K"]):
-            K = np.asarray(aniso["K"], float) / scale
-            koff = np.ascontiguousarray(np.stack([K[:, 0, 1], K[:, 0, 2], K[:, 1, 2]], axis=1))
-            if np.any(koff != 0.0):
-                aid = np.ascontiguousarray(aniso["aid"], dtype=np.int32)
-                Fx = np.empty((6,) + shape)
     else:
         for ax in range(3):
             _faces(labels, v, rp, cm, rc, use_c, ax, kf[ax])
@@ -673,10 +576,6 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
         kf[2][:, :, -1] = 0.0              # the insulated film faces
     b = np.empty(shape)
     _rhs(kf[direction], direction, b)
-    if aid is not None:
-        # minus the cross terms of the unit gradient alone
-        _cross_flux(np.zeros(shape), aid, koff, direction, 1.0, Fx)
-        _cross_gather(Fx, b, -1.0)
     if L is not None:
         links_load(L, direction, b)
     b -= b.mean()
@@ -685,9 +584,9 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     fmin = min(float(k.min()) for k in fpos)
     fmax = max(float(k.max()) for k in fpos)
     k0 = math.sqrt(fmin * fmax)
-    # the conjugate gradients on an NVIDIA GPU when there is one (gpu_fv.py: the same steps with CuPy); the cross
-    # terms of turned anisotropic particles and a film's faces stay on the CPU
-    gp = None if (film or aid is not None or L is not None) else GPU.usable(shape)
+    # the conjugate gradients on an NVIDIA GPU when there is one (gpu_fv.py: the same steps with CuPy); a film's faces stay
+    # on the CPU
+    gp = None if (film or L is not None) else GPU.usable(shape)
     if gp is not None:
         snap = getattr(callback, "snapshot", None)
         u, it, res, converged, history, secs = GPU.cg_periodic(kf, b, k0, tol, maxiter, gp, callback=callback,
@@ -700,10 +599,12 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
         u = np.zeros(shape)
         r = b.copy()
         z = M(r)
-        z -= z.mean()
-        p = z.copy()
+        s_z, s_rz, s_r = _sums3(z, r)
+        m_z = s_z / z.size
+        p = np.zeros(shape)
+        _cg_direction(p, z, m_z, 0.0)
         Ap = np.empty(shape)
-        rz = float(np.vdot(r, z))
+        rz = s_rz - m_z * s_r
         bnorm = float(np.linalg.norm(b)) or 1.0
         t0 = time.time()
         it, res = 0, 0.0
@@ -714,9 +615,6 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
         if not converged:
             for it in range(1, maxiter + 1):
                 _apply(p, kf[0], kf[1], kf[2], Ap)
-                if aid is not None:
-                    _cross_flux(p, aid, koff, direction, 0.0, Fx)
-                    _cross_gather(Fx, Ap, 1.0)
                 if L is not None:
                     links_apply(L, p, Ap)
                 # the mean of Ap is taken out (the periodic problem fixes it) in
@@ -754,11 +652,6 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
     if kv is not None:
         E, e_int = _energy_v(u, kf[0], kf[1], kf[2], labels, kv[0], kv[1], kv[2], direction, nlab)
         del kv
-        if aid is not None:
-            # the cross terms' share of the mean flux and of the energy
-            _cross_flux(u, aid, koff, direction, 1.0, Fx)
-            col += np.array([float(Fx[2 * ax].sum() + Fx[2 * ax + 1].sum()) for ax in range(3)]) / u.size * scale
-            E = E + _cross_energy(u, aid, Fx, labels, direction, nlab)
     else:
         E, e_int = _energy(u, kf[0], kf[1], kf[2], labels, v, direction, nlab)
     if L is not None:
@@ -778,12 +671,13 @@ def solve_direction(labels, vals, direction, rpair=None, tol=1e-7, maxiter=20000
                 g += 1.0
             qf = kf[ax] * g
             q[..., ax] = -0.5 * (qf + np.roll(qf, 1, axis=ax)) * (scale / (n * flux_h))
-            if aid is not None:
-                q[..., ax] -= (Fx[2 * ax] + Fx[2 * ax + 1]) * (scale / (n * flux_h))
             del g, qf
     ncell = float(labels.size)
     E_total = (float(E.sum()) + e_int) / ncell            # = k_eff/scale
     energy_gap = abs(E_total - col[direction] / scale) / max(abs(col[direction] / scale), 1e-300)
+    # (5.18.0) the value along the gradient from the energy of the field, as fvcg.solve and solve_film_z: off by the
+    # square of what the flux is off by
+    col[direction] = E_total * scale
     return {
         "column": col,
         "k_eff": float(col[direction]),
@@ -818,8 +712,8 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     x and y are periodic; the bottom face is held at 1, the top face at 0
     (a plate at each face, touching every cell of the layer next to it through
     that half cell). k_zz = (heat through the film per area) x thickness, for a
-    unit drop across the film; the column also gives the x and y flux the
-    drop drives. The potential itself is solved for (no periodic split), so
+    unit drop across the film, taken from the dissipation of the solved field
+    (5.18.0, below); the column also gives the x and y flux the drop drives. The potential itself is solved for (no periodic split), so
     "u" is the full field, 1 at the bottom face and 0 at the top.
     label_axes: {label: (kx, ky, kz)} of materials anisotropic along the box
     axes (a laminate matrix such as FR-4), in the units of vals.
@@ -884,15 +778,16 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     M = FFTPreconditioner(shape, k0, workers=workers, zbc="dirichlet")
     L = links_prep(links, scale)
     # a good start: the given guess, or the constant-coefficient solution
-    u = np.array(x0, dtype=np.float64, copy=True) if x0 is not None else M(b)
+    u = np.array(x0 if x0 is not None else M(b), dtype=np.float64)
     Ap = np.empty(shape)
     _apply_film_z(u, kf[0], kf[1], kf[2], gb, gt, Ap)
     if L is not None:
         links_apply(L, u, Ap)
     r = b - Ap
     z = M(r)
-    p = z.copy()
-    rz = float(np.vdot(r, z))
+    p = np.zeros(shape)
+    _cg_direction(p, z, 0.0, 0.0)
+    rz = _sums3(r, z)[1]
     bnorm = float(np.linalg.norm(b)) or 1.0
     t0 = time.time()
     it, res = 0, float(np.linalg.norm(r)) / bnorm
@@ -950,6 +845,8 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     col = np.array([qx, qy, kzz]) * scale
     # energy by phase: the dissipation q^2 / k of every face, split between its
     # two half cells, plus the half cells next to the plates
+    # (5.18.0) a material anisotropic along the box axes splits with its value along the face's axis (as _energy_v
+    # does for the periodic cell; until 5.17.4 its value along x counted on every axis)
     E = np.zeros(nlab)
     e_int = 0.0
     for ax in range(3):
@@ -960,9 +857,11 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
         live = kf[ax] > 0
         q2 = (q * q)[live]
         la, lb = a_lab[live], b_lab[live]
-        E += np.bincount(la, weights=0.5 * q2 / v[la], minlength=nlab)
-        E += np.bincount(lb, weights=0.5 * q2 / v[lb], minlength=nlab)
-        extra = (1.0 / kf[ax][live]) - 0.5 / v[la] - 0.5 / v[lb]
+        kc = kv[ax] if label_axes else v[labels]
+        ka, kb = kc[live], np.roll(kc, -1, axis=ax)[live]
+        E += np.bincount(la, weights=0.5 * q2 / ka, minlength=nlab)
+        E += np.bincount(lb, weights=0.5 * q2 / kb, minlength=nlab)
+        extra = (1.0 / kf[ax][live]) - 0.5 / ka - 0.5 / kb
         e_int += float(np.sum(q2 * np.maximum(extra, 0.0)))
     e_int += el
     qb = gb * (1.0 - u[:, :, 0])
@@ -972,6 +871,12 @@ def solve_film_z(labels, vals, rpair=None, tol=1e-7, maxiter=20000, callback=Non
     # a unit drop over the film: total dissipation = k_zz / n2 per cell area
     E_total = (float(E.sum()) + e_int) / (n0 * n1)
     energy_gap = abs(E_total - q_bottom) / max(abs(q_bottom), 1e-300)
+    # (5.18.0) k_zz from the dissipation, not from the heat through the bottom plate: the plate's heat is linear in
+    # the error of u and moved by 1e-5 with the iteration the conjugate gradients stop at (tolerance 1e-6, Cu
+    # cylinders through FR-4), the dissipation is quadratic in it (1e-8 there) and an upper bound. The GPU worker,
+    # whose single-precision preconditioner takes another path, then gives the same k_zz to 1e-9 (5e-5 by the plate).
+    # hill_mandel_gap stays the plate's distance from it.
+    col[2] = E_total * n2 * scale
     q = None
     if flux_h is not None:
         # cell-centred flux for 1 K across the film, W/m^2 (V/m x S/m ...)
@@ -1012,7 +917,7 @@ def wrapping_axes(mask, links=None):
     off (bridges, contacts of the network across the resin).
     """
     mask = np.asarray(mask, bool)
-    lab, n = ndimage.label(mask)
+    lab, n = VX.label(mask)
     wraps = [False, False, False]
     if n == 0:
         return wraps
@@ -1087,7 +992,7 @@ def spans_z(mask, links=None):
     asks for a cluster that continues through the z faces into its own image,
     which a film's particles never do."""
     mask = np.asarray(mask, bool)
-    lab, n = ndimage.label(mask)
+    lab, n = VX.label(mask)
     if n == 0:
         return False
     parent = np.arange(n + 1)
@@ -1157,7 +1062,7 @@ def percolating_mask(mask):
     period offsets as `wrapping_axes`, but it remembers which clusters wrap.
     """
     mask = np.asarray(mask, bool)
-    lab, n = ndimage.label(mask)
+    lab, n = VX.label(mask)
     if n == 0:
         return np.zeros(mask.shape, bool)
     parent = np.arange(n + 1)

@@ -3,11 +3,14 @@
 All image operations come from established open-source packages:
 
 * PoreSpy (Gostick et al., JOSS 2019)
-    morphological drainage (mercury intrusion porosimetry and capillary
+    morphological drainage and imbibition (mercury intrusion porosimetry and capillary
     pressure curves, Hilpert & Miller 2001), SNOW2 pore-network extraction
     (Gostick 2017)
 * SciPy ndimage
     Euclidean distance transform and connected components
+
+The drainage and imbibition steps are PoreSpy's (3.0: drainage and imbibition with inlets, no outlets), computed here on
+every core (5.18.0): the same maps and curves (self-test).
 
 Physics on top of the image results is closed-form and cited where used:
 Young-Laplace / Washburn capillary pressure, the kinetic-theory mean free
@@ -23,8 +26,11 @@ import math
 import time
 
 import numpy as np
-from scipy import ndimage
+from numba import njit, prange
 
+from . import fieldops as FO
+from . import porenet as PN
+from . import voxops as VX
 from .morphology import _ps, _quiet
 
 KB = 1.380649e-23
@@ -50,15 +56,11 @@ def fraction_profiles(labels, n_labels, voxel_um):
     """Volume fraction of every label along x, y and z (slice averages)."""
     lab = np.asarray(labels)
     out = {"position_um": {}, "profiles": {}}
+    cnt = VX.profiles(lab, max(int(n_labels), int(lab.max(initial=0)) + 1))
     for ax, name in enumerate("xyz"):
         n = lab.shape[ax]
         out["position_um"][name] = ((np.arange(n) + 0.5) * voxel_um).tolist()
-        prof = []
-        for li in range(n_labels):
-            m = (lab == li)
-            other = tuple(a for a in range(3) if a != ax)
-            prof.append(m.mean(axis=other).tolist())
-        out["profiles"][name] = prof
+        out["profiles"][name] = (cnt[ax][:, :int(n_labels)] / (lab.size // max(n, 1))).T.tolist()
     return out
 
 
@@ -69,6 +71,130 @@ def capillary_pressure(diameter_m, gamma, theta_deg):
     """Young-Laplace pressure of a spherical meniscus in a pore of diameter d:
     P = 4 γ |cos θ| / d (Washburn form)."""
     return 4.0 * gamma * abs(math.cos(math.radians(theta_deg))) / np.maximum(diameter_m, 1e-300)
+
+
+@njit(parallel=True, cache=True)
+def _spheres(at, r, out, rim):
+    """out = True in the sphere of radius r[c] around every voxel c marked in `at`: nearer than r (PoreSpy's smooth
+    spheres, of its drainage), or no further than r (rim 1, of its imbibition). Threads that meet at a voxel write the
+    same."""
+    n0, n1, n2 = at.shape
+    for i in prange(n0):
+        for j in range(n1):
+            for k in range(n2):
+                if not at[i, j, k]:
+                    continue
+                R = np.int64(r[i, j, k])
+                for x in range(max(i - R, 0), min(i + R + 1, n0)):
+                    for y in range(max(j - R, 0), min(j + R + 1, n1)):
+                        m = R * R + rim - (x - i) ** 2 - (y - j) ** 2    # dz^2 < m
+                        if m <= 0:
+                            continue
+                        h = np.int64(math.sqrt(m))
+                        while h * h >= m:
+                            h -= 1
+                        while (h + 1) * (h + 1) < m:
+                            h += 1
+                        for z in range(max(k - h, 0), min(k + h + 1, n2)):
+                            out[x, y, z] = True
+
+
+@njit(parallel=True, cache=True)
+def _step(void, pc, P, prev, seeds, new):
+    """seeds = the pore voxels a sphere enters at the pressure P or below; or, with prev (its cells), new = those of the
+    seeds that are not in prev."""
+    n0, n1, n2 = void.shape
+    first = prev.shape[0] != n0
+    for i in prange(n0):
+        for j in range(n1):
+            for k in range(n2):
+                if first:
+                    seeds[i, j, k] = void[i, j, k] and pc[i, j, k] <= P
+                else:
+                    new[i, j, k] = seeds[i, j, k] and not prev[i, j, k]
+
+
+@njit(parallel=True, cache=True)
+def _reached(void, seeds, nwp, seq, s):
+    """The fluid holds its seeds too; the pore voxels it holds for the first time take the step's number s."""
+    n0, n1, n2 = void.shape
+    for i in prange(n0):
+        for j in range(n1):
+            for k in range(n2):
+                if seeds[i, j, k]:
+                    nwp[i, j, k] = True
+                if nwp[i, j, k] and void[i, j, k] and seq[i, j, k] == 0:
+                    seq[i, j, k] = s
+
+
+@njit(parallel=True, cache=True)
+def _rim(inv, out):
+    """The voxels of a set with one of the six neighbours (inside the box) outside it."""
+    n0, n1, n2 = inv.shape
+    for i in prange(n0):
+        for j in range(n1):
+            for k in range(n2):
+                out[i, j, k] = inv[i, j, k] and not (
+                    (i == 0 or inv[i - 1, j, k]) and (i == n0 - 1 or inv[i + 1, j, k])
+                    and (j == 0 or inv[i, j - 1, k]) and (j == n1 - 1 or inv[i, j + 1, k])
+                    and (k == 0 or inv[i, j, k - 1]) and (k == n2 - 1 or inv[i, j, k + 1]))
+
+
+def drain(void, dt, pc, pressures):
+    """PoreSpy's drainage of a pore space from the six faces of the box: at every pressure P (ascending) the sphere centres
+    with pc <= P that are connected with a face, each with the sphere of its whole distance to the solid. Returns (the
+    step every pore voxel is first reached at, 1 .., 0: never; the pressures; (P, saturation) of its curve)."""
+    Ps = np.unique(np.asarray(pressures, float))
+    r = dt.astype(np.int32)
+    seq = np.zeros(void.shape, np.int32)
+    nwp, new, prev = np.zeros(void.shape, bool), np.empty(void.shape, bool), np.zeros(void.shape, bool)
+    none = np.zeros((0, 1, 1), bool)
+    for s, P in enumerate(Ps):
+        seeds = np.empty(void.shape, bool)
+        _step(void, pc, float(P), none, seeds, new)
+        seeds = VX.joined(seeds)
+        _step(void, pc, float(P), prev, seeds, new)
+        _spheres(new, r, nwp, 0)
+        _reached(void, seeds, nwp, seq, s + 1)
+        prev = seeds
+    n = VX.counts(seq, len(Ps) + 1)
+    n[0] = 0
+    k = np.flatnonzero(n)
+    if not len(k):
+        return seq, Ps, (np.zeros(0), np.zeros(0))
+    p, S = Ps[k - 1], np.cumsum(n[k]) / max(int(void.sum()), 1)
+    return seq, Ps, (np.concatenate([p[:1], p]), np.concatenate([[0.0], S]))
+
+
+def imbibe(void, dt, pc, pressures):
+    """PoreSpy's imbibition from the six faces as the pressure falls: at every pressure (descending) the non-wetting phase
+    fills the spheres of the centres with pc <= P, and the wetting phase takes what is left and connected with a
+    face. Returns (P, saturation of the non-wetting phase)."""
+    Ps = np.unique(np.asarray(pressures, float))[::-1]
+    r = dt.astype(np.int32)
+    seq = np.zeros(void.shape, np.int32)
+    inv, rim, none = np.empty(void.shape, bool), np.empty(void.shape, bool), np.zeros((0, 1, 1), bool)
+    left = void.copy()                                     # not yet taken by the wetting phase
+    for s, P in enumerate(Ps):
+        _step(void, pc, float(P), none, inv, rim)
+        _rim(inv, rim)
+        nwp = np.zeros(void.shape, bool)
+        if rim.any():
+            _spheres(rim, r, nwp, 1)
+            nwp |= inv
+        wet = VX.joined(void & ~nwp)
+        _reached(left, none_like(wet), wet, seq, s + 1)
+    n = VX.counts(seq, len(Ps) + 1)
+    n[0] = 0
+    k = np.flatnonzero(n)
+    if not len(k):
+        return np.zeros(0), np.zeros(0)
+    p, S = Ps[k - 1], 1.0 - np.cumsum(n[k]) / max(int(void.sum()), 1)
+    return np.concatenate([p[:1], p]), np.concatenate([[1.0], S])
+
+
+def none_like(a):
+    return np.zeros(a.shape, bool)
 
 
 def _inscribed_radius_vox(dt):
@@ -85,14 +211,14 @@ def max_through_sphere(void, dt, axis):
     face at index 0 to the opposite face along `axis` (the bubble-point pore).
     Bisection over the distinct distance-transform values; each test is one
     connected-component labelling of {dt >= r}."""
-    vals = np.unique(dt[void])
+    vals = np.sqrt(VX.distinct(VX.edt2(void)).astype(float))
     vals = vals[vals > 0]
     if vals.size == 0:
         return None
 
     def through(r):
         centres = dt >= r
-        lab, n = ndimage.label(centres)
+        lab, n = VX.label(centres)
         if n == 0:
             return False
         a = np.unique(np.take(lab, 0, axis=axis))
@@ -120,31 +246,19 @@ def porosimetry(void_mask, voxel_um, gamma=0.485, theta_deg=140.0, steps=40,
     for every intruded voxel, the diameter of the largest sphere that reached
     it from outside - the pore-entry (throat) size that controls intrusion.
     """
-    ps = _ps()
     t0 = time.time()
-    void = np.asarray(void_mask, bool)
+    void = np.ascontiguousarray(void_mask, bool)
     h_m = voxel_um * 1e-6
-    dt = ndimage.distance_transform_edt(void)
+    dt = VX.edt(void)
     r_vox = _inscribed_radius_vox(dt)
     pc = np.where(void, capillary_pressure(2.0 * r_vox * h_m, gamma, theta_deg), np.inf)
-    fin = pc[void]
+    n, _, pmin, pmax, _ = FO.summary(pc)
     res = {"fluid_gamma_N_m": gamma, "contact_angle_deg": theta_deg}
-    if fin.size == 0:
+    if not n[0]:
         return res, None
-    pmin, pmax = float(fin.min()), float(fin.max())
+    pmin, pmax = float(pmin[0]), float(pmax[0])
     pressures = np.geomspace(pmin * 0.999, pmax * 1.001, int(steps)).tolist()
-    inlets = np.zeros_like(void)
-    for ax in range(3):
-        sl = [slice(None)] * 3
-        sl[ax] = 0
-        inlets[tuple(sl)] = True
-        sl[ax] = -1
-        inlets[tuple(sl)] = True
-    inlets &= void
-    with _quiet():
-        dr = ps.simulations.drainage(im=void, pc=pc, inlets=inlets, steps=pressures)
-    P = np.asarray(dr.pc, float)
-    Snw = np.asarray(dr.snwp, float)
+    seq, Ps, (P, Snw) = drain(void, dt, pc, pressures)
     ok = np.isfinite(P) & np.isfinite(Snw) & (P > 0)
     P, Snw = P[ok], Snw[ok]
     order = np.argsort(P)
@@ -171,10 +285,7 @@ def porosimetry(void_mask, voxel_um, gamma=0.485, theta_deg=140.0, steps=40,
     # falls (PoreSpy morphological imbibition); the gap to the intrusion
     # curve is the ink-bottle hysteresis
     try:
-        with _quiet():
-            im_ = ps.simulations.imbibition(im=void, pc=pc, inlets=inlets, steps=pressures)
-        Pe = np.asarray(im_.pc, float)
-        Se = np.asarray(im_.snwp, float)
+        Pe, Se = imbibe(void, dt, pc, pressures)
         ok = np.isfinite(Pe) & np.isfinite(Se) & (Pe > 0)
         Pe, Se = Pe[ok], Se[ok]
         order = np.argsort(Pe)
@@ -198,10 +309,8 @@ def porosimetry(void_mask, voxel_um, gamma=0.485, theta_deg=140.0, steps=40,
     res["through_pore"] = bt
     field = None
     if want_field:
-        imp = np.asarray(dr.im_pc, float)
-        inv = void & np.isfinite(imp) & (imp > 0)
-        field = np.zeros(void.shape, np.float32)
-        field[inv] = (4.0 * gamma * abs(math.cos(math.radians(theta_deg))) / imp[inv] * 1e6).astype(np.float32)
+        d = 4.0 * gamma * abs(math.cos(math.radians(theta_deg))) / Ps * 1e6
+        field = VX.take(np.concatenate([[0.0], d]).astype(np.float32), seq)
     res["seconds"] = time.time() - t0
     if log:
         log(f"    porosimetry: {P.size} pressure steps, maximum intrusion {100*res['max_intrusion']:.1f} %, "
@@ -214,13 +323,14 @@ def porosimetry(void_mask, voxel_um, gamma=0.485, theta_deg=140.0, steps=40,
 # =========================================================================
 def pore_network(void_mask, voxel_um, log=None, max_view=20000):
     """SNOW2 pore network (PoreSpy): pores as watershed regions of the
-    distance transform, throats as the shared faces between them."""
+    distance transform, throats as the shared faces between them. The regions
+    are PoreSpy's; the network is read from them on every core (porenet.py,
+    5.18.0: PoreSpy's numbers)."""
     ps = _ps()
     t0 = time.time()
     void = np.asarray(void_mask, bool)
     with _quiet():
-        snow = ps.networks.snow2(void.astype(np.int32), voxel_size=voxel_um, boundary_width=0)
-    net = snow.network
+        net = PN.snow2(ps, void, voxel_um)
     coords = np.asarray(net["pore.coords"], float) + 0.5 * voxel_um
     conns = np.asarray(net["throat.conns"], np.int64).reshape(-1, 2)
     n_p, n_t = coords.shape[0], conns.shape[0]

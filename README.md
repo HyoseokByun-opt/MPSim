@@ -6,12 +6,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.17.4-0b62c4" alt="version 5.17.4">
+  <img src="https://img.shields.io/badge/version-5.18.0-0b62c4" alt="version 5.18.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
   <a href="https://doi.org/10.5281/zenodo.23120194"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.23120194.svg" alt="DOI 10.5281/zenodo.23120194"></a>
-  <img src="https://img.shields.io/badge/self--test-140%20checks-2da44e" alt="140 self-test checks">
+  <img src="https://img.shields.io/badge/self--test-174%20checks-2da44e" alt="174 self-test checks">
   <a href="#documentation"><img src="https://img.shields.io/badge/user%20guide-EN%20%7C%20KO-8250df" alt="user guide in English and Korean"></a>
 </p>
 
@@ -221,7 +221,18 @@ The main capabilities are listed below.
   first use against the CPU's solver on a cell with 120 random links (on the worker's CPU build to 1e-11, with the same
   iterations). A new self-test runs the GPU's calls with every argument the runs pass, on any computer. Beside a GPU,
   FANS with resin films, turned conductivity tensors, films between walls, the electro-thermal steps of Joule heating
-  and the tetrahedral FEM still solve on the CPU; the log names the reason at the voxel solves.
+  and the tetrahedral FEM still solved on the CPU in 5.17.4 (5.18.0 moves the voxel ones to the GPU, below).
+- **Every core and the GPU for every analysis (5.18.0).** What still ran on the CPU beside an NVIDIA GPU runs on it now:
+  FANS with the resin films between touching particles, turned conductivity tensors (boron nitride platelets), films
+  between walls with the solves of the Joule heating, the multigrid solves of the tetrahedral FEM, of the Stokes flow and
+  of the diffusion, the frequency sweep and the full-wave simulation of the EMI shielding, and the grain analysis. Each
+  kind is checked once against MPSim's own solver before its first use. What still ran on one core of the CPU runs on
+  all of them: on a 14-core laptop a permeability takes 9 s instead of 32 s (96³), a FEM conduction 17 s instead of 39 s (9.9 million
+  tetrahedra), the full-wave check 4.4 minutes instead of 37, the porosimetry, percolation and pore network a half to a
+  twentieth of the time - with the numbers of PoreSpy, scikit-image and PuMA, which the self-test compares.
+  The permeability is also more accurate: the solve stopped too early on large grids, and the value was off by about
+  1 % on 96³ voxels in 5.17.4; it now equals the converged one to 1e-8. The release was built on a laptop without an NVIDIA GPU:
+  the GPU routes were run with CPU stand-ins, and no time on a GPU has been measured.
 - **Large grids without paging (5.17.0).** The finite volume and FANS keep as little as they can: a face's conductance is
   read from a table by the labels of its voxels, the stiffness acts in the modes of the voxel element (250 operations a
   voxel instead of 1,150), and the preconditioner works in single precision, which steers the iterations and not the
@@ -291,8 +302,8 @@ The main capabilities are listed below.
 - **Moisture.** Effective moisture diffusivity (solved on the water activity), saturated uptake, the uptake curve of a
   part and hygroscopic swelling.
 - **Electromagnetic shielding.** Frequency-resolved complex homogenisation coupled with a transmission-line model, and a
-  full-wave simulation of the RVE slab in openEMS (FDTD, voxel by voxel) that is run by default to verify the
-  homogenisation.
+  full-wave simulation of the RVE slab (FDTD, voxel by voxel, on the GPU or every core; openEMS on request) that is run by
+  default to verify the homogenisation.
 - **Porous media.** Permeability (Stokes flow), filtration efficiency by particle tracking, diffusion and tortuosity,
   acoustic absorption (Johnson-Champoux-Allard), radiative extinction, porosimetry, pore networks, percolation paths
   and grain statistics.
@@ -354,7 +365,7 @@ of the user guide describes the workspace in detail; chapter 33 is a tutorial fo
 | | Electrical conductivity | Periodic FV (default), body-fitted tetrahedral FE with the contacts of a cured composite (the default from 5.13.0 to 5.14.0), NASA PuMA FE | σ tensor, resistivity, sheet resistance, percolation, contacts per particle |
 | Electromagnetics | Permittivity and loss | as the electrical conductivity | Dk tensor, Df, local field enhancement per region |
 | | Magnetic permeability | as the electrical conductivity | μr tensor |
-| | EMI shielding | Complex homogenisation → scikit-rf; openEMS FDTD check | SE(f) with reflection, absorption and multiple-reflection terms, validity limits |
+| | EMI shielding | Complex homogenisation → scikit-rf; full-wave FDTD check (built-in or openEMS) | SE(f) with reflection, absorption and multiple-reflection terms, validity limits |
 | Mechanics | Elasticity and thermal expansion | FANS voxel FE (default), body-fitted tetrahedral FE with the contacts between particles (the default from 5.13.0 to 5.14.0), NASA PuMA FE | C\*, S\*, E, G, ν, Hill moduli, anisotropy index, α tensor, thermal stress per region; optionally α2 and E above Tg |
 | | Mechanical test (tension or compression) | Effective stiffness + one solve at the test load with the elasticity's method | Force-displacement line, apparent modulus, Poisson's ratio or lateral stress, von Mises and axial stress and strain fields, load at the matrix strength |
 | Multiphysics | Thermal stress and warpage (thin film) | Film FV heat flow → FANS voxel FE with a thermal eigenstrain per voxel → laminate theory | Temperature field, curvature and warpage, in-plane stress through the film, largest principal and peeling stress per region, substrate stress |
@@ -844,13 +855,17 @@ reference values. A selection:
 | Contacts between particles for every property: spheres drawn 50 nm apart, all six neighbours as contacts | the same spheres drawn touching (the mesh's own films) | thermal −3.0 % (alumina), −3.5 % (iron); stiffness −1.3 % |
 | Simple cubic sphere array, extrapolated from 256³ | converged reference | 64³: FV +0.7 %, FE +4.0 % |
 | Built-in periodic FV against PuMA's FV, same field on a three-phase grid | PuMA's operator | equal to 2e-16 |
-| Multi-core PuMA Stokes flow and tortuosity | PuMA's single-threaded path | K within 4e-10, τ within 1e-15 |
+| Multi-core Stokes flow and tortuosity | PuMA's single-threaded path, converged | K within 1e-8, τ within 3e-6 (PuMA's stopping test) |
+| Permeability at the default tolerance, spheres and irregular grains | the converged value; K<sub>ij</sub> = K<sub>ji</sub> | within 1e-8; 4e-6 of the diagonal |
+| Turned anisotropic particles in the finite volume | the minimum of its energy, written out in NumPy | within 1e-8 |
+| Shortest paths, porosimetry, chords, pore network | scikit-image, PoreSpy | equal |
 | Threaded solves on one thread and on all | the same numbers | identical |
 | Sections: a filler at 30 % of one half, a second matrix in that half | composition, no filler in the other half | exact |
 | Two-phase thermal expansion | Levin's exact relation | relative error 5e-7 |
 | Complex laminates (EMI homogenisation) | series/parallel closed form | error 1e-13 |
 | Dilute spheres, complex admittivity | Maxwell-Garnett | within 0.06 % |
-| Homogeneous slab in openEMS | exact slab transmission | within 0.001 dB |
+| Homogeneous slab in the full-wave solver, magnetic too | exact slab transmission | within 0.001 dB (2 µm voxels), 0.0001 dB (0.5 µm) |
+| The built-in full-wave solver on a plate beside a wall and on a random structure | openEMS | 0.001 dB; 0.07 dB |
 | Cylindrical pore | Poiseuille; Λ = Λ′ = r | passed |
 | Sobol indices of the Ishigami function | closed form | passed |
 | Sensitivity analysis of y = 2x₁ + 4(x₂ − 0.5)² + 6x₁x₃ with a dummy x₄ (40 runs, 25 measures) | x₁ first, the dummy last with S_T 0; x₁ × x₃ the interaction | order x₁, x₃, x₂, x₄; S_T 0.737 / 0.028 / 0.314 / 0.0; x₁ × x₃ by 4 of 5 measures |
@@ -939,7 +954,7 @@ Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the 
 | Benchmark · two layers: series and parallel (exact) | Two equal layers, across and along (k, ε_r) | exact | k 0.39735 / 15.1; ε 5.57956 / 6.85 | k 0.39735 / 15.1; ε 5.57956 / 6.85 (exact) |
 | Benchmark · Poiseuille: a straight cylindrical pore (flow, tortuosity, acoustic lengths) | Straight cylindrical pore, r 16 µm: permeability, tortuosity, Λ, Λ′ | [13] | K φr²/8 = 4.060e-12 m²; τ 1; Λ = Λ′ = 16 µm | K 3.914e-12 (-3.60 %); τ 1.0000; Λ 15.85, Λ′ 15.85 µm |
 | Benchmark · Maxwell: moisture diffusion around impermeable spheres | Moisture diffusivity around impermeable spheres (5 vol%) | [14] | D*/D_m = 2/(2+φ) = 0.9756 | 0.9726 (-0.31 %) |
-| PCB thermal vias · FR-4 with Cu-plated vias | Conductivity through and along a laminate with straight Cu vias | exact | parallel paths 9.0555 W/m·K; in the plane 0.8461 (Maxwell, parallel cylinders) | 9.0554 (−0.002 %); 0.8461 (+0.007 %) |
+| PCB thermal vias · FR-4 with Cu-plated vias | Conductivity through and along a laminate with straight Cu vias | exact | parallel paths 9.0555 W/m·K; in the plane 0.8461 (Maxwell, parallel cylinders) | 9.0555 (0.000 %); 0.8461 (+0.007 %) |
 | Die-attach solder · SAC305 with 15 % voids | Conductivity of solder with 15 % insulating voids | [14] | 2(1 − φ)/(2 + φ) = 79.1 % of the dense value (Maxwell's bound for insulating spheres) | 79.1 % (FEM; +0.03 %) |
 
 *In the self-test only* (a test function, a two-layer strip, a single plate, a second code): Maximum packing of bidisperse spheres (the φ_m of the viscosity models) [15] - within 0.011; Sobol indices of the Ishigami function (DOE sensitivity) [16] - passed; Curvature of a bimetal strip (thermal stress and warpage) [17] - −20.002 1/m; Exact two-phase relation between stiffness and expansion (Levin, 1967; no DOI) - 5×10⁻⁷; Moisture uptake of a plate (Crank's series) - within 2×10⁻³; A homogeneous slab in openEMS against the exact slab transmission - within 0.001 dB; The tetrahedral FEM against FEniCSx (DOLFINx 0.11) on the same mesh: a second code, not a literature value - the same to 12 digits.
@@ -1109,7 +1124,7 @@ app/
     solvers/             conduction.py, fv.py and fvcg.py (periodic FV), fans.py, fanscg.py and elastic.py (FANS mechanics),
                          viscosity.py (creeping flow), suspension.py (particle dynamics),
                          compress.py (compression of the RVE while its resin flows),
-                         puma_backend.py (NASA PuMA), complex_cond.py and emi.py (EMI), fullwave.py (openEMS),
+                         puma_backend.py (NASA PuMA), complex_cond.py and emi.py (EMI), fdtd.py and fullwave.py (full wave),
                          amr_fv.py (the AMReX worker: finite volume and FANS on the GPU, its checks and GPU sharing)
     morphology.py, poro.py, percolation.py, grains.py, filtration.py, acoustics.py, streamlines.py
     analytical.py        rigorous bounds and mean-field models
@@ -1147,7 +1162,8 @@ voxel or smaller RVE), fewer analyses solved at once, or `--concurrency` lowered
 
 **The page looks outdated after an update.** The browser keeps the old scripts; reload with Ctrl+F5.
 
-**The full-wave EMI check reports "openEMS not found".** openEMS is searched in `tools\openEMS`, the `MPSIM_OPENEMS`
+**The full-wave EMI check reports "openEMS not found".** This concerns the solver *openEMS* only; the built-in one needs no
+other program. openEMS is searched in `tools\openEMS`, the `MPSIM_OPENEMS`
 environment variable, `C:\openEMS` and the PATH. The offline installer unpacks it into `tools\openEMS`.
 
 Further cases are listed in appendix D of the user guide.
@@ -1226,7 +1242,7 @@ redistributes them unchanged, each under its own licence:
 | Component | Licence | Use |
 |---|---|---|
 | NASA PuMA 3.2.2 | NASA Open Source Agreement 1.3 (licence included in the wheel) | FE conduction, elasticity, Stokes flow, tortuosity, ray casting |
-| openEMS v0.37.0-rc3 | GPL-3.0 (CSXCAD LGPL-3.0), run as a separate program; source at [thliebig/openEMS-Project](https://github.com/thliebig/openEMS-Project) | EMI full-wave check |
+| openEMS v0.37.0-rc3 | GPL-3.0 (CSXCAD LGPL-3.0), run as a separate program; source at [thliebig/openEMS-Project](https://github.com/thliebig/openEMS-Project) | EMI full-wave check on request |
 | PoreSpy, OpenPNM | MIT | Morphology, porosimetry, pore network |
 | Taichi | Apache-2.0 | Particle dynamics of the viscosity (CPU or CUDA GPU) |
 | scikit-rf | BSD-3-Clause | EMI transmission line |

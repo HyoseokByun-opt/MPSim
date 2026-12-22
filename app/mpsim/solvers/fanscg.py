@@ -260,6 +260,31 @@ def _load_residual(r, b0, b1, b2, sign, out):
         out[i] = s
 
 
+@njit(parallel=True, cache=True)
+def _net_force(r, out):
+    """Per slab the sum of each component."""
+    _, n0, n1, n2 = r.shape
+    for i in prange(n0):
+        for c in range(3):
+            s = 0.0
+            for j in range(n1):
+                a = 0.0
+                for k in range(n2):
+                    a += r[c, i, j, k]
+                s += a
+            out[i, c] = s
+
+
+@njit(parallel=True, cache=True)
+def _less(r, m):
+    _, n0, n1, n2 = r.shape
+    for i in prange(n0):
+        for c in range(3):
+            for j in range(n1):
+                for k in range(n2):
+                    r[c, i, j, k] -= m[c]
+
+
 def symbol(M):
     """The reference operator's symbol from its stencil (fans.stencil), as polynomials of the cosines of the angles:
     D[a, p, q, s] for the diagonal entry a, sum D cos(x)^p cos(y)^q cos(z)^s, and O[c, p] for the entry of the two axes
@@ -430,6 +455,15 @@ def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=N
     bn = math.sqrt(float(a1.sum()))
     if bn <= bn_floor:
         bn = 0.0
+    if bn > 0:
+        # (5.18.0) the forces of a periodic cell sum to zero; what the round-off of their sum leaves is a net force that
+        # no displacement balances, and the residual stopped at it: materials within about 1 % of each other ran the
+        # whole maxiter at a tolerance of 1e-6 in single precision (their values were right). Taken out where it matters
+        s3 = np.empty((n0, 3))
+        _net_force(r, s3)
+        net = s3.sum(axis=0) / r[0].size
+        if math.sqrt(r[0].size) * float(np.linalg.norm(net)) > 0.05 * tol * bn:
+            _less(r, net.astype(T))
     x = np.zeros((3,) + shape)
     it, res = 0, 0.0
     snap = getattr(callback, "snapshot", None)                          # the live view (mpsim/live.py)
@@ -442,7 +476,7 @@ def solve(labels, P, pre, b, tol, maxiter, callback=None, should_stop=None, x0=N
             _load_residual(r, b[0], b[1], b[2], -1.0, a1)
         b.clear()
         z = pre(r)
-        p = np.zeros_like(r)
+        p = np.zeros(r.shape, r.dtype)
         _direction(p, z[0], z[1], z[2], 0.0)
         _dot_rz(r, z[0], z[1], z[2], a1)
         rz = float(a1.sum())

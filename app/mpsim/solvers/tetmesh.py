@@ -28,11 +28,11 @@ import math
 import time
 
 import numpy as np
-from numba import njit, types
+from numba import get_num_threads, njit, prange, types
 from numba.typed import Dict
 
-from .. import generate as GEN
 from .. import shapes as SH
+from . import femkern as FK
 from . import tetfem as TF
 
 B = 1 << 14                  # leaf coordinates per axis (finest cells)
@@ -119,9 +119,9 @@ def _near(m, x, y, z, rc, centers, R, P, codes, planes, nfaces, Lg, gper):
     return abs(R[m, 2, 0] * dx + R[m, 2, 1] * dy + R[m, 2, 2] * dz) <= hz + rc
 
 
-@njit(cache=True)
-def _octree(nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev, wmin, cext, ptr, idx, nk, grow):
-    """The leaves (i, j, k, level) the particles ask for (not yet balanced)."""
+@njit(cache=True, nogil=True)
+def _octree(c0, c1, nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev, wmin, cext, ptr, idx, nk, grow):
+    """The leaves (i, j, k, level) the particles ask for in the root cubes c0 .. c1 - 1 (not yet balanced)."""
     S = 1 << lmax
     maxc = 1
     for c in range(ptr.shape[0] - 1):
@@ -131,75 +131,85 @@ def _octree(nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev
     stack = np.empty((8 * (lmax + 2) + 8, 6), np.int64)
     leaves = np.empty((4096, 4), np.int32)
     nl = 0
-    for ri in range(nroot[0]):
-        for rj in range(nroot[1]):
-            for rk in range(nroot[2]):
-                c = (ri * nroot[1] + rj) * nroot[2] + rk
-                n = ptr[c + 1] - ptr[c]
-                for q in range(n):
-                    buf[q] = idx[ptr[c] + q]
-                stack[0, 0], stack[0, 1], stack[0, 2], stack[0, 3] = ri * S, rj * S, rk * S, lmax
-                stack[0, 4], stack[0, 5] = 0, n
-                sp = 1
-                while sp > 0:
-                    sp -= 1
-                    i, j, k, l = stack[sp, 0], stack[sp, 1], stack[sp, 2], stack[sp, 3]
-                    st, ln = stack[sp, 4], stack[sp, 5]
-                    top = st + ln
-                    sz = (1 << l) * s0
-                    x, y, z = (i + 0.5 * (1 << l)) * s0, (j + 0.5 * (1 << l)) * s0, (k + 0.5 * (1 << l)) * s0
-                    rc = 0.8660254037844386 * sz
-                    need = False
-                    ncut = 0
-                    cutlev = 99
-                    if l > 0:
-                        for q in range(ln):
-                            m = buf[st + q]
-                            lp = lev[m]
-                            lc = lp - cext if lp > cext else 0
-                            if not _near(m, x, y, z, rc + grow, centers, R, P, codes, planes, nfaces, Lg, gper):
-                                continue
-                            nin = 0
-                            for a in range(-1, 2):
-                                for b in range(-1, 2):
-                                    for cc in range(-1, 2):
-                                        if TF._inside(m, x + 0.5 * a * sz, y + 0.5 * b * sz, z + 0.5 * cc * sz, codes,
-                                                      centers, R, P, planes, nfaces, Lg, gper, nk):
-                                            nin += 1
-                            if nin == 27:
-                                continue
-                            if nin == 0:
-                                if sz > 1.0001 * wmin[m] and l > lp:
-                                    need = True
-                                    break
-                                continue
-                            ncut += 1
-                            if lc < cutlev:
-                                cutlev = lc
-                            if l > lp or (ncut >= 2 and l > cutlev):
-                                need = True
-                                break
-                    if not need:
-                        leaves = _grow4(leaves, nl)
-                        leaves[nl, 0], leaves[nl, 1], leaves[nl, 2], leaves[nl, 3] = i, j, k, l
-                        nl += 1
+    for c in range(c0, c1):
+        ri, rj, rk = c // (nroot[1] * nroot[2]), (c // nroot[2]) % nroot[1], c % nroot[2]
+        n = ptr[c + 1] - ptr[c]
+        for q in range(n):
+            buf[q] = idx[ptr[c] + q]
+        stack[0, 0], stack[0, 1], stack[0, 2], stack[0, 3] = ri * S, rj * S, rk * S, lmax
+        stack[0, 4], stack[0, 5] = 0, n
+        sp = 1
+        while sp > 0:
+            sp -= 1
+            i, j, k, l = stack[sp, 0], stack[sp, 1], stack[sp, 2], stack[sp, 3]
+            st, ln = stack[sp, 4], stack[sp, 5]
+            top = st + ln
+            sz = (1 << l) * s0
+            x, y, z = (i + 0.5 * (1 << l)) * s0, (j + 0.5 * (1 << l)) * s0, (k + 0.5 * (1 << l)) * s0
+            rc = 0.8660254037844386 * sz
+            need = False
+            ncut = 0
+            cutlev = 99
+            if l > 0:
+                for q in range(ln):
+                    m = buf[st + q]
+                    lp = lev[m]
+                    lc = lp - cext if lp > cext else 0
+                    if not _near(m, x, y, z, rc + grow, centers, R, P, codes, planes, nfaces, Lg, gper):
                         continue
-                    h2 = 1 << (l - 1)
-                    rc2 = 0.5 * rc
-                    for o in range(8):
-                        ci, cj, ck = i + (o & 1) * h2, j + ((o >> 1) & 1) * h2, k + ((o >> 2) & 1) * h2
-                        cx, cy, cz = (ci + 0.5 * h2) * s0, (cj + 0.5 * h2) * s0, (ck + 0.5 * h2) * s0
-                        n = 0
-                        for q in range(ln):
-                            m = buf[st + q]
-                            if _near(m, cx, cy, cz, rc2 + grow, centers, R, P, codes, planes, nfaces, Lg, gper):
-                                buf[top + n] = m
-                                n += 1
-                        stack[sp, 0], stack[sp, 1], stack[sp, 2], stack[sp, 3] = ci, cj, ck, l - 1
-                        stack[sp, 4], stack[sp, 5] = top, n
-                        top += n
-                        sp += 1
+                    nin = 0
+                    for a in range(-1, 2):
+                        for b in range(-1, 2):
+                            for cc in range(-1, 2):
+                                if TF._inside(m, x + 0.5 * a * sz, y + 0.5 * b * sz, z + 0.5 * cc * sz, codes,
+                                              centers, R, P, planes, nfaces, Lg, gper, nk):
+                                    nin += 1
+                    if nin == 27:
+                        continue
+                    if nin == 0:
+                        if sz > 1.0001 * wmin[m] and l > lp:
+                            need = True
+                            break
+                        continue
+                    ncut += 1
+                    if lc < cutlev:
+                        cutlev = lc
+                    if l > lp or (ncut >= 2 and l > cutlev):
+                        need = True
+                        break
+            if not need:
+                leaves = _grow4(leaves, nl)
+                leaves[nl, 0], leaves[nl, 1], leaves[nl, 2], leaves[nl, 3] = i, j, k, l
+                nl += 1
+                continue
+            h2 = 1 << (l - 1)
+            rc2 = 0.5 * rc
+            for o in range(8):
+                ci, cj, ck = i + (o & 1) * h2, j + ((o >> 1) & 1) * h2, k + ((o >> 2) & 1) * h2
+                cx, cy, cz = (ci + 0.5 * h2) * s0, (cj + 0.5 * h2) * s0, (ck + 0.5 * h2) * s0
+                n = 0
+                for q in range(ln):
+                    m = buf[st + q]
+                    if _near(m, cx, cy, cz, rc2 + grow, centers, R, P, codes, planes, nfaces, Lg, gper):
+                        buf[top + n] = m
+                        n += 1
+                stack[sp, 0], stack[sp, 1], stack[sp, 2], stack[sp, 3] = ci, cj, ck, l - 1
+                stack[sp, 4], stack[sp, 5] = top, n
+                top += n
+                sp += 1
     return leaves[:nl]
+
+
+def _leaves(nroot, *args):
+    """_octree of all root cubes: their ranges on every core, one after the other in the result (5.18.0)."""
+    from concurrent.futures import ThreadPoolExecutor
+    n = int(np.prod(nroot))
+    k = min(n, 4 * get_num_threads())
+    e = FK.chunks(n, k)
+    if k < 2:
+        return _octree(0, n, nroot, *args)
+    with ThreadPoolExecutor(get_num_threads()) as ex:
+        return np.concatenate(list(ex.map(lambda q: _octree(int(e[q]), int(e[q + 1]), nroot, *args), range(k))))
 
 
 @njit(cache=True)
@@ -461,11 +471,13 @@ def _owners(points, nbin, Lg, gper, codes, centers, R, P, planes, nfaces, ext, o
                             owner[v] = m + 1
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def _cross(ea, eb, points, per, L, owner, codes, centers, R, P, planes, nfaces, Lg, gper, delta, pts, tcut, gedge,
            film, nk):
     """tetfem._crossings for edges given by their end nodes (ea -> eb)."""
-    for e in range(ea.shape[0]):
+    na, nb, nc = nk
+    for e in prange(ea.shape[0]):
+        nk_ = (na, nb, nc)
         ax, ay, az = points[ea[e], 0], points[ea[e], 1], points[ea[e], 2]
         dx, dy, dz = points[eb[e], 0] - ax, points[eb[e], 1] - ay, points[eb[e], 2] - az
         if per[0]:
@@ -479,12 +491,12 @@ def _cross(ea, eb, points, per, L, owner, codes, centers, R, P, planes, nfaces, 
         film[e] = 0
         gedge[e] = 0.0
         if oa > 0 and ob == 0:
-            t = TF._exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+            t = TF._exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
         elif oa == 0 and ob > 0:
-            t = 1.0 - TF._exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+            t = 1.0 - TF._exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
         else:
-            t1 = TF._exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
-            t2 = 1.0 - TF._exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+            t1 = TF._exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
+            t2 = 1.0 - TF._exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
             t = 0.5 * (t1 + t2)
             # signed: negative where the two overlap (read by the separated treatment of overlaps)
             gedge[e] = (t2 - t1) * math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -501,10 +513,11 @@ def _cross(ea, eb, points, per, L, owner, codes, centers, R, P, planes, nfaces, 
 
 
 @njit(cache=True)
-def _decompose(bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin, fill, tets, mat, cell, wside, wn, aside):
-    """The cut of the background tetrahedra bt (corners in rising order; te: their six cut edges or -1, in the
-    order (0,1) (0,2) (0,3) (1,2) (1,3) (2,3)). Returns (tetrahedra, tetrahedra holding two or more particles)."""
-    nt, nfilm = 0, 0
+def _cut_range(t0, t1, bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin, fill, tets, mat, cell, ri, rv, nt, nr):
+    """The cut of the background tetrahedra bt[t0:t1] (corners in rising order; te: their six cut edges or -1, in the
+    order (0,1) (0,2) (0,3) (1,2) (1,3) (2,3)), written from tetrahedron nt and film entry nr (tetfem._tri_film) on; fill
+    False: only counted. Returns (tetrahedra, entries, tetrahedra holding two or more particles)."""
+    nfilm = 0
     v = np.empty(4, np.int64)
     o = np.empty(4, np.int64)
     lb = np.empty(4, np.int64)
@@ -522,7 +535,7 @@ def _decompose(bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin, 
     pid = np.empty((8, 4), np.int64)
     prk = np.empty((8, 4), np.int64)
     pln = np.empty(8, np.int64)
-    for t in range(bt.shape[0]):
+    for t in range(t0, t1):
         for m in range(4):
             v[m] = bt[t, m]
             o[m] = owner[v[m]]
@@ -541,11 +554,166 @@ def _decompose(bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin, 
                 ed[m, m2] = te[t, q]
                 ed[m2, m] = te[t, q]
                 q += 1
-        nt, ng = TF._cut_tet(fill, tets, mat, cell, nt, t, v, X, o, lb, ed, nn, tcut, gedge, film, gmin, wside, wn,
-                             sid, mid, rk, cx, dr, pr, rr, xs, ys, pid, prk, pln, aside)
+        nt, ng, nr = TF._cut_tet(fill, tets, mat, cell, nt, t, v, X, o, lb, ed, nn, tcut, gedge, film, gmin, ri, rv, nr,
+                                 sid, mid, rk, cx, dr, pr, rr, xs, ys, pid, prk, pln)
         if ng >= 2:
             nfilm += 1
-    return nt, nfilm
+    return nt, nr, nfilm
+
+
+@njit(cache=True, parallel=True)
+def _cut_all(edge, q0, q1, bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin, fill, tets, mat, cell, ri, rv, nt,
+             nr, nfilm):
+    """_cut_range of the parts q0 .. q1 - 1 (borders edge) at once: counted into nt[q + 1], nr[q + 1], or written from
+    nt[q], nr[q] - nr[q0] on; entries left over (the count is a bound) get the edge -1."""
+    for q in prange(q0, q1):
+        r = nr[q] - nr[q0] if fill else 0
+        a, b, c = _cut_range(edge[q], edge[q + 1], bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin, fill,
+                             tets, mat, cell, ri, rv, nt[q] if fill else 0, r)
+        nfilm[q] = c
+        if fill:
+            for s in range(b, nr[q + 1] - nr[q0]):
+                ri[s, 0] = -1
+        else:
+            nt[q + 1], nr[q + 1] = a, b
+
+
+ENTRIES = 4_000_000          # film entries held at a time (56 bytes each)
+
+
+def _decompose(bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin, wside, wn, aside):
+    """The cut of the background tetrahedra on every core (5.18.0): (tets, mat, tetrahedra holding two or more
+    particles). The parts write their tetrahedra side by side and their films' weights as entries, which are then added
+    to the edges in the order of the tetrahedra."""
+    k = min(4 * get_num_threads(), max(len(bt) // 2000, 1))
+    k = max(k, int(len(bt) // 200_000) + 1)
+    edge = FK.chunks(len(bt), k)
+    nt, nr, nf = np.zeros(k + 1, np.int64), np.zeros(k + 1, np.int64), np.zeros(k, np.int64)
+    args = (bt, te, points, per, L, owner, lab, nn, tcut, gedge, film, gmin)
+    _cut_all(edge, 0, k, *args, False, np.zeros((1, 4), np.int64), np.zeros(1, np.uint8), np.zeros(1, np.int32),
+             np.zeros((1, 2), np.int64), np.zeros((1, 5)), nt, nr, nf)
+    np.cumsum(nt, out=nt)
+    np.cumsum(nr, out=nr)
+    tets, mat = np.empty((int(nt[-1]), 4), np.int64), np.empty(int(nt[-1]), np.uint8)
+    cell = np.empty(int(nt[-1]), np.int32)
+    q = 0
+    while q < k:
+        e = max(q + 1, int(np.searchsorted(nr, nr[q] + ENTRIES, side="right")) - 1)
+        m = int(nr[e] - nr[q])
+        ri, rv = np.empty((max(m, 1), 2), np.int64), np.empty((max(m, 1), 5))
+        _cut_all(edge, q, e, *args, True, tets, mat, cell, ri, rv, nt, nr, nf)
+        TF._add_film(ri, rv, 0, m, wside, wn, aside)
+        q = e
+    return tets, mat, int(nf.sum())
+
+
+# ---------------------------------------------------------------- the background mesh's cut tetrahedra and edges
+_SIX = np.array([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]], np.int64)
+
+
+@njit(cache=True, parallel=True)
+def _order(bt, owner, cut):
+    """The corners of every tetrahedron in rising order, and whether they lie in different particles."""
+    for t in prange(bt.shape[0]):
+        a, b, c, d = bt[t, 0], bt[t, 1], bt[t, 2], bt[t, 3]
+        if a > b:
+            a, b = b, a
+        if c > d:
+            c, d = d, c
+        if a > c:
+            a, c = c, a
+        if b > d:
+            b, d = d, b
+        if b > c:
+            b, c = c, b
+        bt[t, 0], bt[t, 1], bt[t, 2], bt[t, 3] = a, b, c, d
+        o = owner[a]
+        cut[t] = owner[b] != o or owner[c] != o or owner[d] != o
+
+
+@njit(cache=True, parallel=True)
+def _edge_lists(ct, owner, nn, nq, ptr, item):
+    """For every node the cut edges that rise from it, one entry per tetrahedron (tetrahedron * 6 + edge): counted into
+    ptr[v + 1] (item empty), or written from ptr[v] on. Each part of the nodes reads all tetrahedra."""
+    fill = item.shape[0] > 0
+    for q in prange(nq):
+        a, b = q * nn // nq, (q + 1) * nn // nq
+        for t in range(ct.shape[0]):
+            for s in range(6):
+                v = ct[t, _SIX[s, 0]]
+                if a <= v and v < b and owner[v] != owner[ct[t, _SIX[s, 1]]]:
+                    if fill:
+                        item[ptr[v]] = 6 * t + s
+                        ptr[v] += 1
+                    else:
+                        ptr[v + 1] += 1
+
+
+@njit(cache=True, parallel=True)
+def _edge_ids(ct, ptr, item, edge, start, ea, eb, te):
+    """The different edges of every node by their other end: counted into start[v + 1] (ea empty), or numbered from
+    start[v] on, their ends in ea and eb and their numbers in te."""
+    fill = ea.shape[0] > 0
+    for q in prange(edge.shape[0] - 1):
+        cap = 16
+        for v in range(edge[q], edge[q + 1]):
+            cap = max(cap, ptr[v + 1] - ptr[v])
+        buf = np.empty(cap + 1, np.int64)
+        for v in range(edge[q], edge[q + 1]):
+            n = 0
+            for s in range(ptr[v], ptr[v + 1]):
+                n = FK._put(buf, n, ct[item[s] // 6, _SIX[item[s] % 6, 1]])
+            if not fill:
+                start[v + 1] = n
+                continue
+            for s in range(n):
+                ea[start[v] + s], eb[start[v] + s] = v, buf[s]
+            for s in range(ptr[v], ptr[v + 1]):
+                t, m = item[s] // 6, item[s] % 6
+                te[t, m] = start[v] + FK._at(buf, 0, n, ct[t, _SIX[m, 1]])
+
+
+def _edges(ct, owner, nn):
+    """The cut edges of the tetrahedra ct: (lower end, higher end) in rising order, and for every tetrahedron the numbers
+    of its six edges (-1: not cut), in the order of _SIX."""
+    te = np.full((len(ct), 6), -1, np.int64)
+    ptr = np.zeros(nn + 1, np.int64)
+    nq = max(1, min(get_num_threads(), 32))
+    _edge_lists(ct, owner, nn, nq, ptr, np.zeros(0, np.int64))
+    np.cumsum(ptr, out=ptr)
+    if not ptr[-1]:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64), te
+    item = np.empty(int(ptr[-1]), np.int64)
+    _edge_lists(ct, owner, nn, nq, ptr[:-1].copy(), item)
+    edge = np.searchsorted(ptr, np.linspace(0, int(ptr[-1]), FK.CHUNKS + 1)).astype(np.int64)
+    edge[0], edge[-1] = 0, nn
+    edge = np.maximum.accumulate(edge)
+    start = np.zeros(nn + 1, np.int64)
+    none = np.zeros(0, np.int64)
+    _edge_ids(ct, ptr, item, edge, start, none, none, te)
+    np.cumsum(start, out=start)
+    ea, eb = np.empty(int(start[-1]), np.int64), np.empty(int(start[-1]), np.int64)
+    _edge_ids(ct, ptr, item, edge, start, ea, eb, te)
+    return ea, eb, te
+
+
+@njit(cache=True, parallel=True)
+def _voxels_of(tets, points, per, L, h, cells, cell):
+    """The voxel the centre of every tetrahedron lies in."""
+    for t in prange(tets.shape[0]):
+        c = np.int64(0)
+        for a in range(3):
+            p = points[tets[t, 0], a]
+            x = p
+            for m in range(1, 4):
+                d = points[tets[t, m], a] - p
+                if per[a]:
+                    d -= L[a] * math.floor(d / L[a] + 0.5)
+                x += 0.25 * d
+            i = int(math.floor(x / h))
+            i = i % cells[a] if per[a] else min(max(i, 0), cells[a] - 1)
+            c = c * cells[a] + i
+        cell[t] = c
 
 
 def plan(N, h, ginfo, nz=None, res=4.0, refine=None, max_refine=3, coarsest=None):
@@ -605,7 +773,7 @@ def count_cells(N, h, ginfo, nz=None, res=4.0, refine=None, contact=1, coarsest=
     idx = np.zeros(max(int(ptr[-1]), 1), np.int64)
     fillp = ptr.copy()
     _root_lists(nroot, S, centers, ext, gper, True, fillp, idx)
-    leaves = _octree(nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev, w, int(contact), ptr, idx, nk, grow)
+    leaves = _leaves(nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev, w, int(contact), ptr, idx, nk, grow)
     leaves = _balance(leaves, nf, per, lmax)
     return int(len(leaves)), int(np.prod(nf))
 
@@ -648,7 +816,7 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     idx = np.zeros(max(int(ptr[-1]), 1), np.int64)
     fillp = ptr.copy()
     _root_lists(nroot, S, centers, ext, gper, True, fillp, idx)
-    leaves = _octree(nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev, w, int(contact), ptr, idx, nk, grow)
+    leaves = _leaves(nroot, lmax, s0, codes, centers, R, P, planes, nfaces, Lg, gper, lev, w, int(contact), ptr, idx, nk, grow)
     leaves = _balance(leaves, nf, per, lmax)
     xyz, bt = _tets(leaves, nf, per)
     points0 = xyz.astype(float) * (0.5 * s0)
@@ -662,19 +830,11 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     has = owner > 0
     lab[has] = np.asarray(mat_of_phase, np.int64)[parts["phase"].astype(np.int64)[owner[has] - 1]]
     # the cut edges
-    bt = np.sort(bt, axis=1)
-    ot = owner[bt]
-    cutm = (ot != ot[:, :1]).any(axis=1)
+    cutm = np.empty(len(bt), np.bool_)
+    _order(bt, owner, cutm)
     ct = bt[cutm]
-    pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
-    keys = np.stack([ct[:, a] * nn + ct[:, b] for a, b in pairs], axis=1)
-    iscut = np.stack([owner[ct[:, a]] != owner[ct[:, b]] for a, b in pairs], axis=1)
-    uk, inv = np.unique(keys[iscut], return_inverse=True)
-    ne = int(len(uk))
-    te = np.full(keys.shape, -1, np.int64)
-    te[iscut] = inv
-    del keys, inv
-    ea, eb = uk // nn, uk % nn
+    ea, eb, te = _edges(ct, owner, nn)
+    ne = int(len(ea))
     cpt = np.zeros((max(ne, 1), 3))
     tcut = np.zeros(max(ne, 1))
     gedge = np.zeros(max(ne, 1))
@@ -703,39 +863,24 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     wside = np.zeros((max(ne, 1), 2))
     wn = np.zeros((max(ne, 2), 2, 3))
     aside = np.zeros((max(ne, 1), 2))
-    ntc, nfilm = _decompose(ct, te, points0, per, Lg, owner, lab, nn, tcut, gedge, film_e, gmin, False,
-                            np.zeros((1, 4), np.int64), np.zeros(1, np.uint8), np.zeros(1, np.int32), wside, wn, aside)
-    tets_c = np.empty((ntc, 4), np.int64)
-    mat_c = np.empty(ntc, np.uint8)
-    _decompose(ct, te, points0, per, Lg, owner, lab, nn, tcut, gedge, film_e, gmin, True, tets_c, mat_c,
-               np.empty(ntc, np.int32), wside, wn, aside)
+    tets_c, mat_c, nfilm = _decompose(ct, te, points0, per, Lg, owner, lab, nn, tcut, gedge, film_e, gmin, wside, wn, aside)
     plain = bt[~cutm]
     tets = np.concatenate([plain, tets_c])
     mat = np.concatenate([lab[plain[:, 0]].astype(np.uint8), mat_c])
     del plain, tets_c, mat_c, ct, te
     used = np.zeros(nn + 3 * ne, np.bool_)
     used[:nn] = True
-    used[tets.ravel()] = True
+    TF._mark(tets, used)
     new = np.cumsum(used) - 1
-    tets = new[tets]
+    TF._renumber(tets, new)
     cut_ids = np.flatnonzero(used[nn:])
     points = np.concatenate([points0, cpt[cut_ids // 3]])
     points, fe, springs, sw, sa, sn, slab, iface, ia, ilab = TF._springs(nn, ne, used, new, film_e, wside, wn, aside,
                                                                         cpt, points, lut, oa_e, ob_e)
     # the voxel each tetrahedron's centre lies in
     cells = np.array([N, N, nzv], np.int64)
-    p0 = points[tets[:, 0]]
-    cen = p0.copy()
-    for m in range(1, 4):
-        dd = points[tets[:, m]] - p0
-        for a in range(3):
-            if per[a]:
-                dd[:, a] -= Lg[a] * np.floor(dd[:, a] / Lg[a] + 0.5)
-        cen += 0.25 * dd
-    ci = np.floor(cen / h).astype(np.int64)
-    for a in range(3):
-        ci[:, a] = ci[:, a] % cells[a] if per[a] else np.clip(ci[:, a], 0, cells[a] - 1)
-    cell = ((ci[:, 0] * cells[1] + ci[:, 1]) * cells[2] + ci[:, 2]).astype(np.int32)
+    cell = np.empty(len(tets), np.int32)
+    _voxels_of(tets, points, per, Lg, float(h), cells, cell)
     levels = np.bincount(leaves[:, 3], minlength=lmax + 1)
     clamped = int(np.count_nonzero((tcut[:ne] <= delta * (1 + 1e-9)) | (tcut[:ne] >= 1 - delta * (1 + 1e-9)))) if ne else 0
     mesh = {"points": points, "tets": tets, "mat": mat, "cell": cell, "n": cells + (~per).astype(np.int64),

@@ -32,7 +32,10 @@ from __future__ import annotations
 import time
 
 import numpy as np
+from numba import njit
 from scipy import ndimage
+
+from . import voxops as VX
 
 K_B = 1.380649e-23
 
@@ -42,6 +45,75 @@ def cunningham(d_p_m, mean_free_path_m):
     feels less drag than Stokes' law predicts."""
     kn = 2.0 * mean_free_path_m / np.maximum(d_p_m, 1e-12)
     return 1.0 + kn * (1.257 + 0.4 * np.exp(-1.1 / np.maximum(kn, 1e-12)))
+
+
+@njit(cache=True)
+def _at(u, x, y, z, out):
+    """_sample at one point: trilinear, the field's edge values held outside (scipy's order 1, mode "nearest")."""
+    n0, n1, n2 = u.shape[0], u.shape[1], u.shape[2]
+    x = min(max(x, 0.0), n0 - 1.0)
+    y = min(max(y, 0.0), n1 - 1.0)
+    z = min(max(z, 0.0), n2 - 1.0)
+    i, j, k = int(np.floor(x)), int(np.floor(y)), int(np.floor(z))
+    a, b, c = x - i, y - j, z - k
+    i1, j1, k1 = min(i + 1, n0 - 1), min(j + 1, n1 - 1), min(k + 1, n2 - 1)
+    for q in range(3):
+        out[q] = ((1 - a) * ((1 - b) * ((1 - c) * u[i, j, k, q] + c * u[i, j, k1, q])
+                             + b * ((1 - c) * u[i, j1, k, q] + c * u[i, j1, k1, q]))
+                  + a * ((1 - b) * ((1 - c) * u[i1, j, k, q] + c * u[i1, j, k1, q])
+                         + b * ((1 - c) * u[i1, j1, k, q] + c * u[i1, j1, k1, q])))
+
+
+@njit(cache=True, nogil=True)
+def _walk(u, dist_vox, pos, vel, rng, dt, tau, sig, r_p_vox, voxel_m, axis, hi, max_steps, state, keep, tr, tn):
+    """The particles' steps (track): state 0 inside, 1 captured, 2 passed, 3 back out of the inlet. The random numbers
+    are drawn as NumPy fills (particles still inside, 3): one stream, the particles in their order (5.18.0: in
+    compiled code, so that the sizes run side by side on the job's cores; up to 5.17.4 each step was a round of NumPy
+    calls on one). tr, tn: the first `keep` particles' positions and their number."""
+    n = pos.shape[0]
+    shape = u.shape
+    decay = np.exp(-dt / tau) if tau > 0 else 0.0
+    uf = np.empty(3)
+    st = np.empty(3)
+    xi = np.empty((n, 3))
+    for _ in range(max_steps):
+        some = False
+        if sig > 0:
+            for i in range(n):
+                if state[i] == 0:
+                    xi[i, 0] = rng.normal(0.0, sig)
+                    xi[i, 1] = rng.normal(0.0, sig)
+                    xi[i, 2] = rng.normal(0.0, sig)
+        for i in range(n):
+            if state[i] != 0:
+                continue
+            some = True
+            _at(u, pos[i, 0], pos[i, 1], pos[i, 2], uf)
+            for q in range(3):
+                v = uf[q] + (vel[i, q] - uf[q]) * decay
+                vel[i, q] = v
+                st[q] = pos[i, q] + v * dt / voxel_m + (xi[i, q] if sig > 0 else 0.0)
+                if q != axis:
+                    st[q] = st[q] % shape[q]
+            if st[axis] > hi[axis]:
+                state[i] = 2
+                continue
+            if st[axis] < 0.0:
+                state[i] = 3
+                continue
+            for q in range(3):
+                pos[i, q] = st[q]
+            if i < keep and tn[i] < tr.shape[1]:
+                for q in range(3):
+                    tr[i, tn[i], q] = st[q]
+                tn[i] += 1
+            a = int(min(max(st[0], 0.0), hi[0]))
+            b = int(min(max(st[1], 0.0), hi[1]))
+            c = int(min(max(st[2], 0.0), hi[2]))
+            if dist_vox[a, b, c] <= r_p_vox:
+                state[i] = 1
+        if not some:
+            break
 
 
 def _sample(field, pts):
@@ -103,54 +175,19 @@ def track(u_field, mask, dist_vox, voxel_m, d_p_m, gas, U0, axis=0, n_particles=
         dt = min(dt, 0.3 * (0.5 * voxel_m) ** 2 / D)
     hi = shape - 1e-6
 
-    lateral = [k for k in range(3) if k != axis]
-    alive = np.ones(len(pos), bool)
-    captured = np.zeros(len(pos), bool)
-    passed = np.zeros(len(pos), bool)
-    returned = np.zeros(len(pos), bool)
-    tracks = [[p.copy()] for p in pos[:keep_tracks]]
-    caught_track = np.zeros(max(keep_tracks, 0), bool)
-    for _ in range(int(max_steps)):
-        idx = np.flatnonzero(alive)
-        if idx.size == 0:
-            break
-        uf = _sample(u_field, pos[idx])
-        # exponential integrator for the drag: exact for a constant fluid
-        # velocity over the step, and stable when tau is far below dt
-        decay = np.exp(-dt / tau) if tau > 0 else 0.0
-        v = uf + (vel[idx] - uf) * decay
-        step = v * dt / voxel_m                           # metres -> voxels
-        if D > 0:
-            step += rng.normal(0.0, np.sqrt(2.0 * D * dt) / voxel_m, size=(idx.size, 3))
-        nxt = pos[idx] + step
-        vel[idx] = v
-        # the RVE repeats sideways, so a particle leaving through a lateral face
-        # re-enters on the opposite one instead of being counted as lost
-        for k in lateral:
-            nxt[:, k] = np.mod(nxt[:, k], shape[k])
-        along = nxt[:, axis]
-        # leaving downstream is penetration; diffusing back out of the inlet is
-        # not - such a particle never entered the filter and must not be counted
-        # as having passed through it
-        out_far = along > hi[axis]
-        out_back = along < 0.0
-        gone = out_far | out_back
-        inb = ~gone
-        vox = np.clip(nxt, 0, hi).astype(int)
-        # the distance transform gives the clearance to the solid, so one
-        # lookup decides interception for any particle size
-        clear = dist_vox[vox[:, 0], vox[:, 1], vox[:, 2]]
-        hit = inb & (clear <= r_p_vox)
-        pos[idx] = np.where(inb[:, None], nxt, pos[idx])
-        for j, i in enumerate(idx):
-            if i < keep_tracks and inb[j]:
-                tracks[i].append(pos[i].copy())
-                if hit[j]:
-                    caught_track[i] = True
-        captured[idx[hit]] = True
-        passed[idx[out_far]] = True
-        returned[idx[out_back]] = True
-        alive[idx[hit | gone]] = False
+    state = np.zeros(len(pos), np.int64)
+    keep_tracks = min(int(keep_tracks), len(pos))
+    tr = np.empty((keep_tracks, int(max_steps) + 1, 3))
+    tn = np.ones(max(keep_tracks, 1), np.int64)
+    tr[:, 0] = pos[:keep_tracks]
+    _walk(np.ascontiguousarray(u_field), np.ascontiguousarray(dist_vox), pos, np.ascontiguousarray(vel), rng, float(dt),
+          float(tau), float(np.sqrt(2.0 * D * dt) / voxel_m) if D > 0 else 0.0, np.float32(r_p_vox), float(voxel_m),
+          int(axis),
+          np.asarray(hi, float), int(max_steps), state, keep_tracks, tr, tn)
+    alive, captured, passed, returned = (state == q for q in (0, 1, 2, 3))
+    tracks = [tr[q, :tn[q]].copy() for q in range(keep_tracks)]
+    caught_track = captured[:keep_tracks]
+    del tr
     n = len(pos)
     resolved = int(captured.sum() + passed.sum())
     eff = float(captured.sum()) / resolved if resolved else None
@@ -181,7 +218,7 @@ def analyse(u_field, mask, voxel_um, gas, options, K_m2=None, log=None, want_tra
         return {"error": "The velocity field is zero"}, []
     u = u * (U0 / mean_u)
 
-    dist_vox = ndimage.distance_transform_edt(mask).astype(np.float32)
+    dist_vox = VX.edt(mask).astype(np.float32)
     diameters = [float(d) for d in (options.get("diameters_um")
                  or [0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 5.0])]
     n_particles = int(options.get("n_particles", 200))
@@ -190,12 +227,21 @@ def analyse(u_field, mask, voxel_um, gas, options, K_m2=None, log=None, want_tra
     thickness_m = mask.shape[axis] * voxel_m
 
     rows, paths = [], []
-    for i, d_um in enumerate(sorted(diameters)):
+
+    def one(q):
         # a few trajectories are kept for every size: which size is the
         # interesting one only becomes clear once the efficiencies are known
-        r = track(u, mask, dist_vox, voxel_m, d_um * 1e-6, gas, U0, axis=axis,
-                  n_particles=n_particles, temperature_K=T, rho_p=rho_p, seed=1000 + i,
-                  keep_tracks=want_tracks)
+        i, d_um = q
+        return track(u, mask, dist_vox, voxel_m, d_um * 1e-6, gas, U0, axis=axis,
+                     n_particles=n_particles, temperature_K=T, rho_p=rho_p, seed=1000 + i,
+                     keep_tracks=want_tracks)
+    # the sizes side by side, each with a random stream of its own (5.18.0)
+    from concurrent.futures import ThreadPoolExecutor
+    from .solvers.conduction import _threads
+    sizes = list(enumerate(sorted(diameters)))
+    with ThreadPoolExecutor(max(1, min(len(sizes), _threads()))) as ex:
+        done = list(ex.map(one, sizes))
+    for (i, d_um), r in zip(sizes, done):
         if r is None:
             continue
         # Stokes number on the pore scale: the classic impaction parameter

@@ -6,9 +6,10 @@ each analysis are now queued as soon as it finishes and drawn by a separate
 process while the next analysis solves; a listener thread reports each one
 the moment it is written, so the browser shows it then. The end of the run
 waits for the queue and renders only what is still missing, so the total
-time is not longer than before. Since 5.5.1 two or three processes draw from
-the one queue (as the free memory allows), so the figures still due when the
-last analysis ends take a half or a third of the time.
+time is not longer than before. Since 5.5.1 several processes draw from the
+one queue - since 5.18.0 one per four cores of the run, up to eight (three
+before), as the free memory allows - so the figures still due when the last
+analysis ends take that fraction of the time.
 """
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ import os
 import queue
 import threading
 import time
+
+MAX_PROCS = 8
 
 
 def _loop(q_in, q_out, threads):
@@ -42,8 +45,8 @@ def _loop(q_in, q_out, threads):
 
 
 def _n_procs():
-    """Figure processes: up to three, a core of the run each beyond the
-    solves, and about 1.5 GB of free memory each (a large scene)."""
+    """Figure processes: one per four cores of the run, eight at most, with
+    about 1.5 GB of free memory each (a large scene)."""
     try:
         cores = int(os.environ.get("MPSIM_JOB_CORES") or os.environ.get("NUMBA_NUM_THREADS") or 0) or (os.cpu_count() or 1)
     except ValueError:
@@ -53,7 +56,7 @@ def _n_procs():
         free = psutil.virtual_memory().available
     except Exception:                                                # noqa: BLE001
         free = 4e9
-    return max(1, min(3, cores // 4, int(free // 1.5e9)))
+    return max(1, min(MAX_PROCS, cores // 4, int(free // 1.5e9)))
 
 
 class FigureWorker:

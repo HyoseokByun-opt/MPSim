@@ -152,20 +152,9 @@ def _mean_ci(samples):
 
 def _label_stats(field, labels, table):
     """Mean, 99th percentile and maximum of a field in every region."""
-    out = []
-    lab = np.asarray(labels)
-    fld = np.asarray(field)
-    for li, t in enumerate(table):
-        m = lab == li
-        if not m.any():
-            continue
-        v = fld[m]
-        v = v[np.isfinite(v)]
-        if v.size == 0:
-            continue
-        out.append({"label": t["name"], "mean": float(v.mean()), "p99": float(np.percentile(v, 99)),
-                    "max": float(v.max()), "min": float(v.min())})
-    return out
+    n, mean, mn, mx, p = FO.summary(field, labels, len(table), (99,))
+    return [{"label": t["name"], "mean": float(mean[li]), "p99": float(p[li, 0]), "max": float(mx[li]), "min": float(mn[li])}
+            for li, t in enumerate(table) if n[li]]
 
 
 class Progress:
@@ -907,7 +896,10 @@ def jammed_packing(phases, log=None, should_stop=None):
     import inspect
     import tempfile
     tot = sum(float(p.get("vf", 0) or 0) for p in phases) or 1.0
-    skip = {"vf", "fraction", "name", "color", "colour", "material_id", "props", "label"}
+    # what the packing does not depend on: the content of the run and the phase's properties. The resistances were part of
+    # the key up to 5.17.4, so every R_int and R_c of a calibration or a DOE packed the same platelets again (4 min each)
+    skip = {"vf", "vf_total", "fraction", "fines", "fines_mode", "name", "color", "colour", "material_id", "props", "label", "r_int",
+            "r_contact", "rc_elec", "stack_layers", "size_unit"}
     desc = [dict({k: v for k, v in p.items() if k not in skip}, vf_rel=round(float(p.get("vf", 0) or 0) / tot, 6))
             for p in phases]
     try:
@@ -1102,7 +1094,7 @@ def electrical_subnet(spec, net, sig_part, matrix_sig, log):
             sub.update(rcm=rcm, rc_pair=rc_pair,
                        sigma_network_est=CT.network_sigma(net["pairs"], s_e, sig_part, rc_pair, net["t0"]))
         return sub
-    pr, sel, info = net["pairs"], net["sel"], net["info"]
+    pr, sel = net["pairs"], net["sel"]
     use = _contact_use(net, sig_part, matrix_sig, "electrical")
     conductive = np.asarray(sig_part, float) >= CONTACT_CONTRAST["electrical"] * max(float(matrix_sig), 1e-300)
     ja, jb, jd = net["joined"]
@@ -2203,7 +2195,8 @@ _LIVE = {"dir": None}                   # the live/ folder of the run going on i
 
 class _DemProcess:
     """The particle dynamics running on the GPU in its own process while this
-    process solves the RVE flow on the CPU cores."""
+    process solves the RVE flow (FANS: its GPU worker where one runs, else the
+    CPU cores)."""
 
     def __init__(self, spec, solid, phi, vo, viewer, log, eta_int=None, start=None, spheres_at=None):
         import multiprocessing as mp
@@ -3110,13 +3103,16 @@ def methods_used(spec):
     tetrahedral mesh cannot be made of goes to the finite volume and FANS (_cond_solve, _elastic), anisotropic
     materials (k_x / k_y / k_z, stacked platelets) take the thermal conductivity to the finite volume with their
     tensors, and a film's elasticity is FANS. The options alone overstated a hollow-silica case 40-fold (135 GB of
-    FEM it never built) and a BN-stack DOE case by 18 GB."""
+    FEM it never built) and a BN-stack DOE case by 18 GB. turned_k: particles whose conductivity turns with them."""
     o = spec["options"]
+    turned = any(t["kind"] == "core" and t["phase"] is not None
+                 and (M.k_axes(t["props"]) is not None or int(spec["phases"][t["phase"]].get("stack_layers", 1) or 1) > 1)
+                 for t in spec["labels"])
     th, co, el = o.get("thermal_method", "tet"), o.get("cond_method", "tet"), o.get("elastic_method", "tet")
     ov = o.get("tet_overlap", "separate")            # the planner's films_on_voxels (5.17.2)
     if tet_unsupported(spec):
         return {"thermal_method": "fv" if th == "tet" else th, "cond_method": "fv" if co == "tet" else co,
-                "elastic_method": "fans" if el == "tet" else el, "tet_overlap": ov}
+                "elastic_method": "fans" if el == "tet" else el, "tet_overlap": ov, "turned_k": turned}
     if th == "tet":
         for t in spec["labels"]:
             ph_ = spec["phases"][t["phase"]] if t["kind"] == "core" and t["phase"] is not None else None
@@ -3125,7 +3121,7 @@ def methods_used(spec):
                 break
     if el == "tet" and spec["rve"].get("film"):
         el = "fans"
-    return {"thermal_method": th, "cond_method": co, "elastic_method": el, "tet_overlap": ov}
+    return {"thermal_method": th, "cond_method": co, "elastic_method": el, "tet_overlap": ov, "turned_k": turned}
 
 
 def thermal_aniso(spec, labels, ginfo, gen_phases, h, log=None, own=None, aid=None):
@@ -4428,8 +4424,7 @@ def _cond_fields(key, viewer, labels, table, vals, pot, flux, d, h_um, with_vect
         sym = "|E|/E₀" if key == "dielectric" else "|H|/H₀"
         viewer.add_field(f"{key}_{d}_phi", pot, f"{name} potential ({D} gradient)", "-", grp)
         if flux is not None:
-            vv = np.asarray(vals, float)[labels]
-            evec = flux / vv[..., None] * L_m
+            evec = FO.over_value(flux, labels, L_m / np.asarray(vals, float))
             enh = FO.norm3(evec)
             # The enhancement worth looking at is on the low-permittivity side of
             # each interface, where the field concentrates: the matrix around a
@@ -4456,10 +4451,10 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     conduction-type properties x directions, PuMA's seven elastic load cases,
     the moisture diffusion of each direction, the Stokes and the diffusion
     solve of each direction in the open pores, the EMI admittivity at each
-    frequency and direction, and the ray casting. A heavy solve that keeps
-    one core busy (a Stokes direction) and light ones (FV conduction) run at
-    once on the cores of the job; each starts when its memory fits beside the
-    ones running. The stages that follow then find their solves done.
+    frequency and direction, and the ray casting. Heavy solves (a Stokes
+    direction) and light ones (FV conduction) run at once on the cores of the
+    job; each starts when its memory fits beside the ones running. The stages
+    that follow then find their solves done.
     Returns ({key: result}, {load: (Ceff, s, t, stats)}); empty when parallel
     solves are off, when there is only one problem or when only one worker
     fits in memory - the stages then solve in turn.
@@ -4484,12 +4479,15 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
     n_vox = int(labels.size)
     el_used = methods_used(spec)["elastic_method"]           # FANS where the tetrahedral mesh cannot be made
     mem_est = R.memory_estimate(labels.shape[0], set(need) | {"thermal"}, nz=labels.shape[2], elastic=el_used)
-    # memory of one solve of each kind, GB: rve.memory_estimate per voxel,
-    # Stokes from a measurement (PuMA's matrix-free solve held 0.64 GB on an
-    # 80^3 RVE, ~1.25 kB per voxel; the planner's 2.3 kB is its upper bound)
+    n_pore = (int(np.isin(flow["labels"], list(flow["void"])).sum()) if flow is not None and flow.get("labels") is not None
+              else n_vox)
+    # memory of one solve of each kind, GB: rve.memory_estimate per voxel;
+    # the Stokes flow and the diffusion by the pore voxels, whose multigrid
+    # hierarchy they hold (measured on 80^3 at 40 and 90 % pores, 2026-12-23:
+    # 2.0-2.1 kB and 0.47-0.50 kB per pore voxel)
     mem_of = {"fv": mem_est.get("conduction", n_vox * 230 / 1e9), "fe": n_vox * 230 / 1e9,
-              "elastic": n_vox * R.elastic_bytes(el_used) / 1e9, "stokes": n_vox * 1300 / 1e9,
-              "tort": n_vox * 230 / 1e9, "emi": n_vox * 2 * 230 / 1e9, "radiation": n_vox * 16 / 1e9}
+              "elastic": n_vox * R.elastic_bytes(el_used) / 1e9, "stokes": 2150 * n_pore / 1e9,
+              "tort": 500 * n_pore / 1e9, "emi": n_vox * 2 * 230 / 1e9, "radiation": n_vox * 16 / 1e9}
     for k in ("morph", "perc", "poros", "network", "grains"):
         mem_of[k] = n_vox * 100 / 1e9
     # the progress units the stages after the batch would have used for the
@@ -4506,6 +4504,8 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
             t["live_dir"] = _LIVE["dir"]
         if fn is PAR.cond_task:
             t["fv_solver"] = opts.get("fv_solver", "auto")          # where the finite volume runs (solvers/fv.py)
+            if kind == "fv" and not t.get("_fine"):
+                t["mem_gb"] = n_vox * R.fv_bytes(t.get("film"), (t.get("aniso") or {}).get("aid") is not None, t["d"]) / 1e9
         t["_units"] = units_of[kind] if units is None else units
         tasks.append((fn, t))
     for key in COND:
@@ -4605,6 +4605,9 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
         ebc = "film" if spec["rve"].get("film") else "periodic"
         cache = {}
         edirs = emi_directions(opts)
+        from .solvers import cv_gpu as CVG
+        on_card = CVG.wanted(n_vox, ebc)                    # the sweep as one task on the GPU (5.18.0)
+        sweep = []
         for i, fq in enumerate(freqs):
             X = emi_inputs(spec, table, fq, h, contact_mask)
             for d in edirs:
@@ -4616,9 +4619,18 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
                     t_ = {"kap": None, "vx": C["vx"], "rcpair": X["rcpair"], "links": C["links"], "cmask": "use",
                           "_bridged": X["bridged"]}
                 emi_pol[(i, d)] = pol
+                if on_card:
+                    sweep.append(dict(t_, i=i, d=d))
+                    continue
                 add(PAR.emi_task, "emi", dict(t_, i=i, d=d, bc=ebc, tol=min(opts["tol"], 1e-7),
                                               name=f"EMI {fq:.3g} Hz {'xyz'[d]}"),
                     units=1.0 / (len(edirs) * len(freqs)))
+        if sweep:
+            use = sweep[0].get("cmask")
+            add(PAR.emi_batch_task, "emi",
+                {"cases": [{k: v for k, v in c.items() if k not in ("cmask", "_bridged")} for c in sweep],
+                 "film": ebc == "film", "tol": min(opts["tol"], 1e-7), "_bridged": bool(sweep[0].get("_bridged")),
+                 "name": f"EMI, {len(sweep)} complex solves", **({"cmask": use} if use else {})}, units=1.0)
     # the structure analyses of the first realisation
     if first and struct is not None:
         void = list(struct.get("void") or [])
@@ -4785,6 +4797,7 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
         what = (f"{res['key']} {res['d']}" if "key" in res else f"elastic load {res['load']}" if "load" in res
                 else f"Stokes {res['d']}" if kind == "stokes" else f"diffusion {res['d']}" if kind == "tort"
                 else f"EMI {res['i']}/{'xyz'[res['d']]}" if kind == "emi"
+                else f"EMI, {len(res['cases'])} complex solves" if kind == "emi_batch"
                 else f"{res['what']} {res.get('gkey') or ''}".strip() if kind == "struct" else str(kind))
         sec = (res.get("r", {}).get("worker_seconds") or res.get("r", {}).get("seconds")
                or (res.get("stats") or {}).get("seconds") or 0.0)
@@ -4834,6 +4847,9 @@ def _prefetch(box, need, labels, table, spec, h, backend, gas_factor, area_ratio
             pre[("tort", res["d"])] = r
         elif kind == "emi":
             pre[("emi", res["i"], res["d"])] = {**res["r"], "policy": emi_pol.get((res["i"], res["d"]))}
+        elif kind == "emi_batch":
+            for c in res["cases"]:
+                pre[("emi", c["i"], c["d"])] = {**c["r"], "policy": emi_pol.get((c["i"], c["d"]))}
         elif kind == "radiation":
             pre[("radiation",)] = res["r"]
         elif kind == "struct":
@@ -4905,18 +4921,18 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
             log(f"    elasticity: {_count(elastic_contact_links(spec, ef.net, mesh, geo, E, nu)['n'], 'contact')} between "
                 f"particles as springs (Hertz 2 E* a normal, Mindlin 8 G* a tangential at the spot, bonded at small "
                 f"strain; the drawn gap closed through the matrix film around it)")
+        need_ = set(spec.get("analyses") or [])
         rt = TE.homogenize(mesh, E, nu, al, tol=tol, progress=cbt, should_stop=should_stop,
-                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th", log=log, links=lk)
+                           keep_thermal_stress=bool(first), stress_bc="free" if free else "th", log=log, links=lk,
+                           keep_u=bool(first) and "mechtest" in need_, keep_solver="moisture" in need_)
+        geo["u_loads"] = rt.pop("u_loads", None)          # for the mechanical test: the same problem at another strain
         stats = [dict(st, load=tnames[k]) for k, st in rt["stats"].items()]
         its = [st["iterations"] for st in rt["stats"].values()]
         log(f"    tetrahedral FE: {rt['n_tets']:,} tetrahedra, {rt['n_dof']:,} unknowns, 7 loads together, "
             f"{min(its)}-{max(its)} iterations ({rt['seconds']:.1f} s)")
         fields = None
         if rt.get("thermal_stress") is not None:
-            ts = rt.pop("thermal_stress")
-            fields = (np.stack([ts[0], ts[1], ts[2]], axis=-1).astype(np.float32),
-                      np.stack([ts[3], ts[4], ts[5]], axis=-1).astype(np.float32))
-            del ts
+            fields = list(rt.pop("thermal_stress"))          # xx yy zz yz xz xy
         r = {"C": rt["C"], "alpha": rt["alpha"], "sigma_th": rt["sigma_th"], "asymmetry": rt["asymmetry"],
              "stats": stats, "fields": fields, "void_phases": rt["void_phases"], "E_used": rt["E_used"],
              "nu_used": rt["nu_used"], "void_ratio": 1e-4, "method": "tet-fe", "tet_mesh": _tet_info(mesh),
@@ -5002,9 +5018,7 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
             log(f"    (FANS on the GPU worker failed: {rf['worker_note']} - solved on the CPU)")
         fields = None
         if rf.get("thermal_stress") is not None:
-            ts = rf.pop("thermal_stress")
-            fields = (np.stack([ts[0], ts[1], ts[2]], axis=-1), np.stack([ts[3], ts[4], ts[5]], axis=-1))
-            del ts
+            fields = list(rf.pop("thermal_stress"))
         r = {"C": rf["C"], "alpha": rf["alpha"], "sigma_th": rf["sigma_th"], "asymmetry": rf["asymmetry"],
              "stats": stats, "fields": fields, "void_phases": rf["void_phases"], "E_used": rf["E_used"],
              "nu_used": rf["nu_used"], "void_ratio": 1e-4, "method": "fans",
@@ -5021,14 +5035,14 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
         r["method"] = "fft"
     prog.end()
     if first and viewer is not None and r.get("fields"):
-        s, t = r["fields"]
+        six = r["fields"]
+        if len(six) == 2:                                    # PuMA: normal and shear stresses, three values a voxel
+            six = [f[..., k] for f in six for k in range(3)]
         dT = spec["options"]["delta_T"]
         bc = "free expansion" if spec["options"].get("thermal_bc") == "free" else "constrained"
         scale = dT * 1e-3          # GPa * ppm = kPa per K -> MPa for dT
-        sx, sy, sz = s[..., 0] * scale, s[..., 1] * scale, s[..., 2] * scale
-        tyz, txz, txy = t[..., 0] * scale, t[..., 1] * scale, t[..., 2] * scale
-        vm = np.sqrt(0.5 * ((sx - sy) ** 2 + (sy - sz) ** 2 + (sz - sx) ** 2) + 3 * (tyz ** 2 + txz ** 2 + txy ** 2))
-        hyd = (sx + sy + sz) / 3.0
+        vm, hyd = FO.von_mises(six, scale)
+        sz, txz = (np.asarray(six[k] * scale, np.float32) for k in (2, 4))
         grp = "Thermo-mechanical"
         viewer.add_field("cte_vm", vm, f"Thermal stress, von Mises (ΔT = {dT:g} K, {bc})", "MPa", grp)
         viewer.add_field("cte_hyd", hyd, f"Hydrostatic stress σm (ΔT = {dT:g} K, {bc})", "MPa", grp, diverging=True)
@@ -5036,12 +5050,13 @@ def _elastic_solve(labels, table, spec, h_um, backend, prog, log, event, should_
         viewer.add_field("cte_sxz", txz, f"Shear stress τxz (ΔT = {dT:g} K, {bc})", "MPa", grp, diverging=True)
         r["stress_stats"] = {"von_mises": _label_stats(vm, labels, table),
                              "hydrostatic": _label_stats(hyd, labels, table), "bc": bc}
-        del s, t, sx, sy, sz, tyz, txz, txy, vm, hyd
+        del six, sz, txz, vm, hyd
     r.pop("fields", None)
     return r
 
 
-def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, viewer, mesh=None, elinks=None):
+def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, viewer, mesh=None, elinks=None,
+               u_loads=None):
     """The stress fields of the mechanical test (mechtest.py): one solve at
     the test's macroscopic strain - on the tetrahedral mesh of the elasticity
     when it was solved there (5.13.0), FANS otherwise; their statistics per
@@ -5052,8 +5067,9 @@ def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, vie
     nu = S.label_values(table, "nu")
     tol = 1e-5 if spec["rve"]["quality"] == "fast" else 1e-6
     word = {"tension": "Tension", "compression": "Compression"}[mt["mode"]]
-    prog.stage("Mechanical test", f"{word} along {mt['axis']} · one solve at the test strain "
-               + ("on the tetrahedral mesh" if mesh is not None else "(FANS)"), units=1.0)
+    prog.stage("Mechanical test", f"{word} along {mt['axis']} · " + (
+        "from the six elastic loads on the tetrahedral mesh" if mesh is not None and u_loads is not None else
+        "one solve at the test strain " + ("on the tetrahedral mesh" if mesh is not None else "(FANS)")), units=1.0)
     try:
         import numba
         workers = int(numba.get_num_threads())
@@ -5068,7 +5084,7 @@ def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, vie
     b, c = [k for k in range(3) if k != a]
     if mesh is not None:
         rs = TE.strain_state(mesh, E, nu, Ev, tol=tol, progress=cb, should_stop=should_stop,
-                             links=elinks(E, nu) if elinks is not None else None)
+                             links=elinks(E, nu) if elinks is not None else None, loads=u_loads)
         sbar = rs["sbar"]
         info = {"iterations": rs["iterations"], "residual": rs["residual"], "converged": rs["converged"], "method": "tet-fe",
                 "seconds": rs["seconds"]}
@@ -5093,17 +5109,14 @@ def _mech_test(labels, table, spec, st, h_um, prog, log, event, should_stop, vie
         idx = np.arange(labels.shape[a], dtype=np.float32).reshape([-1 if k == a else 1 for k in range(3)])
         ua = ((Ev[a] * idx + u[a]) * h_um).astype(np.float32)
         del u
-    s *= 1e3                                                             # GPa -> MPa
-    vm = MT.von_mises(s).astype(np.float32)
-    saa = s[a].astype(np.float32)
+    vm, _hyd = FO.von_mises(s, 1e3)                                      # GPa -> MPa
+    del _hyd
+    saa = (s[a] * 1e3).astype(np.float32)
     # the local axial strain from each region's stress (isotropic regions)
-    eaa = np.empty(labels.shape, np.float32)
-    for li in np.unique(labels):
-        m = labels == li
-        eaa[m] = (s[a][m] - nu_used[li] * (s[b][m] + s[c][m])) / (E_used[li] * 1e3)
+    eaa = FO.axial_strain(s[a], s[b], s[c], labels, E_used, nu_used)
     del s
-    mask_m = labels == 0
-    q999 = float(np.percentile(vm[mask_m], 99.9)) if mask_m.any() else None
+    nm, _, _, _, pm_ = FO.summary(vm, labels, 1, (99.9,))
+    q999 = float(pm_[0, 0]) if nm[0] else None
     stats = {"von_mises": _label_stats(vm, labels, table), "axial_stress": _label_stats(saa, labels, table),
              "axial_strain": _label_stats(eaa, labels, table)}
     if viewer is not None:
@@ -5161,7 +5174,7 @@ def _thermomech_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact
     out = TM.run(labels, table, h_um, tm, k_vals, rpair=rpair, cmask=contact_mask if rcpair is not None else None,
                  thermal=bri, films=_el_films(labels, log),
                  rcpair=rcpair, log=log, progress=pr, should_stop=should_stop, tol=tol, keep_fields=viewer is not None,
-                 compare_uniform=tm["compare_uniform"], callback=cb)
+                 compare_uniform=tm["compare_uniform"], callback=cb, fv_mode=spec["options"].get("fv_solver", "auto"))
     f = out.pop("fields", None)
     T = out.pop("T", None)
     if viewer is not None and f is not None:
@@ -5263,7 +5276,8 @@ def _joule_solve(labels, table, spec, h_um, gas_factor, area_ratio, contact_mask
         log(f"    Joule heating, electric potential: {note_e} (sub-voxel bridges)")
     out = JH.run(labels, table, h_um, jo, sig_used, k_vals, rpair=rpair, thermal=bri,
                  cmask=contact_mask if rcpair is not None else None, rcpair=rcpair, log=log, progress=pr,
-                 should_stop=should_stop, keep_fields=viewer is not None, callback=cb, elec=elec)
+                 should_stop=should_stop, keep_fields=viewer is not None, callback=cb, elec=elec,
+                 fv_mode=spec["options"].get("fv_solver", "auto"))
     f = out.pop("fields", None)
     if viewer is not None and f is not None:
         grp = "Joule heating"
@@ -6043,7 +6057,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                     fwr["notes"] = notes_fw
                     ok = fwr["max_diff_db"] <= 1.0
                     checks.append({"id": "emi_fullwave", "group": "EMI",
-                                   "label": "Full-wave (openEMS) against the homogenised layer, 10-100 GHz",
+                                   "label": f"Full-wave ({fwr.get('engine') or 'openEMS'}) against the homogenised layer, "
+                                            f"10-100 GHz",
                                    "value": fwr["max_diff_db"], "target": 1.0, "unit": "dB",
                                    "status": "pass" if ok else ("warn" if notes_fw or fwr["max_diff_db"] <= 3.0 else "fail"),
                                    "note": f"{fwr['thickness_um']:.3g} µm slab of the RVE, {fwr['cells']:,} cells, "
@@ -6695,8 +6710,10 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                                     "directions": ["xyz"[d] for d in edirs], "bc": ebc}
             prog.end()
             if eo.get("fullwave"):
-                prog.stage("EMI · full-wave simulation", "openEMS FDTD of the RVE slab, voxel by voxel, 10-100 GHz",
-                           units=1.0)
+                fw_eng = eo.get("fullwave_engine", "builtin")
+                fw_name = "openEMS" if fw_eng == "openems" else "Full wave"
+                prog.stage("EMI · full-wave simulation", ("openEMS: " if fw_eng == "openems" else "") + "FDTD of the RVE slab, "
+                           "voxel by voxel, 10-100 GHz", units=1.0)
                 fw_last = {"t": 0.0}
 
                 def fwcb(tag, step, n_exc, e_db):
@@ -6710,7 +6727,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                         return
                     fw_last["t"] = now
                     frac = 0.02 if tag == "ref" else (0.03 + 0.96 * min(step / (1.25 * n_exc), 0.99) if n_exc else 0.03)
-                    event("solver", name=f"openEMS {'incident wave' if tag == 'ref' else 'RVE slab'} (energy)",
+                    event("solver", name=f"{fw_name}: {'incident wave' if tag == 'ref' else 'RVE slab'} (energy)",
                           it=int(step), res=10.0 ** (e_db / 10.0), target=1e-6, progress=prog.sub(frac))
                 # a conducting filler whose skin depth at the lowest
                 # full-wave frequency is below the voxel: the FDTD does not
@@ -6729,11 +6746,11 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                         f"the FDTD does not resolve its eddy currents and the homogenisation leaves them out, "
                         f"so the two can differ widely")
                 try:
-                    if not FW.find_openems():
+                    if fw_eng == "openems" and not FW.find_openems():
                         raise FileNotFoundError("openEMS is not installed (tools\\openEMS; 1_INSTALL.bat downloads it, "
                                                 "the offline package contains it)")
                     res_r["emi_fullwave"] = FW.check(labels, table, h, os.path.join(out_dir, "fullwave"), log=log,
-                                                     should_stop=should_stop, progress=fwcb)
+                                                     should_stop=should_stop, progress=fwcb, engine=fw_eng)
                     res_r["emi_fullwave"]["thin_skin"] = [{"name": nm_, "skin_um": dl_, "voxel_um": h}
                                                           for nm_, dl_ in thin_skin]
                     log(f"    full-wave simulation: largest SE difference to the homogenised slab "
@@ -6802,7 +6819,8 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 tet_el = res_r["cte"].get("method") == "tet-fe"
                 res_r["mechtest"] = _mech_test(labels, table, spec, st, h, prog, log, event, should_stop, viewer,
                                                mesh=(tet_geo or {}).get("mesh") if tet_el else None,
-                                               elinks=(tet_geo or {}).get("elinks") if tet_el else None)
+                                               elinks=(tet_geo or {}).get("elinks") if tet_el else None,
+                                               u_loads=(tet_geo or {}).pop("u_loads", None) if tet_el else None)
                 event("partial", key="mechtest", value=_clean(st["modulus_GPa"]))
                 live("mechtest")
 
@@ -6859,7 +6877,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                                       viewer, log, eta_int=(eta_c, eta_cb) if eta_cb == "closed form" else None,
                                       start=_dem_start(ginfo), spheres_at=visc_plan.get("spheres_at"))
                 log("    the particle dynamics runs on the GPU in its own process, at the same time as the flow "
-                    "solve below on the CPU cores")
+                    "solve below")
             if visc_plan["skip_rve"]:
                 sph_v = all(spec["phases"][i]["shape"] == "sphere" for i in solid_v)
                 why = (f"{'spheres' if sph_v else 'particles'} at {100 * visc_plan['phi']:.0f} vol%"
@@ -6875,7 +6893,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                 prog.end()
             else:
                 prog.stage("Viscosity · creeping flow of the resin around the fillers",
-                           "voxel FE (B-bar) · FFT-preconditioned CG · 3 shear planes + extension · CPU cores", units=4.0)
+                           "voxel FE (B-bar) · FFT-preconditioned CG · 3 shear planes + extension", units=4.0)
                 vnames = ["yz", "xz", "xy", "extension"]
 
                 def cbv(plane, it, res):
@@ -6887,14 +6905,15 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                         st_ = dem_job.status()
                         if st_:
                             event("stage", name="Viscosity · creeping flow of the resin around the fillers",
-                                  detail=f"voxel FE on the CPU cores, {plane} · at the same time on the GPU, {st_}",
+                                  detail=f"voxel FE, {plane} · at the same time on the GPU, {st_}",
                                   progress=prog.sub(min(k + 0.5, 3.99) / 4.0))
                 if first and _LIVE["dir"]:
                     cbv.snapshot = LV.Multi(_LIVE["dir"], "viscosity", "Viscosity, shear",
                                             "Resin velocity disturbance |v'| (wall speed per voxel)")
                 try:
                     vr = VI.effective_viscosity(labels, VI.phase_viscosities(table), tol=vtol, progress=cbv,
-                                                should_stop=should_stop, workers=vworkers, keep_field=first)
+                                                should_stop=should_stop, workers=vworkers, keep_field=first,
+                                                log=log)
                 except BaseException:
                     if dem_job is not None:              # stopped or failed: the GPU process ends too
                         dem_job.cancel()

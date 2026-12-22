@@ -22,6 +22,7 @@ import numpy as np
 from . import geometry as G
 from . import morphology as MO
 from . import shapes as SH
+from . import voxops as VX
 
 
 def _quantiles(v, w=None):
@@ -51,6 +52,8 @@ def analyse(spec, info, labels, table, h_um, want_structure_tensor=True, log=Non
     from .solvers.conduction import wrapping_axes
     if info.get("image"):
         return analyse_image(spec, info, labels, table, h_um, log=log)
+    from . import gpu_morph as GM
+    GM.begin(log)                                     # the notes of this analysis alone
     t0 = time.time()
     parts = info["particles"]
     L = float(info["L_um"])
@@ -141,8 +144,9 @@ def analyse(spec, info, labels, table, h_um, want_structure_tensor=True, log=Non
         out["matrix_ligament"] = sd
     out["seconds"] = time.time() - t0
     if log:
+        gn = GM.take_notes()
         log(f"    grain analysis: {sum(p.get('n_particles', 0) for p in out['phases'].values())} particles "
-            f"({time.time()-t0:.1f} s)")
+            f"({time.time()-t0:.1f} s" + (f"; {', '.join(gn)}" if gn else "") + ")")
     return out, lt
 
 
@@ -505,8 +509,7 @@ def write_psa_files(out_dir, report):
 def _periodic_components(mask):
     """Connected regions of a mask (faces shared, 6-connectivity), joined across the faces of the periodic box.
     Returns (labels int32 0 = none, number of regions)."""
-    from scipy import ndimage
-    lab, n = ndimage.label(mask)
+    lab, n = VX.label(mask)
     if n == 0:
         return lab, 0
     parent = np.arange(n + 1)
@@ -553,7 +556,7 @@ def separate(mask, h_um, log=None):
                 "speck_min_vox": 1.0, "semi_um": np.zeros((0, 3)), "axes": np.zeros((0, 3, 3))}
     # the largest inscribed radius sets how far a particle reaches across a face
     p0 = int(min(n.min() // 2, 16))
-    rmax = float(ndimage.distance_transform_edt(np.pad(mask, p0, mode="wrap")).max())
+    rmax = float(VX.edt(np.pad(mask, p0, mode="wrap")).max())
     pad = int(min(n.min() // 2, max(8, math.ceil(3.0 * rmax))))
     big = np.pad(mask, pad, mode="wrap")
     if log and big.size > 2e7:
@@ -561,12 +564,12 @@ def separate(mask, h_um, log=None):
         log(f"    separating the particles of a {' × '.join(str(x) for x in mask.shape)} image (padded by {pad} voxels "
             f"to {big.size / 1e6:.0f} M voxels) takes about {50 * big.size / 2**30:.1f} GB")
     from skimage.segmentation import watershed
-    dt = ndimage.distance_transform_edt(big).astype(np.float32)
+    dt = VX.edt(big).astype(np.float32)
     dt = ndimage.gaussian_filter(dt, 0.4, output=dt)
     # a maximum within 3 voxels (or a fifth of the largest radius) of a higher one is not a particle of its own
     r_peak = int(max(3, round(0.2 * rmax)))
     peaks = ps.filters.trim_nearby_peaks(ps.filters.find_peaks(dt, r_max=r_peak), dt)
-    reg = watershed(-dt, markers=ndimage.label(peaks > 0)[0], mask=big).astype(np.int32)
+    reg = watershed(-dt, markers=VX.label(peaks > 0)[0], mask=big).astype(np.int32)
     del dt, peaks
     reg[~big] = 0
     nl = int(reg.max())
@@ -658,6 +661,8 @@ def analyse_image(spec, info, labels, table, h_um, log=None):
     the matrix between them. Up to 5.10.0 the connected regions were the grains, so a packed powder read as fewer,
     larger grains than it holds."""
     from .solvers.conduction import wrapping_axes
+    from . import gpu_morph as GM
+    GM.begin(log)
     t0 = time.time()
     box, _ = particle_box(info)
     vol_box = float(np.prod(box))
@@ -736,9 +741,10 @@ def analyse_image(spec, info, labels, table, h_um, log=None):
         out["matrix_ligament"] = MO.size_distribution(lt, matrix, h_um, bins=14)
     out["seconds"] = time.time() - t0
     if log:
-        log(f"    grain analysis of the image: " + ", ".join(
+        gn = GM.take_notes()
+        log("    grain analysis of the image: " + ", ".join(
             f"{e['name']} {e['n_particles']} particles in {e.get('voxel', {}).get('clusters', {}).get('n_clusters', 0)} clusters"
-            for e in out["phases"].values()) + f" ({out['seconds']:.1f} s)")
+            for e in out["phases"].values()) + f" ({out['seconds']:.1f} s" + (f"; {', '.join(gn)}" if gn else "") + ")")
     return out, lt
 
 

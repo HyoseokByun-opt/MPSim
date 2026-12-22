@@ -130,6 +130,7 @@ def init_backend(prefer="auto", log=None):
                 why = "no NVIDIA GPU with CUDA found"
                 continue
             _TI["arch"], _TI["prefer"] = got, prefer
+            _TI["starts"] = _TI.get("starts", 0) + 1       # which Taichi program this is (gpu_morph keeps kernels by it)
             if got == "cuda":
                 said = "particle dynamics on the GPU (CUDA)"
             else:

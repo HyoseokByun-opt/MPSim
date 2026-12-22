@@ -95,7 +95,8 @@ FetchContent_Declare(amrex
     PATCH_COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_amrex.cmake)
 FetchContent_MakeAvailable(amrex)
 
-set(MPSIM_AMR_SOURCES src/main.cpp src/AmrGrid.cpp src/Conduction.cpp src/Particles.cpp src/Labels.cpp src/Fans.cpp src/FvCg.cpp)
+set(MPSIM_AMR_SOURCES src/main.cpp src/AmrGrid.cpp src/Conduction.cpp src/Particles.cpp src/Labels.cpp src/Fans.cpp src/FvCg.cpp
+                      src/CvCg.cpp)
 add_executable(mpsim_amr ${MPSIM_AMR_SOURCES})
 target_include_directories(mpsim_amr PRIVATE src)
 target_link_libraries(mpsim_amr PRIVATE AMReX::amrex_3d)

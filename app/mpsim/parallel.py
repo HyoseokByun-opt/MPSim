@@ -207,8 +207,22 @@ def emi_task(t):
                   "seconds": float(r.get("seconds", 0.0))}}
 
 
+def emi_batch_task(t):
+    """The complex admittivities of the whole sweep in one run on the GPU (cv_gpu.batch, 5.18.0)."""
+    from .solvers import cv_gpu as CG
+    _task_begin(t)
+    labels = np.ascontiguousarray(np.load(t["labels"], mmap_mode="r"))
+    cm = np.load(t["cmask"]) if t.get("cmask") else None
+    t0 = time.time()
+    got = CG.batch(labels, t["cases"], cm, t["film"], t["tol"], callback=lambda q, it, res: _poll_threads())
+    return {"kind": "emi_batch", "r": {"seconds": time.time() - t0, "device": got[0]["device"]},
+            "cases": [{"i": c["i"], "d": c["d"], "r": {"kappa": complex(r["kappa"]), "iterations": r["iterations"],
+                                                       "converged": r["converged"], "seconds": r["seconds"]}}
+                      for c, r in zip(t["cases"], got)]}
+
+
 def radiation_task(t):
-    """Ray casting of the pore space (one task: PuMA's casting runs on one core)."""
+    """Ray casting of the pore space (one task: the rays of all three axes come from the same sources)."""
     from .solvers import puma_backend as PB
     _task_begin(t)
     labels = _worker_labels(t, PB)
@@ -531,21 +545,20 @@ PAR_FRACTION = 0.85
 # conduction FE solve per voxel; the periodic FV solver with its FFT
 # preconditioner is ~20x faster than the conduction FE solve (112^3: 1.4 s
 # against 30.5 s on one thread).
-# Measured in v5.1 on 80-100^3 RVEs with 8 threads: a PuMA Stokes direction
-# ~30x a conduction FE solve and on one core whatever the threads (matrix-free
-# MINRES in NumPy); a PuMA diffusion direction ~1x on about two cores; one EMI
-# admittivity (one frequency, one direction) ~0.4 on about three; PuMA's ray
-# casting on one core.
+# Measured on 70-100^3 RVEs in 5.18.0, where all of them work on every core: a
+# Stokes direction ~2x a conduction FE solve (MINRES with multigrid; 30x on
+# one core up to 5.17.4), a diffusion direction ~0.2x, one EMI admittivity
+# (one frequency, one direction) ~0.2, the ray casting next to nothing.
 # The structure analyses, from the same runs: the size distributions of a
-# phase ~1x (on most cores), percolation ~1.2x and porosimetry ~1.4x (on two
-# or three), the pore network ~1x, the grain statistics ~3x (on most cores).
-TASK_COST = {"elastic": 5.0, "fe": 1.0, "fv": 0.05, "stokes": 30.0, "tort": 1.0, "emi": 0.4,
-             "radiation": 0.5, "morph": 1.0, "perc": 1.2, "poros": 1.4, "network": 1.0, "grains": 3.0}
+# phase ~0.5x, percolation ~0.3x, porosimetry ~0.4x, the pore network ~1x
+# (PoreSpy's SNOW2, on one or two cores), the grain statistics ~3x.
+TASK_COST = {"elastic": 5.0, "fe": 1.0, "fv": 0.05, "stokes": 2.0, "tort": 0.2, "emi": 0.2,
+             "radiation": 0.02, "morph": 0.5, "perc": 0.3, "poros": 0.4, "network": 1.0, "grains": 3.0}
 # Fraction of each kind that runs in parallel on a worker's threads. FV
 # (5.4, the CG vector work threaded): one 256^3 direction 34.9 s on 1 thread,
 # 17.5 s on 4, 14.2 s on 8, 13.3 s on 14 - p = 0.67 (memory-bound beyond 8).
-TASK_PAR = {"elastic": PAR_FRACTION, "fe": PAR_FRACTION, "fv": 0.67, "stokes": 0.1, "tort": 0.5, "emi": 0.6,
-            "radiation": 0.05, "morph": 0.8, "perc": 0.5, "poros": 0.6, "network": 0.6, "grains": 0.85}
+TASK_PAR = {"elastic": PAR_FRACTION, "fe": PAR_FRACTION, "fv": 0.67, "stokes": 0.8, "tort": 0.7, "emi": 0.7,
+            "radiation": 0.8, "morph": 0.8, "perc": 0.8, "poros": 0.8, "network": 0.4, "grains": 0.85}
 
 
 def speedup(t, p=PAR_FRACTION):

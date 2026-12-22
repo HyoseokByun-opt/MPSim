@@ -43,10 +43,9 @@ import numpy as np
 from numba import njit
 from scipy import sparse
 
-from . import tetfem as TF
+from . import femkern as FK
 
 NAMES = ["xx", "yy", "zz", "yz", "xz", "xy"]
-_SH = np.array([[1, 2], [0, 2], [0, 1]], np.int64)
 
 
 @njit(cache=True)
@@ -61,59 +60,6 @@ def _find(indptr, indices, r, c):
         else:
             hi = m - 1
     return -1
-
-
-@njit(cache=True)
-def _sig(k, lam, mu, s):
-    """The stress of unit strain k in an isotropic element, as a 3 x 3 array."""
-    for i in range(3):
-        for j in range(3):
-            s[i, j] = 0.0
-    if k < 3:
-        for i in range(3):
-            s[i, i] = lam
-        s[k, k] += 2.0 * mu
-    else:
-        i, j = _SH[k - 3, 0], _SH[k - 3, 1]
-        s[i, j] = mu
-        s[j, i] = mu
-
-
-@njit(cache=True)
-def _fill(tets, points, per, L, lam, mu, bt, mat, indptr, indices, data, F, c0, s0):
-    """Stiffness blocks, the loads of the six strains and the thermal strain, and the volume sums."""
-    e = np.empty((3, 3))
-    g = np.empty((4, 3))
-    s = np.empty((3, 3))
-    vol_sum = 0.0
-    for t in range(tets.shape[0]):
-        vol = TF._grads(tets, t, points, per, L, e, g)
-        if vol <= 0.0:
-            continue
-        vol_sum += vol
-        la, m_, b_ = lam[mat[t]], mu[mat[t]], bt[mat[t]]
-        for a in range(4):
-            va = tets[t, a]
-            for q in range(4):
-                pos = _find(indptr, indices, va, tets[t, q])
-                gg = g[a, 0] * g[q, 0] + g[a, 1] * g[q, 1] + g[a, 2] * g[q, 2]
-                for i in range(3):
-                    for j in range(3):
-                        data[pos, i, j] += vol * (la * g[a, i] * g[q, j] + m_ * g[a, j] * g[q, i])
-                    data[pos, i, i] += vol * m_ * gg
-            for k in range(6):
-                _sig(k, la, m_, s)
-                for i in range(3):
-                    F[va, i, k] -= vol * (s[i, 0] * g[a, 0] + s[i, 1] * g[a, 1] + s[i, 2] * g[a, 2])
-            for i in range(3):
-                F[va, i, 6] += vol * b_ * g[a, i]
-        for k in range(3):
-            s0[k] -= vol * b_
-            for k2 in range(3):
-                c0[k, k2] += vol * la
-            c0[k, k] += vol * 2.0 * m_
-            c0[k + 3, k + 3] += vol * m_
-    return vol_sum
 
 
 @njit(cache=True)
@@ -204,123 +150,6 @@ def _links(va, vb, kn, kt, nv, dx, al, indptr, indices, data, F, c0, s0):
                     s0[m] -= e
 
 
-@njit(cache=True)
-def _stress(tets, points, per, L, lam, mu, bt, mat, u, Ev, dT, out):
-    """Stress per tetrahedron (xx yy zz yz xz xy) of E + grad_s(u) - alpha dT."""
-    e = np.empty((3, 3))
-    g = np.empty((4, 3))
-    H = np.empty((3, 3))
-    for t in range(tets.shape[0]):
-        vol = TF._grads(tets, t, points, per, L, e, g)
-        for i in range(6):
-            out[t, i] = 0.0
-        if vol <= 0.0:
-            continue
-        for i in range(3):
-            for j in range(3):
-                H[i, j] = 0.0
-        for a in range(4):
-            va = tets[t, a]
-            for i in range(3):
-                for j in range(3):
-                    H[i, j] += u[3 * va + i] * g[a, j]
-        exx, eyy, ezz = Ev[0] + H[0, 0], Ev[1] + H[1, 1], Ev[2] + H[2, 2]
-        gyz, gxz, gxy = Ev[3] + H[1, 2] + H[2, 1], Ev[4] + H[0, 2] + H[2, 0], Ev[5] + H[0, 1] + H[1, 0]
-        la, m_ = lam[mat[t]], mu[mat[t]]
-        tr = la * (exx + eyy + ezz) - bt[mat[t]] * dT
-        out[t, 0] = tr + 2.0 * m_ * exx
-        out[t, 1] = tr + 2.0 * m_ * eyy
-        out[t, 2] = tr + 2.0 * m_ * ezz
-        out[t, 3] = m_ * gyz
-        out[t, 4] = m_ * gxz
-        out[t, 5] = m_ * gxy
-
-
-@njit(cache=True)
-def raster(tets, points, per, L, h, cells, val, out, hit):
-    """val (per tetrahedron, k columns) at the voxel centres: every voxel takes the tetrahedron its centre lies in."""
-    X = np.empty((4, 3))
-    T = np.empty((3, 3))
-    lo = np.empty(3, np.int64)
-    hi = np.empty(3, np.int64)
-    idx = np.empty(3, np.int64)
-    for t in range(tets.shape[0]):
-        for a in range(3):
-            X[0, a] = points[tets[t, 0], a]
-        for m in range(1, 4):
-            for a in range(3):
-                d = points[tets[t, m], a] - X[0, a]
-                if per[a]:
-                    d -= L[a] * math.floor(d / L[a] + 0.5)
-                X[m, a] = X[0, a] + d
-        for a in range(3):
-            mn = min(X[0, a], X[1, a], X[2, a], X[3, a])
-            mx = max(X[0, a], X[1, a], X[2, a], X[3, a])
-            lo[a] = int(math.ceil(mn / h - 0.5 - 1e-9))
-            hi[a] = int(math.floor(mx / h - 0.5 + 1e-9))
-            for m in range(3):
-                T[a, m] = X[m + 1, a] - X[0, a]
-        det = (T[0, 0] * (T[1, 1] * T[2, 2] - T[1, 2] * T[2, 1]) - T[0, 1] * (T[1, 0] * T[2, 2] - T[1, 2] * T[2, 0])
-               + T[0, 2] * (T[1, 0] * T[2, 1] - T[1, 1] * T[2, 0]))
-        if det == 0.0 or lo[0] > hi[0] or lo[1] > hi[1] or lo[2] > hi[2]:
-            continue
-        inv = 1.0 / det
-        for i in range(lo[0], hi[0] + 1):
-            for j in range(lo[1], hi[1] + 1):
-                for k in range(lo[2], hi[2] + 1):
-                    rx, ry, rz = (i + 0.5) * h - X[0, 0], (j + 0.5) * h - X[0, 1], (k + 0.5) * h - X[0, 2]
-                    b1 = (rx * (T[1, 1] * T[2, 2] - T[1, 2] * T[2, 1]) - T[0, 1] * (ry * T[2, 2] - T[1, 2] * rz)
-                          + T[0, 2] * (ry * T[2, 1] - T[1, 1] * rz)) * inv
-                    b2 = (T[0, 0] * (ry * T[2, 2] - T[1, 2] * rz) - rx * (T[1, 0] * T[2, 2] - T[1, 2] * T[2, 0])
-                          + T[0, 2] * (T[1, 0] * rz - ry * T[2, 0])) * inv
-                    b3 = (T[0, 0] * (T[1, 1] * rz - ry * T[2, 1]) - T[0, 1] * (T[1, 0] * rz - ry * T[2, 0])
-                          + rx * (T[1, 0] * T[2, 1] - T[1, 1] * T[2, 0])) * inv
-                    if b1 < -1e-9 or b2 < -1e-9 or b3 < -1e-9 or b1 + b2 + b3 > 1.0 + 1e-9:
-                        continue
-                    idx[0], idx[1], idx[2] = i, j, k
-                    ok = True
-                    for a in range(3):
-                        if idx[a] < 0 or idx[a] >= cells[a]:
-                            if per[a]:
-                                idx[a] %= cells[a]
-                            else:
-                                ok = False
-                    if not ok:
-                        continue
-                    c = (idx[0] * cells[1] + idx[1]) * cells[2] + idx[2]
-                    hit[c] = 1
-                    for q in range(val.shape[1]):
-                        out[c, q] = val[t, q]
-
-
-def _pattern(mesh, links=None):
-    """The node graph (CSR, sorted): every pair of vertices that share a tetrahedron, a film spring or a contact."""
-    tets = mesh["tets"]
-    nv = len(mesh["points"])
-    it = np.int32 if nv < 2 ** 31 else np.int64
-    A = None
-    for a in range(0, len(tets), TF.CHUNK):
-        tt = tets[a:a + TF.CHUNK]
-        rows = np.repeat(tt, 4, axis=1).ravel().astype(it)
-        cols = np.tile(tt, (1, 4)).ravel().astype(it)
-        Ac = sparse.coo_matrix((np.ones(len(rows), np.int8), (rows, cols)), shape=(nv, nv)).tocsr()
-        Ac.data[:] = 1
-        A = Ac if A is None else A + Ac
-    sp = mesh.get("springs")
-    if sp is not None and len(sp):
-        a, b = sp[:, 0], sp[:, 1]
-        A = A + sparse.coo_matrix((np.ones(4 * len(a), np.int8), (np.concatenate([a, b, a, b]), np.concatenate([a, b, b, a]))),
-                                  shape=(nv, nv)).tocsr()
-    if links is not None and len(links[0]):
-        a, b = links[0], links[1]
-        A = A + sparse.coo_matrix((np.ones(4 * len(a), np.int32), (np.concatenate([a, b, a, b]), np.concatenate([a, b, b, a]))),
-                                  shape=(nv, nv)).tocsr()
-        A.data[:] = 1
-    A.sum_duplicates()
-    A.sort_indices()
-    return A.indptr.astype(np.int64), A.indices.astype(np.int64)
-
-
 def lame(E, nu):
     E, nu = np.asarray(E, float), np.asarray(nu, float)
     return E * nu / ((1 + nu) * (1 - 2 * nu)), E / (2 * (1 + nu))
@@ -342,14 +171,26 @@ def assemble(mesh, E, nu, alpha, void_ratio=1e-4, links=None):
     al[~solid] = 0.0
     bt = (3 * lam + 2 * mu) * al
     nv = len(mesh["points"])
-    indptr, indices = _pattern(mesh, links)
-    data = np.zeros((len(indices), 3, 3))
-    F = np.zeros((nv, 3, 7))
-    c0 = np.zeros((6, 6))
-    s0 = np.zeros(6)
-    vol = _fill(mesh["tets"], mesh["points"], mesh["per"], mesh["L"], lam, mu, bt, mesh["mat"].astype(np.int64), indptr,
-                indices, data, F, c0, s0)
     sp = mesh.get("springs")
+    pairs = [(sp[:, 0], sp[:, 1])] if sp is not None and len(sp) else []
+    if links is not None and len(links[0]):
+        pairs.append((links[0], links[1]))
+    g = FK.graph(mesh["tets"], nv, pairs)
+    indptr, indices = g["indptr"], g["indices"]
+    data = np.empty((len(indices), 3, 3))
+    F = np.empty((nv, 3, 7))
+    FK.elastic(mesh["tets"], mesh["points"], mesh["per"], mesh["L"], lam, mu, bt, mesh["mat"], g["ptr"], g["inc"], g["edge"],
+               indptr, indices, data, F)
+    del g
+    # the volume sums of the unit strains and of the thermal strain
+    V = FK.volumes(mesh, len(E))
+    vol = float(V.sum())
+    c0 = np.zeros((6, 6))
+    c0[:3, :3] = float(V @ lam)
+    c0[[0, 1, 2], [0, 1, 2]] += 2.0 * float(V @ mu)
+    c0[[3, 4, 5], [3, 4, 5]] = float(V @ mu)
+    s0 = np.zeros(6)
+    s0[:3] = -float(V @ bt)
     if sp is not None and len(sp):
         sn = mesh.get("spring_n")
         if sn is None:
@@ -389,11 +230,11 @@ def _rigid(points, L):
 
 
 class Solver:
-    """K with its multigrid, for a block of right-hand sides: PyAMG's hierarchy on the rigid-body modes, cycled on
-    all cores (mgsolve.py)."""
+    """K with its multigrid, for a block of right-hand sides: the smoothed-aggregation hierarchy on the rigid-body modes
+    (PyAMG's algorithm, built on every core: amgsetup.py), cycled on all cores (mgsolve.py)."""
 
     def __init__(self, K, points, L, free=None):
-        import pyamg
+        from . import amgsetup as AS
         from . import mgsolve as MG
         self.MG = MG
         self.free = free
@@ -404,8 +245,7 @@ class Solver:
         # Jacobi-smoothed prolongation (5.13.0): the energy-minimising one of 5.10-5.12 needed 59 iterations instead
         # of 80 but 2.1 GB at its set-up instead of 1.2 (55 vol% alumina, 48^3, 628,401 unknowns) - the memory that
         # decides whether the FEM fits a PC, the iterations only its time
-        ml = pyamg.smoothed_aggregation_solver(Kb, B=B, max_coarse=600, keep=False, strength="symmetric",
-                                               smooth=("jacobi", {"omega": 4.0 / 3.0}))
+        ml = AS.hierarchy(Kb, B, max_coarse=600)
         self.complexity = float(ml.operator_complexity())
         self.M = MG.Multigrid(ml, degree=3)
         del ml, Kb
@@ -413,9 +253,13 @@ class Solver:
 
     def solve(self, Bm, tol, maxiter, callback=None, should_stop=None):
         """Bm (n, k). Returns (X, per-column statistics)."""
+        from . import gpu_krylov as GK
         bb = Bm if self.free is None else Bm[self.free]
-        X, its, res, ok, sec = self.MG.pcg(None, bb, self.M, tol=tol, maxiter=maxiter, callback=callback,
-                                           should_stop=should_stop)
+        got = GK.pcg(self.M, bb, tol, maxiter, callback, should_stop) if GK.wanted(bb.size) else None
+        self.how = f"AMG, {GK.where()}" if got is not None else "AMG, all cores" + (f" (not on the GPU: {GK.why()})"
+                                                                                    if GK.why() else "")
+        X, its, res, ok, sec = got or self.MG.pcg(None, bb, self.M, tol=tol, maxiter=maxiter, callback=callback,
+                                                  should_stop=should_stop)
         if self.free is not None:
             U = np.zeros(Bm.shape)
             U[self.free] = X
@@ -425,29 +269,27 @@ class Solver:
         return X, st
 
 
-@njit(cache=True)
-def _tet_means(tets, points, per, L, u, cen, um):
-    """The centroid of every tetrahedron (unwrapped about its first vertex) and the mean of its vertices' u."""
-    for t in range(tets.shape[0]):
-        v0 = tets[t, 0]
-        for a in range(3):
-            sx = 0.0
-            su = 0.0
-            for m in range(4):
-                v = tets[t, m]
-                d = points[v, a] - points[v0, a]
-                if per[a]:
-                    d -= L[a] * math.floor(d / L[a] + 0.5)
-                sx += points[v0, a] + d
-                su += u[3 * v + a]
-            cen[t, a] = 0.25 * sx
-            um[t, a] = 0.25 * su
+def _solver(mesh, K, points, L, free, sysm, links, keep):
+    """The Solver of K, from the mesh when an earlier solve with the same moduli and contacts left it there (keep, 5.18.0:
+    the moisture swelling after the elasticity; the set-up was made again for it)."""
+    key = (tuple(sysm["E_used"].tolist()), tuple(sysm["nu_used"].tolist()),
+           None if links is None or not len(links[0]) else (len(links[0]), float(np.sum(links[2])), float(np.sum(links[3]))))
+    kept = mesh.pop("_solver", None)
+    sol = kept[1] if kept is not None and kept[0] == key else None
+    if sol is None:
+        del kept
+        sol = Solver(K, points, L, free)
+    if keep:
+        mesh["_solver"] = (key, sol)
+    return sol
 
 
 def strain_state(mesh, E, nu, Ev, tol=1e-6, maxiter=3000, void_ratio=1e-4, progress=None, should_stop=None,
-                 links=None):
+                 links=None, loads=None):
     """The periodic cell at a macroscopic strain Ev (Voigt, engineering shear; no thermal strain): the mechanical
-    test on the mesh (5.13.0). Returns {"stress" per tetrahedron (n, 6) in GPa, "u_mean" (n, 3) the mean
+    test on the mesh (5.13.0). loads: {"u": the fluctuations (3 nv, 6) of the six unit strains, "E", "nu", "stats"} from
+    homogenize(keep_u=True) with the same moduli - the state is then their sum, as the problem is linear, and nothing
+    is solved again (5.18.0). Returns {"stress" per tetrahedron (n, 6) in GPa, "u_mean" (n, 3) the mean
     fluctuation of its vertices in um, "centroid" (n, 3) um, "sbar" (6) GPa, "iterations", "residual",
     "E_used", "nu_used", "seconds"}."""
     t0 = time.time()
@@ -463,21 +305,28 @@ def strain_state(mesh, E, nu, Ev, tol=1e-6, maxiter=3000, void_ratio=1e-4, progr
         eps = 1e-9 * L
         inner = np.all((points > eps) & (points < L - eps), axis=1)
         free = np.flatnonzero(np.repeat(inner, 3))
-    sol = Solver(K, points, L, free)
+    if (loads is not None and np.array_equal(loads["E"], sysm["E_used"]) and np.array_equal(loads["nu"], sysm["nu_used"])
+            and len(loads["u"]) == 3 * nv):
+        u = loads["u"] @ Ev
+        used = [st for k, st in loads["stats"].items() if k in NAMES]
+        sts = [{"iterations": max(st["iterations"] for st in used), "residual": max(st["residual"] for st in used),
+                "converged": all(st["converged"] for st in used)}]
+    else:
+        sol = _solver(mesh, K, points, L, free, sysm, links, False)
+        b = np.ascontiguousarray(F[:, :6] @ Ev).reshape(-1, 1)
+        X, sts = sol.solve(b, tol, maxiter, progress, should_stop)
+        u = X[:, 0]
     del K
     sysm.pop("K")
-    b = np.ascontiguousarray(F[:, :6] @ Ev).reshape(-1, 1)
-    X, sts = sol.solve(b, tol, maxiter, progress, should_stop)
-    u = X[:, 0]
     if free is None:
         u = u - np.tile(u.reshape(nv, 3).mean(axis=0), nv)
     sbar = (sysm["c0"] @ Ev - F[:, :6].T @ u) / vol
     sig = np.empty((len(mesh["tets"]), 6))
-    _stress(mesh["tets"], points, per, L, sysm["lam"], sysm["mu"], sysm["bt"], mesh["mat"].astype(np.int64),
-            np.ascontiguousarray(u), Ev, 0.0, sig)
+    FK.stress(mesh["tets"], points, per, L, sysm["lam"], sysm["mu"], sysm["bt"], mesh["mat"], np.ascontiguousarray(u), Ev,
+              0.0, sig)
     cen = np.empty((len(mesh["tets"]), 3))
     um = np.empty((len(mesh["tets"]), 3))
-    _tet_means(mesh["tets"], points, per, L, np.ascontiguousarray(u), cen, um)
+    FK.tet_means(mesh["tets"], points, per, L, np.ascontiguousarray(u), cen, um)
     return {"stress": sig, "u_mean": um, "centroid": cen, "sbar": sbar, "iterations": sts[0]["iterations"],
             "converged": sts[0]["converged"],
             "residual": sts[0]["residual"], "E_used": sysm["E_used"], "nu_used": sysm["nu_used"],
@@ -491,14 +340,16 @@ def to_voxels(mesh, val):
     cells = mesh["cells"]
     grid = np.zeros((int(np.prod(cells)), val.shape[1]))
     hit = np.zeros(int(np.prod(cells)), np.int8)
-    raster(mesh["tets"], mesh["points"], mesh["per"], mesh["L"], float(mesh["h"]), cells, val, grid, hit)
+    FK.raster(mesh["tets"], mesh["points"], mesh["per"], mesh["L"], float(mesh["h"]), cells, val, grid, hit)
     return np.moveaxis(grid.reshape(tuple(int(c) for c in cells) + (val.shape[1],)), -1, 0)
 
 
 def homogenize(mesh, E, nu, alpha, tol=1e-6, maxiter=3000, void_ratio=1e-4, progress=None, should_stop=None,
-               keep_thermal_stress=False, stress_bc="th", loads=None, log=None, C_known=None, links=None):
+               keep_thermal_stress=False, stress_bc="th", loads=None, log=None, C_known=None, links=None,
+               keep_u=False, keep_solver=False):
     """C* (6 x 6), alpha* (6) and, on request, the thermal stress for dT = 1 K on the voxels (stress_bc "th": the RVE
-    held at its size; "free": free to expand by alpha* dT). The keys of fans.homogenize."""
+    held at its size; "free": free to expand by alpha* dT). The keys of fans.homogenize. keep_u: also "u_loads", what
+    strain_state takes as loads; keep_solver: the multigrid stays with the mesh for a later solve (_solver)."""
     t0 = time.time()
     sysm = assemble(mesh, E, nu, alpha, void_ratio, links=links)
     K, F, vol = sysm["K"], sysm["F"], sysm["vol"]
@@ -511,7 +362,7 @@ def homogenize(mesh, E, nu, alpha, tol=1e-6, maxiter=3000, void_ratio=1e-4, prog
         eps = 1e-9 * L
         inner = np.all((points > eps) & (points < L - eps), axis=1)
         free = np.flatnonzero(np.repeat(inner, 3))
-    sol = Solver(K, points, L, free)
+    sol = _solver(mesh, K, points, L, free, sysm, links, keep_solver)
     del K
     sysm.pop("K")
     t_setup = time.time() - t0
@@ -537,6 +388,8 @@ def homogenize(mesh, E, nu, alpha, tol=1e-6, maxiter=3000, void_ratio=1e-4, prog
            "nu_used": sysm["nu_used"].tolist(), "void_phases": sysm["void_phases"], "method": "tet-fe",
            "n_dof": int(3 * nv), "n_tets": int(len(mesh["tets"])), "setup_seconds": t_setup,
            "preconditioner": sol.how}
+    if keep_u and len(U) == 6:
+        out["u_loads"] = {"u": np.ascontiguousarray(X[:, :6]), "E": sysm["E_used"], "nu": sysm["nu_used"], "stats": stats}
     if "th" in loads:
         uth = X[:, len(cols) - 1]
         sth = np.array([(sysm["s0"][i] - float(F[:, i] @ uth)) / vol for i in range(6)])
@@ -551,12 +404,12 @@ def homogenize(mesh, E, nu, alpha, tol=1e-6, maxiter=3000, void_ratio=1e-4, prog
                 Ev = out["alpha"].copy()
                 u = uth + sum(Ev[k] * U[k] for k in range(6))
             sig = np.empty((len(mesh["tets"]), 6))
-            _stress(mesh["tets"], points, per, L, sysm["lam"], sysm["mu"], sysm["bt"], mesh["mat"].astype(np.int64),
-                    np.ascontiguousarray(u), Ev, 1.0, sig)
+            FK.stress(mesh["tets"], points, per, L, sysm["lam"], sysm["mu"], sysm["bt"], mesh["mat"],
+                      np.ascontiguousarray(u), Ev, 1.0, sig)
             cells = mesh["cells"]
             grid = np.zeros((int(np.prod(cells)), 6))
             hit = np.zeros(int(np.prod(cells)), np.int8)
-            raster(mesh["tets"], points, per, L, float(mesh["h"]), cells, sig, grid, hit)
+            FK.raster(mesh["tets"], points, per, L, float(mesh["h"]), cells, sig, grid, hit)
             out["thermal_stress"] = np.moveaxis(grid.reshape(tuple(cells) + (6,)), -1, 0)
             out["stress_tets"] = sig
             out["u_thermal"] = np.ascontiguousarray(u)

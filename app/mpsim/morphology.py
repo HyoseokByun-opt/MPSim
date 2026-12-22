@@ -3,12 +3,13 @@
 Everything here is computed by established open-source packages:
 
 * PoreSpy (PMEAL, Gostick et al., JOSS 2019)
-    chord lengths; the definition of the local thickness (pore- and particle-size distribution), which MPSim computes on
-    every core (thickness.py)
+    the definitions of the chord lengths and of the local thickness (pore- and particle-size distribution)
 * NASA PuMA
-    specific surface area (marching-cubes isosurface)
+    specific surface area (the marching-cubes surface of scikit-image) and mean intercept length
 * SciPy ndimage
     connected components
+
+They run on one core each; MPSim computes the same numbers on every core (thickness.py, voxops.py; self-test).
 
 The RVE is periodic, and so is the local-thickness map: a pore cut by the box
 face is measured whole.
@@ -22,7 +23,9 @@ import time
 import warnings
 
 import numpy as np
-from scipy import ndimage
+
+from . import fieldops as FO
+from . import voxops as VX
 
 
 @contextlib.contextmanager
@@ -80,14 +83,16 @@ def local_thickness(mask):
 
 def size_distribution(lt_vox, mask, voxel_um, bins=12):
     """Volume-weighted distribution of local thickness (diameter), in um."""
-    vals = np.asarray(lt_vox)[np.asarray(mask, bool)] * voxel_um
-    if vals.size == 0:
+    lt, mask = np.asarray(lt_vox), np.asarray(mask, bool)
+    n, mean, mn, mx, _ = FO.summary(lt, mask.view(np.uint8), 2)
+    if n[1] == 0:
         return None
-    lo, hi = float(vals.min()), float(vals.max())
+    f = lt.dtype.type(voxel_um)
+    lo, hi = float(lt.dtype.type(mn[1]) * f), float(lt.dtype.type(mx[1]) * f)
     if hi <= lo:
         hi = lo + voxel_um
     edges = np.linspace(lo, hi, bins + 1)
-    hist, _ = np.histogram(vals, bins=edges)
+    hist = FO.histogram(lt, mask, voxel_um, edges)
     frac = hist / hist.sum()
     centers = 0.5 * (edges[1:] + edges[:-1])
     cdf = np.cumsum(frac)
@@ -96,29 +101,21 @@ def size_distribution(lt_vox, mask, voxel_um, bins=12):
     d90 = float(np.interp(0.9, cdf, centers))
     return {"diameter_um": centers.tolist(), "volume_fraction": frac.tolist(),
             "cdf": cdf.tolist(), "d10_um": d10, "d50_um": d50, "d90_um": d90,
-            "mean_um": float(vals.mean())}
+            "mean_um": float(mean[1]) * float(voxel_um)}
 
 
 def chord_lengths(mask, voxel_um, bins=20):
-    """Mean chord length along x, y and z (PoreSpy apply_chords)."""
-    ps = _ps()
+    """Mean chord length along x, y and z (PoreSpy's apply_chords, counted on every core: voxops.chords)."""
     out = {}
     for ax in range(3):
-        with _quiet():
-            ch = ps.filters.apply_chords(np.asarray(mask, bool), axis=ax, trim_edges=True, label=False)
-            # chords are straight runs along `ax`: connect neighbours along that axis only
-            st = np.zeros((3, 3, 3), bool)
-            idx = [1, 1, 1]
-            for k in (0, 1, 2):
-                idx[ax] = k
-                st[tuple(idx)] = True
-            lab, n = ndimage.label(ch, structure=st)
+        H = VX.chords(mask, ax)
+        n = int(H.sum())
         if n == 0:
             out["xyz"[ax]] = None
             continue
-        lengths = ndimage.sum(np.ones_like(lab), lab, index=np.arange(1, n + 1)) * voxel_um
-        out["xyz"[ax]] = {"mean_um": float(np.mean(lengths)), "median_um": float(np.median(lengths)),
-                          "n": int(n)}
+        c = np.cumsum(H)
+        median = 0.5 * (int(np.searchsorted(c, (n - 1) // 2, side="right")) + int(np.searchsorted(c, n // 2, side="right")))
+        out["xyz"[ax]] = {"mean_um": float(H @ np.arange(len(H))) / n * voxel_um, "median_um": median * voxel_um, "n": n}
     return out
 
 
@@ -155,7 +152,7 @@ def two_point(mask, voxel_um, bins=60):
 def clusters(mask):
     """Connected components (6-connectivity) of a PERIODIC phase: a particle
     cut by a box face is one cluster, not two."""
-    lab, n = ndimage.label(np.asarray(mask, bool))
+    lab, n = VX.label(np.asarray(mask, bool))
     if n == 0:
         return {"n_clusters": 0, "largest_fraction": 0.0}
     parent = np.arange(n + 1)
@@ -177,7 +174,7 @@ def clusters(mask):
                 if rp != rq:
                     parent[rq] = rp
     roots = np.array([find(i) for i in range(n + 1)])
-    sizes = np.bincount(roots[lab.ravel()], minlength=n + 1)
+    sizes = np.bincount(roots, weights=VX.counts(lab, n + 1), minlength=n + 1).astype(np.int64)
     sizes[0] = 0
     real = sizes[sizes > 0]
     return {"n_clusters": int(real.size), "largest_fraction": float(real.max() / real.sum())}
@@ -187,7 +184,7 @@ def analyse_phase(labels, phase_ids, voxel_um, want_psd=True, log=None):
     """Morphology of the union of `phase_ids` (e.g. all pores, or one filler)."""
     from .solvers.conduction import wrapping_axes
     t0 = time.time()
-    mask = np.isin(labels, phase_ids)
+    mask = VX.isin(labels, phase_ids)
     res = {"volume_fraction": float(mask.mean())}
     res["clusters"] = clusters(mask)
     res["percolates"] = dict(zip("xyz", wrapping_axes(mask)))

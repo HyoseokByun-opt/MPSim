@@ -442,7 +442,8 @@ def solve(labels, vx, direction, scale, rp, rc, cmask, tol=1e-7, maxiter=20000, 
     seconds = time.time() - t0
     box.clear()
     del r
-    u -= u.mean()
+    _zr(u, u, a3)
+    _direction(u, u, float(a3[0].sum()) / ncell, 0.0)        # the mean of the potential is zero
     if snap is not None:
         snap(u, it, res, True)
 

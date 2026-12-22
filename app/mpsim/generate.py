@@ -2299,32 +2299,27 @@ def mc_sweeps(pos, rad, L, n_sweeps, disp0, seed, Lz=0.0, Wt=0.0, rho=None, rho_
         nb, B = _mc_blocks(float(L), Lz_, float(Wt), float(rg[g]), float(csg[g]), float(cszg[g]))
         ncol = 2 ** int((nb > 1).sum())
         if m >= MC_PAR_MIN and int(np.prod(nb)) // max(ncol, 1) >= MC_PAR_BLOCKS:
-            par.append((g, nb, B))
+            nblk = int(np.prod(nb))
+            bx, by, bz = np.unravel_index(np.arange(nblk), tuple(nb))
+            colour = (bx % 2) * 4 + (by % 2) * 2 + (bz % 2)
+            par.append((g, nb, B, np.nonzero(grp == g)[0], [np.nonzero(colour == c)[0].astype(np.int64) for c in range(8)]))
     if not par:
         return _mc_sweeps(pos, rad, float(L), n_sweeps, disp0, seed, Lz, Wt, rho, rho_max, p_jump)
     rng = np.random.default_rng(seed)
     zr = float(Wt) if Wt > 0.0 else Lz_
-    par_g = {g for g, _, _ in par}
+    par_g = {q[0] for q in par}
     serial_idx = np.nonzero(~np.isin(grp, list(par_g)))[0]
     disp = float(disp0)
     acc_total = loc_total = 0
     base = np.uint64(_mix64(np.uint64(seed & 0xFFFFFFFFFFFF)))
     for s in range(n_sweeps):
         acc = loc = 0
-        for g, nb, B in par:
-            members = np.nonzero(grp == g)[0]
+        for g, nb, B, members, of_colour in par:
             sh = np.where(nb > 1, rng.random(3) * B, 0.0)
             bid = _mc_block_ids(pos, members, sh, B, nb, float(L), Lz_)
-            order = np.argsort(bid, kind="stable")
-            blist = members[order]
-            nblk = int(np.prod(nb))
-            bstart = np.zeros(nblk + 1, np.int64)
-            np.add.at(bstart, bid + 1, 1)
-            bstart = np.cumsum(bstart)
-            bx, by, bz = np.unravel_index(np.arange(nblk), tuple(nb))
-            colour = (bx % 2) * 4 + (by % 2) * 2 + (bz % 2)
+            bstart, blist = _mc_block_lists(bid, members, int(np.prod(nb)))
             for c in range(8):
-                blocks = np.nonzero(colour == c)[0].astype(np.int64)
+                blocks = of_colour[c]
                 if blocks.size == 0:
                     continue
                 acc_b = np.zeros(blocks.size, np.int64)
@@ -2360,6 +2355,22 @@ def _mc_block_ids(pos, members, sh, B, nb, L, Lz):
         i = members[t]
         out[t] = _mc_block_of(pos[i, 0], pos[i, 1], pos[i, 2], sh, B, nb, L, Lz)
     return out
+
+
+@njit(cache=True)
+def _mc_block_lists(bid, members, nblk):
+    """Where the members of each block start, and the members by block, in their order within it."""
+    start = np.zeros(nblk + 1, np.int64)
+    for t in range(bid.size):
+        start[bid[t] + 1] += 1
+    for q in range(nblk):
+        start[q + 1] += start[q]
+    at = start[:-1].copy()
+    out = np.empty(members.size, members.dtype)
+    for t in range(bid.size):
+        out[at[bid[t]]] = members[t]
+        at[bid[t]] += 1
+    return start, out
 
 
 @njit(cache=True, fastmath=True)
@@ -2417,6 +2428,83 @@ PAIR_CLASS_RATIO = 6.0      # spheres whose sizes differ more than this: pairs s
 RELAX_GRID_SPLIT = 6.0      # sub-spheres below the largest by more than this: a cell grid of their own (_relax_step)
 
 
+@njit(cache=True)
+def _bin(p, ib, box, nc, start, order):
+    """The particles ib sorted by the cell of a grid of nc cells they lie in, in their order within a cell."""
+    c = np.empty(len(ib), np.int64)
+    for t in range(len(ib)):
+        q = np.int64(0)
+        for a in range(3):
+            q = q * nc[a] + min(int(p[ib[t], a] / box[a] * nc[a]), nc[a] - 1)
+        c[t] = q
+        start[q + 1] += 1
+    for q in range(len(start) - 1):
+        start[q + 1] += start[q]
+    at = start[:-1].copy()
+    for t in range(len(ib)):
+        order[at[c[t]]] = ib[t]
+        at[c[t]] += 1
+
+
+@njit(cache=True, parallel=True)
+def _near_pairs(p, pos, box, ia, same, R, nc, start, order, first, oi, oj, od):
+    """The pairs of a particle of ia and one of the grid no further apart than R (nearest images; same: both of one set,
+    each pair once, the lower number first): counted into first[t + 1] (oi empty), or written from first[t] on with the
+    distance of their centres."""
+    fill = oi.shape[0] > 0
+    for t in prange(len(ia)):
+        i = ia[t]
+        lo, m = np.empty(3, np.int64), np.empty(3, np.int64)
+        for a in range(3):
+            reach = int(R / box[a] * nc[a]) + 1
+            c = min(int(p[i, a] / box[a] * nc[a]), nc[a] - 1)
+            m[a] = min(2 * reach + 1, nc[a])
+            lo[a] = c - reach if m[a] < nc[a] else 0
+        n = first[t] if fill else 0
+        for x in range(m[0]):
+            for y in range(m[1]):
+                for z in range(m[2]):
+                    q = (((lo[0] + x) % nc[0]) * nc[1] + (lo[1] + y) % nc[1]) * nc[2] + (lo[2] + z) % nc[2]
+                    for s in range(start[q], start[q + 1]):
+                        j = order[s]
+                        if same and j <= i:
+                            continue
+                        r2 = 0.0
+                        for a in range(3):
+                            d = p[j, a] - p[i, a]
+                            d -= box[a] * np.rint(d / box[a])
+                            r2 += d * d
+                        if r2 > R * R:
+                            continue
+                        if fill:
+                            r2 = 0.0
+                            for a in range(3):
+                                d = pos[j, a] - pos[i, a]
+                                d -= box[a] * np.rint(d / box[a])
+                                r2 += d * d
+                            oi[n], oj[n], od[n] = i, j, np.sqrt(r2)
+                        n += 1
+        if not fill:
+            first[t + 1] = n
+
+
+def _pairs_of(p, pos, box, ia, ib, R):
+    """_near_pairs of the particles ia and ib (the same array: within one set) on a grid of cells about R wide."""
+    nc = np.maximum(np.minimum((box / R).astype(np.int64), int(np.ceil((2.0 * len(ib)) ** (1.0 / 3.0))) + 1), 1)
+    start = np.zeros(int(np.prod(nc)) + 1, np.int64)
+    order = np.empty(len(ib), np.int64)
+    _bin(p, ib, box, nc, start, order)
+    first = np.zeros(len(ia) + 1, np.int64)
+    none, nof = np.zeros(0, np.int64), np.zeros(0)
+    _near_pairs(p, pos, box, ia, ia is ib, float(R), nc, start, order, first, none, none, nof)
+    first = np.cumsum(first)
+    m = int(first[-1])
+    oi, oj, od = np.empty(m, np.int64), np.empty(m, np.int64), np.empty(m)
+    if m:
+        _near_pairs(p, pos, box, ia, ia is ib, float(R), nc, start, order, first, oi, oj, od)
+    return oi, oj, od
+
+
 def _sphere_pairs(pos, rad, box, factor=1.0, extra=0.0):
     """(i, j, centre distance) of every pair whose centres are closer than factor x (r_i + r_j) + extra - and
     possibly some pairs a little further (periodic in all three directions of `box`).
@@ -2429,42 +2517,23 @@ def _sphere_pairs(pos, rad, box, factor=1.0, extra=0.0):
     n = len(rad)
     if n < 2:
         return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-    p = np.mod(np.asarray(pos, float), box)
+    pos = np.ascontiguousarray(pos, float)
+    p = np.mod(pos, box)
     p[p >= box] = 0.0
     rad = np.asarray(rad, float)
     rmax = float(rad.max())
     if rmax <= PAIR_CLASS_RATIO * float(rad.min()):
-        # sizes within PAIR_CLASS_RATIO: one search to the largest pair, as up to 5.13.0 (the same pairs in the same
-        # order, so a packing that needs no more is the same structure)
-        c = cKDTree(p, boxsize=box).query_pairs(r=factor * 2.0 * rmax + extra, output_type="ndarray")
-        if c.size == 0:
-            return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-        dv = pos[c[:, 1]] - pos[c[:, 0]]
-        dv -= box * np.round(dv / box)
-        return c[:, 0], c[:, 1], np.linalg.norm(dv, axis=1)
+        # sizes within PAIR_CLASS_RATIO: one search to the largest pair, as up to 5.13.0 (the same pairs; since 5.18.0 from
+        # a grid of cells on every core and in its order - the search tree ran on one)
+        every = np.arange(n)
+        return _pairs_of(p, pos, box, every, every, factor * 2.0 * rmax + extra)
     k = np.minimum(np.floor(np.log2(rmax / np.maximum(rad, 1e-6 * rmax))), 20).astype(np.int64)
     cls = np.unique(k)
     idx = [np.flatnonzero(k == c) for c in cls]
     rm = [float(rad[ix].max()) for ix in idx]
-    trees = [cKDTree(p[ix], boxsize=box) for ix in idx]
-    ii, jj = [], []
-    for a in range(len(cls)):
-        c = trees[a].query_pairs(r=factor * 2.0 * rm[a] + extra, output_type="ndarray")
-        if c.size:
-            ii.append(idx[a][c[:, 0]])
-            jj.append(idx[a][c[:, 1]])
-        for b in range(a + 1, len(cls)):
-            sm = trees[a].sparse_distance_matrix(trees[b], factor * (rm[a] + rm[b]) + extra, output_type="ndarray")
-            if len(sm):
-                ii.append(idx[a][sm["i"]])
-                jj.append(idx[b][sm["j"]])
-    if not ii:
-        return np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0)
-    i = np.concatenate(ii).astype(np.int64)
-    j = np.concatenate(jj).astype(np.int64)
-    dv = pos[j] - pos[i]
-    dv -= box * np.round(dv / box)
-    return i, j, np.linalg.norm(dv, axis=1)
+    out = [_pairs_of(p, pos, box, idx[a], idx[b], factor * (rm[a] + rm[b]) + extra)
+           for a in range(len(cls)) for b in range(a, len(cls))]
+    return tuple(np.concatenate([o[c] for o in out]) for c in range(3))
 
 
 def fabric(pos, rad, L, reach=0.05):

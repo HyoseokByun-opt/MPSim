@@ -1,4 +1,4 @@
-"""Full-wave check of the homogenised layer with openEMS (FDTD).
+"""Full-wave check of the homogenised layer (FDTD).
 
 The RVE is simulated as a slab of its own thickness in a plane wave at
 normal incidence, voxel for voxel, with Maxwell's equations in the time
@@ -7,7 +7,13 @@ homogenised admittivity kappa_eff(f) and permeability mu_eff and put through
 the exact slab transmission; the two S21 (shielding effectiveness) and S11
 must agree while the homogenisation holds.
 
-Set-up (openEMS, GPL, https://openems.de, run as a separate program):
+Two programs solve it. The built-in one (fdtd.py, 5.18.0, the default) runs on
+an NVIDIA GPU or on all cores of the CPU; openEMS (GPL, https://openems.de, a
+separate program), the only one up to 5.17.4, is kept as the independent
+reference: it takes some four cores and about four times as long. On the same
+structures the two agree within 0.07 dB (self-test).
+
+Set-up, the same for both:
 * unit cell of the RVE's lateral size with PEC walls at x = 0, L (E along x)
   and PMC walls at y = 0, L; the wave travels along z. These walls are
   mirror planes, so the cell stands for the RVE repeated by mirroring. The
@@ -22,16 +28,15 @@ Set-up (openEMS, GPL, https://openems.de, run as a separate program):
   across the cell before and after it; a second run without the slab gives
   the incident wave, so S21 = u_out / u_out,ref and S11 = (u_in - u_in,ref)
   / u_in,ref. Without the slab the wave is uniform across the cell (a TEM
-  wave between the PEC and PMC walls), so that run uses a cell two voxels
-  wide on the same z mesh and its voltages are scaled by the width: the
-  same incident wave at a fraction of the cost (on the full cross-section
-  it took as long as the slab run - 25 minutes on an 80^3 RVE).
-Loss tangents are left out on both sides (openEMS takes a frequency-
+  wave between the PEC and PMC walls), so that run is a line of cells
+  (openEMS: a cell two voxels wide on the same z mesh, its voltages scaled
+  by the width).
+Loss tangents are left out on both sides (the time domain takes a frequency-
 independent conductivity), so the comparison is like for like.
 
-Verified on a homogeneous slab (eps_r 4, sigma 2000 S/m, 20 um): openEMS
-and the exact transmission agree to 0.001 dB in SE and 1e-4 in |S11| from
-10 to 100 GHz.
+Verified on a homogeneous slab (eps_r 4, sigma 2000 S/m, 20 um) from 10 to
+100 GHz: the exact transmission is met to 1e-4 dB in SE and 4e-6 in |S11|
+(openEMS: 0.001 dB and 1e-4).
 """
 from __future__ import annotations
 
@@ -96,19 +101,18 @@ def write_model(path, labels, table, h_um, with_slab, f0, fc, gap_um, end_crit=1
         n0 = n1 = 2
     L, W, T = n0 * h_um, n1 * h_um, n2 * h_um
     xs = np.arange(n0 + 1) * h_um
-    ys = np.arange(n1 + 1) * h_um
-    zs_src, zp_in, zp_out = -2.0 * gap_um, -gap_um, T + gap_um
-    z_lo, z_hi = -3.0 * gap_um, T + 2.0 * gap_um
-    up, dz = [T], h_um
-    while up[-1] < z_hi:
-        dz = min(dz * 1.3, 4.0 * h_um)
-        up.append(up[-1] + dz)
-    dn, dz = [0.0], h_um
-    while dn[-1] > z_lo:
-        dz = min(dz * 1.3, 4.0 * h_um)
-        dn.append(dn[-1] - dz)
-    zl = np.unique(np.round(np.concatenate([dn[::-1], np.arange(n2 + 1) * h_um, up,
-                                            [zs_src, zp_in, zp_out]]), 7))
+    # openEMS puts a magnetic wall half a cell inside the last mesh line, where the tangential H lies: with a line at
+    # every (j + 1/2) h, one beyond each wall, the walls stand at y = 0 and L (5.18.0; with the lines on the voxel faces, up
+    # to 5.17.4, half a voxel of the structure was missing on both sides). A line then runs through the middle of its
+    # voxels, whose values it takes unmixed in y.
+    ys = (np.arange(-1, n1 + 1) + 0.5) * h_um
+    # the lines of the built-in solver, the source and the probes on the nearest of them (5.18.0; up to 5.17.4 they had
+    # lines of their own, which could fall close to another and shorten the time step: 381,000 steps for an 80^3 RVE
+    # instead of some 140,000)
+    from . import fdtd as FD
+    zl, _, _, ks, ki, ko = FD.mesh(labels.shape, h_um, gap_um)
+    zl = np.round(zl, 7)
+    zs_src, zp_in, zp_out = zl[ks], zl[ki], zl[ko]
     props = []
     if with_slab:
         mat = int(np.bincount(labels.ravel()).argmax())             # the continuous region
@@ -127,7 +131,7 @@ def write_model(path, labels, table, h_um, with_slab, f0, fc, gap_um, end_crit=1
                 props.append(f'<Material Name="m{li}"><Property Epsilon="{eps:.10g}" Kappa="{kap:.10g}" Mue="{mu:.10g}"/>'
                              f'<Primitives>{"".join(prims)}</Primitives></Material>')
     props.append(f'<Excitation Name="src" Type="0" Excite="1,0,0"><Primitives>'
-                 f'{_box((0, 0, zs_src), (L, W, zs_src))}</Primitives></Excitation>')
+                 f'{_box((0, ys[0], zs_src), (L, ys[-1], zs_src))}</Primitives></Excitation>')
     for name, z in (("u_in", zp_in), ("u_out", zp_out)):
         props.append(f'<ProbeBox Name="{name}" Type="0" Weight="-1"><Primitives>'
                      f'{_box((0, W / 2, z), (L, W / 2, z))}</Primitives></ProbeBox>')
@@ -200,51 +204,73 @@ def _dft(path, name, f):
 
 
 def check(labels, table, h_um, workdir, f_lo=10e9, f_hi=100e9, n_f=19, tol=1e-7, log=print, should_stop=None,
-          exe=None, max_cells=40_000_000, end_crit=1e-6, progress=None):
+          exe=None, max_cells=40_000_000, end_crit=1e-6, progress=None, engine="builtin"):
     """Full-wave S21/S11 of the RVE slab against the homogenised slab.
 
-    progress(tag, step, n_excitation, energy_db) while openEMS runs ("ref",
-    then "slab"). max_cells guards against a model that would take days:
-    openEMS updates some 250 million cells a second on 8 cores, and 0.3 um
-    voxels need about 250,000 time steps (an 80^3 RVE, 1.6 million cells:
-    25 minutes).
+    engine: "builtin" (fdtd.py: the GPU when there is one, else all cores of
+    the CPU) or "openems". progress(tag, step, n_excitation, energy_db) while
+    it runs (openEMS: "ref", then "slab"). max_cells guards against a model
+    that would take days: 0.3 um voxels need some 140,000 time steps.
 
     Returns freq_hz, se_fullwave_db, se_model_db, s11 both, the homogenised
-    kappa and mu used, the largest SE difference (dB) and run times."""
-    exe = exe or find_openems()
-    if not exe:
-        raise FileNotFoundError("openEMS was not found (MPSIM_OPENEMS, tools\\openEMS or C:\\openEMS)")
+    kappa and mu used, the largest SE difference (dB), the program and the
+    run times."""
+    if engine == "openems":
+        exe = exe or find_openems()
+        if not exe:
+            raise FileNotFoundError("openEMS was not found (MPSIM_OPENEMS, tools\\openEMS or C:\\openEMS)")
     labels = np.ascontiguousarray(labels, np.uint8)
     n0, n1, n2 = labels.shape
     f = np.linspace(f_lo, f_hi, n_f)
     f0, fc = 0.5 * (f_lo + f_hi), 0.5 * (f_hi - f_lo) + 0.1 * f_lo
     gap = max(1.5 * max(n0, n1) * h_um, 30.0 * h_um)           # higher modes decay as exp(-pi z / L)
-    res = {}
-    cells = 0
-    # the slab model first: its size decides whether the run is affordable
-    full = write_model(os.path.join(workdir, "slab"), labels, table, h_um, True, f0, fc, gap, end_crit)
-    if full > max_cells:
-        raise ValueError(f"the full-wave model would have {full:,} cells (limit {max_cells:,}) - about "
-                         f"{full * 2.5e5 / 2.5e8 / 3600:.0f} h at 250 million cell updates a second; "
-                         f"a smaller RVE or a coarser voxel keeps it affordable")
-    for tag, slab in (("ref", False), ("slab", True)):
-        d = os.path.join(workdir, tag)
-        cells = full if slab else write_model(d, labels, table, h_um, False, f0, fc, gap, end_crit, narrow=True)
-        log(f"    openEMS {tag}: {cells:,} cells" + ("" if slab else " (the incident wave, two voxels wide)") + " ...")
-        cb = (lambda st, ne, edb, _t=tag: progress(_t, st, ne, edb)) if progress else None
-        sec = _run(exe, d, should_stop, cb)
-        res[tag] = {"u_in": _dft(d, "u_in", f), "u_out": _dft(d, "u_out", f), "seconds": sec}
-        log(f"    openEMS {tag}: {sec:.0f} s")
-    # the reference cell is two voxels wide: its voltages across the cell
-    # (E_x uniform) scale with the width
-    wr = n0 / 2.0
-    ref_in, ref_out = res["ref"]["u_in"] * wr, res["ref"]["u_out"] * wr
-    s21 = res["slab"]["u_out"] / ref_out
-    s11 = (res["slab"]["u_in"] - ref_in) / ref_in
-    cells = full
+
+    def affordable(cells, updates):
+        # updates: cell updates a second of the program
+        if cells > max_cells:
+            steps = 0.99 * 2 * h_um * 1e-6 / math.sqrt(3.0) / 299792458.0
+            raise ValueError(f"the full-wave model would have {cells:,} cells (limit {max_cells:,}) - about "
+                             f"{cells * 22.0 / (2 * math.pi * fc) / steps / updates / 3600:.0f} h at "
+                             f"{updates / 1e6:.0f} million cell updates a second; a smaller RVE or a coarser voxel keeps "
+                             f"it affordable")
+    if engine == "openems":
+        res = {}
+        # the slab model first: its size decides whether the run is affordable
+        cells = write_model(os.path.join(workdir, "slab"), labels, table, h_um, True, f0, fc, gap, end_crit)
+        affordable(cells, 2e8)
+        for tag, slab in (("ref", False), ("slab", True)):
+            d = os.path.join(workdir, tag)
+            nc = cells if slab else write_model(d, labels, table, h_um, False, f0, fc, gap, end_crit, narrow=True)
+            log(f"    openEMS {tag}: {nc:,} cells" + ("" if slab else " (the incident wave, two voxels wide)") + " ...")
+            cb = (lambda st, ne, edb, _t=tag: progress(_t, st, ne, edb)) if progress else None
+            sec = _run(exe, d, should_stop, cb)
+            res[tag] = {"u_in": _dft(d, "u_in", f), "u_out": _dft(d, "u_out", f), "seconds": sec}
+            log(f"    openEMS {tag}: {sec:.0f} s")
+        # the reference cell is two voxels wide: its voltages across the cell
+        # (E_x uniform) scale with the width
+        wr = n0 / 2.0
+        ref_in, ref_out = res["ref"]["u_in"] * wr, res["ref"]["u_out"] * wr
+        u_in, u_out = res["slab"]["u_in"], res["slab"]["u_out"]
+        seconds, name = float(res["ref"]["seconds"] + res["slab"]["seconds"]), "openEMS"
+    else:
+        from . import fdtd as FD
+        cells = (n0 + 1) * (n1 + 1) * len(FD.mesh(labels.shape, h_um, gap)[0])
+        affordable(cells, 8e8)
+        pr = [t["props"] for t in table]
+        props = {"eps": [max(float(p.get("eps_r", 1.0)), 1.0) for p in pr],
+                 "sig": [max(float(p.get("sigma", 0.0)), 0.0) for p in pr],
+                 "mu": [max(float(p.get("mu_r", 1.0)), 1.0) for p in pr]}
+        log(f"    full-wave simulation: {cells:,} cells, Yee's scheme in the time domain ...")
+        r = FD.run(labels, props, h_um, gap, f0, fc, f, end_crit=end_crit, should_stop=should_stop, progress=progress, log=log)
+        ref_in, ref_out, u_in, u_out = r["ref_in"], r["ref_out"], r["u_in"], r["u_out"]
+        seconds, name = float(r["seconds"]), f"built-in FDTD solver ({r['device']})"
+        log(f"    full-wave simulation: {r['steps']:,} time steps in {seconds:.0f} s on the {r['device']} "
+            f"({cells * r['steps'] / max(seconds, 1e-9) / 1e6:,.0f} million cells a second)")
+    s21 = u_out / ref_out
+    s11 = (u_in - ref_in) / ref_in
     se_fw = -20.0 * np.log10(np.abs(s21))
 
-    # the homogenised slab with the same walls (no loss tangents, as openEMS)
+    # the homogenised slab with the same walls (no loss tangents, as above)
     tab0 = [dict(t, props=dict(t["props"], tan_d=0.0)) for t in table]
     mu_tab = np.array([max(float(t["props"].get("mu_r", 1.0)), 1.0) for t in table], np.complex128)
     mu_eff = 1.0
@@ -266,5 +292,4 @@ def check(labels, table, h_um, workdir, f_lo=10e9, f_hi=100e9, n_f=19, tol=1e-7,
             "s11_fullwave": np.abs(s11).tolist(), "s11_model": np.abs(s11_m).tolist(),
             "max_diff_db": float(diff.max()), "mean_diff_db": float(diff.mean()),
             "kappa_re": sig_f.tolist(), "eps_eff": eps_f.tolist(), "mu_eff": mu_eff,
-            "thickness_um": n2 * h_um, "cells": int(cells),
-            "seconds": float(res["ref"]["seconds"] + res["slab"]["seconds"]), "openems": exe}
+            "thickness_um": n2 * h_um, "cells": int(cells), "seconds": seconds, "engine": name}

@@ -343,7 +343,7 @@
       analyses: { thermal: true },
       options: {
         directions: "z", tol: 1e-6, delta_T: 100, thermal_bc: "constrained", particle_gap_vox: 0, parallel_solves: "auto", thermal_method: "fv", cond_method: "fv", particle_contacts: "", contact_set: "conductive", elastic_method: "fans", tet_mesh: "auto", tet_overlap: "separate", tet_film_nm: "auto", tet_res: "auto", tet_refine: "auto", tet_contact: 0, tet_neck: 0, crosscheck: false, resolution_check: false, reuse_runs: true, loading_short: "continue", gen_gpu: "auto", fv_solver: "auto", backend: "puma", contrast_cap: 1e6, thickness_mm: 1, temperature_K: 298.15, knudsen: false,
-        emi: { thickness_mm: 1, f_min_hz: 1e6, f_max_hz: 1e10, method: "complex", n_freq: 10, fullwave: true },
+        emi: { thickness_mm: 1, f_min_hz: 1e6, f_max_hz: 1e10, method: "complex", n_freq: 10, fullwave: true, fullwave_engine: "builtin" },
         acoustics: { thickness_mm: 20, f_min_hz: 100, f_max_hz: 10000 },
         radiation: { temperature_K: 1000, refractive_index: 1, sources: 200, rays: 500 },
         porosimetry: { fluid: "mercury", surface_tension_N_m: 0.485, contact_angle_deg: 140, steps: 40 },
@@ -1983,7 +1983,8 @@
       anCard("emi", `<div class="g3">${num("options.emi.thickness_mm", "Thickness", "mm")}${num("options.emi.f_min_hz", "f min", "Hz")}${num("options.emi.f_max_hz", "f max", "Hz")}</div>
         <div class="g2"><div><label class="f">Method</label><select data-k="options.emi.method"><option value="complex">Frequency-resolved (σ + jωε on the RVE)</option><option value="static">Static σ and ε (earlier method)</option></select></div>${num("options.emi.n_freq", "Solved frequencies", "", "1")}</div>
         <div class="hint">Frequency-resolved: the RVE is solved with the complex admittivity of every region at each frequency, which captures the interfacial polarisation of conducting fillers and metal particles acting as conductors. Each frequency costs about one conduction solve per in-plane direction.</div>
-        <label class="chk"><span class="switch"><input type="checkbox" data-k="options.emi.fullwave"><span></span></span> Full-wave simulation with openEMS (10-100 GHz)</label>
+        <label class="chk"><span class="switch"><input type="checkbox" data-k="options.emi.fullwave"><span></span></span> Full-wave simulation (10-100 GHz)</label>
+        <label class="f">Full-wave solver</label><select data-k="options.emi.fullwave_engine"><option value="builtin">Built-in FDTD: an NVIDIA GPU where one answers, every CPU core otherwise (default)</option><option value="openems">openEMS (independent program, about 4 times as long)</option></select>
         <div class="hint">On by default. Simulates the RVE itself as a slab with Maxwell's equations (FDTD, voxel by voxel, no homogenisation) and compares its shielding with the homogenised slab. Takes minutes. The two can only agree while conducting fillers are thinner than their skin depth (see Validity) and the shielding stays below about 80 dB.</div>`) +
       anCard("cte", `${num("options.delta_T", "ΔT for thermal stresses", "K")}<label class="f">Stress maps</label><select data-k="options.thermal_bc"><option value="constrained">Constrained — zero mean strain (layer held rigidly)</option><option value="free">Free expansion — zero mean stress (phase mismatch only)</option></select><div class="hint">Constrained adds the stress of holding the whole composite still; free expansion leaves only what the phases do to each other, which is what a filler feels inside a free film. α and the stiffness do not depend on this choice.</div>
         <label class="chk"><span class="switch"><input type="checkbox" data-k="options.above_tg"><span></span></span> Also above Tg (rubbery resin: E above Tg, α2)</label>
@@ -3174,10 +3175,10 @@
       .concat(sp.se_db_static ? [{ x: sp.freq_hz, y: sp.se_db_static, color: "#8c959f", dash: [4, 3], width: 1.4, label: "Static σ, ε (comparison)" }] : []) }); });
     const fw = p.fullwave;
     if (fw && !fw.error) draws.push(() => CH.line($("#emiFw"), { xlabel: "Frequency (Hz)", ylabel: "SE (dB)", series: [
-      { x: fw.freq_hz, y: fw.se_fullwave_db, color: "#d1242f", width: 2.4, label: "openEMS, voxel structure" },
+      { x: fw.freq_hz, y: fw.se_fullwave_db, color: "#d1242f", width: 2.4, label: "Full wave, voxel structure" },
       { x: fw.freq_hz, y: fw.se_model_db, color: "#0b62c4", dash: [6, 4], width: 2.0, label: "Homogenised slab" }] }));
-    const fwBox = !fw ? "" : fw.error ? `<div class="box" style="grid-column:1/-1"><div class="bt">Full-wave simulation (openEMS)</div><p class="hint">Skipped: ${esc(fw.error)}</p></div>`
-      : `<div class="box" style="grid-column:1/-1"><div class="bt">Full-wave simulation <span class="hint">openEMS FDTD of the ${fmt(fw.thickness_um)} µm RVE slab, voxel by voxel, against the same slab homogenised · ${fw.cells.toLocaleString()} cells · ${fmt(fw.seconds)} s</span></div>${canvas("emiFw", 260)}
+    const fwBox = !fw ? "" : fw.error ? `<div class="box" style="grid-column:1/-1"><div class="bt">Full-wave simulation</div><p class="hint">Skipped: ${esc(fw.error)}</p></div>`
+      : `<div class="box" style="grid-column:1/-1"><div class="bt">Full-wave simulation <span class="hint">FDTD (${esc(fw.engine || "openEMS")}) of the ${fmt(fw.thickness_um)} µm RVE slab, voxel by voxel, against the same slab homogenised · ${fw.cells.toLocaleString()} cells · ${fmt(fw.seconds)} s</span></div>${canvas("emiFw", 260)}
         <p>Largest difference <b class="mono">${fmt(fw.max_diff_db)} dB</b> (mean ${fmt(fw.mean_diff_db)} dB). |S11| at ${fmt(fw.freq_hz[0])} Hz: ${fmt(fw.s11_fullwave[0])} full-wave, ${fmt(fw.s11_model[0])} homogenised.</p>
         ${(fw.notes || []).map((n) => `<div class="note warn">${esc(n)}</div>`).join("")}</div>`;
     const cx = p.complex;
@@ -3438,7 +3439,7 @@
       <label class="f">Computed on</label><select data-k="options.viscosity.dem.backend"><option value="auto">Automatic: the NVIDIA GPU (CUDA) first, all CPU cores when there is none or a GPU run fails</option><option value="cuda">NVIDIA GPU (CUDA), the CPU if it fails</option><option value="cpu">CPU only</option></select>
       <div class="hint">Every filler particle moves, turns and collides in the sheared resin: lubrication between close surfaces, contacts with friction, and the van der Waals attraction of the filler across the resin (Hamaker constant from the refractive indices of the library, or entered). Roughness and the closest approach are lengths, so a fine filler meets them at a larger share of its size than a coarse one — this is where the particle-size effect comes from. Friction 0 gives the frictionless Krieger–Dougherty curve (11.8 against 11.4 at 50 vol%). The measured law of non-Brownian spheres (Boyer et al. 2011, eq. 8: 7.39 / 31.9 / 145 at 40 / 50 / 55 vol%) is followed by no single friction coefficient: 0.25 (default) gives 6.1 / 22.9 / 104, 0.5 gives 6.4 / 30.3 / 409 - fit it to a measured viscosity where there is one (guide 13.3, B.7). It is the best estimate above about 35 vol% or where particles touch.</div>
       <label class="chk"><span class="switch"><input type="checkbox" data-k="options.viscosity.rve_with_dem"><span></span></span> Also solve the resin flow on the RVE where the particle dynamics gives the answer</label>
-      <div class="hint">Off (default): for particles above 35 vol%, or touching, the particle dynamics gives the viscosity and the voxel flow solve is skipped — it cannot resolve the resin films between such particles, and its value would not be used; with viscosity as the only analysis no voxel RVE is generated at all. On: it is solved for its 3D resin flow (local shear rate, streamlines), on the CPU cores at the same time as the particle dynamics on an NVIDIA GPU; without a GPU, one after the other.</div>
+      <div class="hint">Off (default): for particles above 35 vol%, or touching, the particle dynamics gives the viscosity and the voxel flow solve is skipped — it cannot resolve the resin films between such particles, and its value would not be used; with viscosity as the only analysis no voxel RVE is generated at all. On: it is solved for its 3D resin flow (local shear rate, streamlines), at the same time as the particle dynamics when there is an NVIDIA GPU; without a GPU, one after the other.</div>
       <div class="subh">Capillary underfill (parallel plates)</div>
       <div class="g2">${num("options.viscosity.underfill.gap_um", "Gap", "µm")}${num("options.viscosity.underfill.length_mm", "Flow length", "mm")}${num("options.viscosity.underfill.gamma_mN_m", "Surface tension", "mN/m")}${num("options.viscosity.underfill.theta_deg", "Contact angle", "°")}</div>
       <div class="subh">Filler settling</div>
@@ -6476,7 +6477,7 @@ ${live.length} case${live.length === 1 ? " is" : "s are"} still going and will b
     loadCustom();
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem("mpsim.form") || "null"); } catch (e) { }
-    // the openEMS full-wave run became the default; a case kept from before
+    // the full-wave run became the default; a case kept from before
     // carries the old default (off) and is switched on once
     try {
       if (localStorage.getItem("mpsim.fullwave_on") !== "1") {

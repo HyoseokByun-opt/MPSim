@@ -1,7 +1,7 @@
 """Conjugate gradients with an algebraic-multigrid V-cycle on all cores, for several right-hand sides at once (5.10.0).
 
-PyAMG builds the smoothed-aggregation hierarchy (operators, prolongations); its own cycle and SciPy's products run
-on one core. Here the cycle is run with kernels compiled for all cores (Numba), on a block of right-hand sides in
+PyAMG's smoothed-aggregation hierarchy (operators, prolongations; built on every core by amgsetup.py since 5.18.0); its
+own cycle and SciPy's products run on one core. Here the cycle is run with kernels compiled for all cores (Numba), on a block of right-hand sides in
 one pass over the matrices: Chebyshev smoothing on the diagonally scaled operator (three products, no ordering
 dependence, so it is the same on any number of cores), a dense pseudo-inverse on the coarsest level, and
 conjugate gradients with one step length per right-hand side.
@@ -96,42 +96,53 @@ def _csr(A):
     return A.indptr.astype(np.int64), A.indices.astype(it), np.ascontiguousarray(A.data, float)
 
 
+@njit(cache=True, fastmath=True)
+def _rows_b(lo, hi, indptr, indices, data, X, s, Y, B, sign):
+    """The block rows lo .. hi - 1 of B + sign A X (B without columns: of sign A X), formed in the small array s: the
+    three columns of a block together where the blocks are three wide."""
+    br, bc = data.shape[1], data.shape[2]
+    k = X.shape[1]
+    add = B.shape[1] == k
+    for i in range(lo, hi):
+        for r in range(br):
+            for c in range(k):
+                s[r, c] = B[br * i + r, c] if add else 0.0
+        for p in range(indptr[i], indptr[i + 1]):
+            j = bc * np.int64(indices[p])
+            for r in range(br):
+                for t in range(0, bc - bc % 3, 3):
+                    a, b, e = sign * data[p, r, t], sign * data[p, r, t + 1], sign * data[p, r, t + 2]
+                    for c in range(k):
+                        s[r, c] += a * X[j + t, c] + b * X[j + t + 1, c] + e * X[j + t + 2, c]
+                for t in range(bc - bc % 3, bc):
+                    a = sign * data[p, r, t]
+                    for c in range(k):
+                        s[r, c] += a * X[j + t, c]
+        for r in range(br):
+            for c in range(k):
+                Y[br * i + r, c] = s[r, c]
+
+
 @njit(cache=True, parallel=True)
+def _block_product(indptr, indices, data, X, Y, B, sign):
+    n = indptr.shape[0] - 1
+    nc = min(256, max(n, 1))
+    for q in prange(nc):
+        s = np.empty((data.shape[1], X.shape[1]))
+        _rows_b(q * n // nc, (q + 1) * n // nc, indptr, indices, data, X, s, Y, B, sign)
+
+
+_NONE = np.zeros((1, 0))
+
+
 def _mm_b(indptr, indices, data, X, Y):
     """Y = A X for a block-sparse A (BSR: data (nnzb, br, bc)) and a block of vectors X."""
-    br, bc = data.shape[1], data.shape[2]
-    k = X.shape[1]
-    for i in prange(indptr.shape[0] - 1):
-        for r in range(br):
-            for c in range(k):
-                Y[br * i + r, c] = 0.0
-        for p in range(indptr[i], indptr[i + 1]):
-            j = indices[p]
-            for r in range(br):
-                for t in range(bc):
-                    a = data[p, r, t]
-                    if a != 0.0:
-                        for c in range(k):
-                            Y[br * i + r, c] += a * X[bc * j + t, c]
+    _block_product(indptr, indices, data, X, Y, _NONE, 1.0)
 
 
-@njit(cache=True, parallel=True)
 def _resid_b(indptr, indices, data, X, Bk, Rk):
     """R = B - A X for a block-sparse A."""
-    br, bc = data.shape[1], data.shape[2]
-    k = X.shape[1]
-    for i in prange(indptr.shape[0] - 1):
-        for r in range(br):
-            for c in range(k):
-                Rk[br * i + r, c] = Bk[br * i + r, c]
-        for p in range(indptr[i], indptr[i + 1]):
-            j = indices[p]
-            for r in range(br):
-                for t in range(bc):
-                    a = data[p, r, t]
-                    if a != 0.0:
-                        for c in range(k):
-                            Rk[br * i + r, c] -= a * X[bc * j + t, c]
+    _block_product(indptr, indices, data, X, Rk, Bk, -1.0)
 
 
 def _op(M):
@@ -185,7 +196,6 @@ class Multigrid:
     """A PyAMG hierarchy as a preconditioner for blocks of vectors. degree: Chebyshev steps before and after."""
 
     def __init__(self, ml, degree=3):
-        from pyamg.util.linalg import approximate_spectral_radius
         self.degree = int(degree)
         self.lv = []
         nlev = len(ml.levels)
@@ -202,7 +212,7 @@ class Multigrid:
                 dg = np.asarray(lev.A.diagonal(), float)
                 dg[dg == 0] = 1.0
                 d["dinv"] = 1.0 / dg
-                d["rho"] = _rho_lanczos(d["A"], d["dinv"])
+                d["rho"] = getattr(lev, "rho", None) or _rho_lanczos(d["A"], d["dinv"])
                 d["P"] = _op(lev.P)
                 d["R"] = _op(lev.R)
             else:
@@ -211,11 +221,11 @@ class Multigrid:
                 dg = A.diagonal().astype(float)
                 dg[dg == 0] = 1.0
                 d["dinv"] = 1.0 / dg
-                Dm = sparse.diags(d["dinv"])
-                d["rho"] = float(approximate_spectral_radius(Dm @ A, tol=1e-2, maxiter=12, restart=1))
+                # (5.18.0) by Lanczos on every core, as the block levels'; PyAMG's estimate ran on one
+                d["rho"] = getattr(lev, "rho", None) or _rho_lanczos(d["A"], d["dinv"])
                 d["P"] = _csr(lev.P)
                 d["R"] = _csr(lev.R)
-                del A, Dm
+                del A
             for attr in ("A", "P", "R"):
                 if hasattr(lev, attr):
                     setattr(lev, attr, None)
@@ -270,6 +280,21 @@ class Multigrid:
         self._cycle(0, Z, Rk)
 
 
+class Stalled:
+    """Whether a conjugate-gradient solve asked for more than double precision holds has come to rest: every column still
+    active below ROUND, without a new least residual for WAIT iterations (5.18.0). Above ROUND a plateau is part of a hard
+    problem and is left to run."""
+    ROUND, WAIT = 1e-9, 60
+
+    def __init__(self, k):
+        self.best, self.at = np.full(k, np.inf), np.zeros(k, np.int64)
+
+    def __call__(self, it, res, active):
+        new = res < 0.99 * self.best
+        self.best[new], self.at[new] = res[new], it
+        return bool(np.all((self.best < self.ROUND) & (it - self.at >= self.WAIT) | ~active))
+
+
 def pcg(A, Bm, M, tol=1e-8, maxiter=3000, callback=None, should_stop=None, X0=None):
     """A X = B for a block B (n, k): one conjugate-gradient recurrence per column, the products shared.
     A None: the operator of the hierarchy's finest level (no second copy).
@@ -296,7 +321,7 @@ def pcg(A, Bm, M, tol=1e-8, maxiter=3000, callback=None, should_stop=None, X0=No
     _dots(Rk, Rk, rr)
     res = np.sqrt(rr) / bn
     active = res > tol
-    it = 0
+    it, stalled = 0, Stalled(k)
     if active.any():
         M.apply(Rk, Z)
         Pk[:] = Z
@@ -316,7 +341,7 @@ def pcg(A, Bm, M, tol=1e-8, maxiter=3000, callback=None, should_stop=None, X0=No
         active = active & (res > tol)
         if callback is not None and it % 5 == 0:
             callback(it, float(res.max()))
-        if not active.any():
+        if not active.any() or stalled(it, res, active):
             break
         M.apply(Rk, Z)
         _dots(Rk, Z, rz_new)

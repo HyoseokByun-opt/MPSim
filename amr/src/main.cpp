@@ -23,6 +23,7 @@
 #include <cstdint>
 #include "AmrGrid.H"
 #include "Conduction.H"
+#include "CvCg.H"
 #include "Fans.H"
 #include "FvCg.H"
 #include "Labels.H"
@@ -104,7 +105,8 @@ void run ()
     const double t_start = amrex::second();
     {
         // mpamr.problem = fans: MPSim's voxel elasticity (Fans.cpp), fv: the uniform finite volume by conjugate
-        // gradients with the FFT (FvCg.cpp); otherwise the conduction of the cell on the adaptive grid
+        // gradients with the FFT (FvCg.cpp), cv: the same in complex arithmetic at many frequencies (CvCg.cpp);
+        // otherwise the conduction of the cell on the adaptive grid
         ParmParse p0("mpamr");
         std::string problem = "conduction";
         p0.query("problem", problem);
@@ -114,6 +116,10 @@ void run ()
         }
         if (problem == "fv") {
             mpamr::run_fv();
+            return;
+        }
+        if (problem == "cv") {
+            mpamr::run_cv();
             return;
         }
     }

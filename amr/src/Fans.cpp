@@ -18,10 +18,24 @@
 //                         single = 0, .f64)
 //   result                the JSON result: mean stress, iterations, residual and time of every load;
 //                         {"fits": false, "need_gb", "free_gb"} when the memory is too small
+//   nfilm, film, film_start, film_d, film_bbar
+//                         (5.18.0) the elements with a resin film between touching particles (elfilm.py): nfilm of
+//                         them; the file film holds their flat voxel indices (int64), then per element the difference
+//                         of its stiffness from its label's, dC (6 x 6), then that of its thermal stress per kelvin, db
+//                         (6), in float32 when single = 1 else float64. They come sorted by colour class - per axis
+//                         even, odd, and for an odd edge the last on its own: elements of one class share no node - and
+//                         by voxel within a class; film_start the classes' offsets (27 + 1). film_d: float64 dN/dx,y,z
+//                         of the 8 nodes at the 8 Gauss points (8 x 3 x 8) and at the centre (3 x 8); film_bbar 1 for
+//                         B-bar elements (the creeping flow). The result then says "films": nfilm.
 //
 // Memory per voxel in single precision (5.17.0): labels 1, x 24, r and p 24, the three spectra 12, one component in real
 // space 4 and cuFFT's work space, about 4: 70 bytes (300 before). The preconditioned residual z and then K p live in the
-// memory of the spectra.
+// memory of the spectra. A film element adds 8 + 42 x 4 = 176 bytes (8 + 42 x 8 in double).
+//
+// The film elements (5.18.0) are those of MPSim's CPU solver (elfilm.FilmOps): K u = K(labels) u plus, per film element,
+// the element matrix of dC at the 2 x 2 x 2 Gauss points (B-bar as the labels' elements when asked); the loads add
+// - Bc^T (dC (E - eig [1 1 1 0 0 0]) - db dT) and the stresses dC (Bc u + E - eig [1 1 1 0 0 0]) - db dT. One thread per
+// element, a kernel per colour class: no two threads add to one node, and the sums come out the same in every run.
 #include <cstdint>
 #include "Fans.H"
 #include "Labels.H"
@@ -38,6 +52,7 @@
 #include <AMReX_FFT.H>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -153,6 +168,15 @@ public:
     void write_state (double const E[6], double dT, std::string const& sig, std::string const& eps);
     void write_disp (std::string const& file);
 
+    // the film elements (5.18.0)
+    void load_films (std::string const& file, std::int64_t nf, std::vector<std::int64_t> const& start,
+                     std::string const& dfile, int bbar);
+    template <typename U> double apply_films (const U* u);      // q += K_film u; returns u . K_film u
+    void rhs_films (double const E[6], double dT);              // r -= Bc^T sigma_film
+    double norm_r ();
+    void films_sum (double const E[6], double dT, double s[6]);  // the sum of the film elements' added stresses
+    void films_field (double const E[6], double dT, T* o, std::int64_t v0, std::int64_t v1);
+
     T* real_of (int c) { return reinterpret_cast<T*>(S[c].data()); }     // q or z of component c
 
     FansGrid g;
@@ -168,6 +192,27 @@ public:
     Gpu::DeviceVector<T> r, p, w;
     Gpu::DeviceVector<Cx> S[3];
     PlanT fwd[3], bwd[3];
+
+    std::int64_t nfilm = 0;
+    std::vector<std::int64_t> fstart, fidx_h;                   // class offsets; the voxels, on the host as well
+    Gpu::DeviceVector<std::int64_t> fidx;
+    Gpu::DeviceVector<T> fdC, fdb;                              // 36 and 6 per element
+    Gpu::DeviceVector<double> fD;                               // 8 x 3 x 8 at the Gauss points, 3 x 8 at the centre
+    int fbbar = 0;
+};
+
+// the 8 nodes of voxel v (flat index): node a + 2 b + 4 c at the corner (a, b, c), periodic
+struct FilmNodes {
+    std::int64_t t[8];
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    FilmNodes (FansGrid const& g, std::int64_t v) noexcept
+    {
+        const std::int64_t i = v / (g.n1 * g.n2), j = (v / g.n2) % g.n1, k = v % g.n2;
+        const std::int64_t x[2] = {i * g.n1 * g.n2, (i + 1 < g.n0 ? i + 1 : 0) * g.n1 * g.n2};
+        const std::int64_t y[2] = {j * g.n2, (j + 1 < g.n1 ? j + 1 : 0) * g.n2};
+        const std::int64_t z[2] = {k, k + 1 < g.n2 ? k + 1 : 0};
+        for (int nd = 0; nd < 8; ++nd) { t[nd] = x[nd & 1] + y[(nd >> 1) & 1] + z[(nd >> 2) & 1]; }
+    }
 };
 
 template <typename T>
@@ -229,7 +274,291 @@ double FansSolver<T>::bytes (bool has_eig, bool fields) const
 {
     const double N = static_cast<double>(g.N), t = sizeof(T);
     return N * (24.0 + 7.0 * t + (has_eig ? 8.0 : 0.0)) + 3.0 * static_cast<double>(nspec) * 2.0 * t
-         + static_cast<double>(work_bytes) + (fields ? 6.0 * t * static_cast<double>(slab * g.n1 * g.n2) : 0.0);
+         + static_cast<double>(work_bytes) + (fields ? 6.0 * t * static_cast<double>(slab * g.n1 * g.n2) : 0.0)
+         + static_cast<double>(nfilm) * (8.0 + 42.0 * t);
+}
+
+// the film elements from the file (in parts, through a host buffer)
+template <typename T>
+void FansSolver<T>::load_films (std::string const& file, std::int64_t nf, std::vector<std::int64_t> const& start,
+                                std::string const& dfile, int bbar)
+{
+    nfilm = nf;
+    fstart = start;
+    fbbar = bbar;
+    const auto Dh = read_f64(dfile, 8 * 3 * 8 + 3 * 8);
+    fD.resize(Dh.size());
+    Gpu::copy(Gpu::hostToDevice, Dh.begin(), Dh.end(), fD.begin());
+    std::ifstream f(file, std::ios::binary);
+    if (!f) { amrex::Abort("mpsim_amr: cannot open " + file); }
+    fidx_h.resize(nf);
+    f.read(reinterpret_cast<char*>(fidx_h.data()), static_cast<std::streamsize>(nf * 8));
+    fidx.resize(nf);
+    Gpu::copy(Gpu::hostToDevice, fidx_h.begin(), fidx_h.end(), fidx.begin());
+    for (std::int64_t q = 0; q < nf; ++q) {
+        if (fidx_h[q] < 0 || fidx_h[q] >= g.N) { amrex::Abort("mpsim_amr: a film element lies outside the grid"); }
+    }
+    const std::int64_t part = std::int64_t(1) << 22;
+    Gpu::PinnedVector<T> buf(static_cast<std::size_t>(36 * std::min(nf, part)) + 1);
+    fdC.resize(36 * nf);
+    fdb.resize(6 * nf);
+    for (int what = 0; what < 2; ++what) {
+        const int w = what == 0 ? 36 : 6;
+        auto& dst = what == 0 ? fdC : fdb;
+        for (std::int64_t a = 0; a < nf; a += part) {
+            const std::int64_t m = std::min(part, nf - a);
+            f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(m * w * sizeof(T)));
+            if (f.gcount() != static_cast<std::streamsize>(m * w * sizeof(T))) {
+                amrex::Abort("mpsim_amr: " + file + " is short");
+            }
+            Gpu::copy(Gpu::hostToDevice, buf.begin(), buf.begin() + m * w, dst.begin() + a * w);
+        }
+    }
+    Gpu::streamSynchronize();
+}
+
+// q += K_film u, a kernel per colour class; the displacements enter as differences from the element's first node (the
+// element matrix takes a translation to zero), as in apply()
+template <typename T>
+template <typename U>
+double FansSolver<T>::apply_films (const U* u)
+{
+    if (nfilm == 0) { return 0.0; }
+    const FansGrid v = g;
+    T* q0 = real_of(0);
+    T* q1 = real_of(1);
+    T* q2 = real_of(2);
+    const std::int64_t* ix = fidx.data();
+    const T* dCp = fdC.data();
+    const double* D = fD.data();
+    const double* Dc = fD.data() + 192;
+    const bool bb = fbbar != 0;
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<double> data(op);
+    for (std::size_t c = 0; c + 1 < fstart.size(); ++c) {
+        const std::int64_t lo = fstart[c], cnt = fstart[c + 1] - fstart[c];
+        if (cnt <= 0) { continue; }
+        op.eval(cnt, data, [=] AMREX_GPU_DEVICE (std::int64_t s) noexcept -> GpuTuple<double>
+        {
+            const std::int64_t t = lo + s;
+            const FilmNodes nd(v, ix[t]);
+            U ue[3][8], f[3][8], dc[36];
+            for (int a = 0; a < 3; ++a) {
+                const U base = u[a * v.N + nd.t[0]];
+                for (int n = 0; n < 8; ++n) {
+                    ue[a][n] = u[a * v.N + nd.t[n]] - base;
+                    f[a][n] = 0;
+                }
+            }
+            for (int a = 0; a < 36; ++a) { dc[a] = static_cast<U>(dCp[36 * t + a]); }
+            U tc = 0;
+            if (bb) {
+                for (int n = 0; n < 8; ++n) {
+                    tc += U(Dc[n]) * ue[0][n] + U(Dc[8 + n]) * ue[1][n] + U(Dc[16 + n]) * ue[2][n];
+                }
+            }
+            for (int gp = 0; gp < 8; ++gp) {
+                const double* Dg = D + 24 * gp;
+                U e[6] = {0, 0, 0, 0, 0, 0};
+                for (int n = 0; n < 8; ++n) {
+                    const U dx = U(Dg[n]), dy = U(Dg[8 + n]), dz = U(Dg[16 + n]);
+                    e[0] += dx * ue[0][n];
+                    e[1] += dy * ue[1][n];
+                    e[2] += dz * ue[2][n];
+                    e[3] += dz * ue[1][n] + dy * ue[2][n];
+                    e[4] += dz * ue[0][n] + dx * ue[2][n];
+                    e[5] += dy * ue[0][n] + dx * ue[1][n];
+                }
+                if (bb) {
+                    const U dv = (tc - e[0] - e[1] - e[2]) / U(3);
+                    e[0] += dv;
+                    e[1] += dv;
+                    e[2] += dv;
+                }
+                U sg[6];
+                for (int r = 0; r < 6; ++r) {
+                    U a = 0;
+                    for (int q = 0; q < 6; ++q) { a += dc[6 * r + q] * e[q]; }
+                    sg[r] = U(0.125) * a;
+                }
+                const U sv = (sg[0] + sg[1] + sg[2]) / U(3);
+                for (int n = 0; n < 8; ++n) {
+                    const U dx = U(Dg[n]), dy = U(Dg[8 + n]), dz = U(Dg[16 + n]);
+                    f[0][n] += dx * sg[0] + dz * sg[4] + dy * sg[5];
+                    f[1][n] += dy * sg[1] + dz * sg[3] + dx * sg[5];
+                    f[2][n] += dz * sg[2] + dy * sg[3] + dx * sg[4];
+                    if (bb) {
+                        f[0][n] += sv * (U(Dc[n]) - dx);
+                        f[1][n] += sv * (U(Dc[8 + n]) - dy);
+                        f[2][n] += sv * (U(Dc[16 + n]) - dz);
+                    }
+                }
+            }
+            double dot = 0;
+            for (int n = 0; n < 8; ++n) {
+                const std::int64_t w = nd.t[n];
+                q0[w] = static_cast<T>(static_cast<U>(q0[w]) + f[0][n]);
+                q1[w] = static_cast<T>(static_cast<U>(q1[w]) + f[1][n]);
+                q2[w] = static_cast<T>(static_cast<U>(q2[w]) + f[2][n]);
+                dot += static_cast<double>(ue[0][n]) * f[0][n] + static_cast<double>(ue[1][n]) * f[1][n]
+                     + static_cast<double>(ue[2][n]) * f[2][n];
+            }
+            return {dot};
+        });
+    }
+    return amrex::get<0>(data.value(op));
+}
+
+// the film elements' stress at the uniform strain E, dT (and the eigenstrain): dC (E - eig [1 1 1 0 0 0]) - db dT
+// (double); with u the fluctuation's strain Bc u is added (films_sum, films_field)
+struct FilmStress {
+    template <typename T>
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    static void at (std::int64_t t, std::int64_t vox, const T* dCp, const T* dbp, const double* eig,
+                    GpuArray<double, 6> const& e0, double dT, double s[6]) noexcept
+    {
+        double e[6];
+        const double th = eig != nullptr ? eig[vox] : 0.0;
+        for (int r = 0; r < 6; ++r) { e[r] = e0[r] - (r < 3 ? th : 0.0); }
+        for (int r = 0; r < 6; ++r) {
+            double a = 0;
+            for (int q = 0; q < 6; ++q) { a += static_cast<double>(dCp[36 * t + 6 * r + q]) * e[q]; }
+            s[r] = a - static_cast<double>(dbp[6 * t + r]) * dT;
+        }
+    }
+};
+
+// r -= Bc^T sigma_e of every film element at E, dT (a kernel per colour class)
+template <typename T>
+void FansSolver<T>::rhs_films (double const E[6], double dT)
+{
+    if (nfilm == 0) { return; }
+    const FansGrid v = g;
+    T* rp = r.data();
+    const std::int64_t* ix = fidx.data();
+    const T* dCp = fdC.data();
+    const T* dbp = fdb.data();
+    const double* Dc = fD.data() + 192;
+    GpuArray<double, 6> Ev{};
+    for (int a = 0; a < 6; ++a) { Ev[a] = E[a]; }
+    for (std::size_t c = 0; c + 1 < fstart.size(); ++c) {
+        const std::int64_t lo = fstart[c], cnt = fstart[c + 1] - fstart[c];
+        if (cnt <= 0) { continue; }
+        ParallelFor(cnt, [=] AMREX_GPU_DEVICE (std::int64_t s) noexcept
+        {
+            const std::int64_t t = lo + s;
+            const FilmNodes nd(v, ix[t]);
+            double sg[6];
+            FilmStress::at(t, ix[t], dCp, dbp, v.eig, Ev, dT, sg);
+            for (int n = 0; n < 8; ++n) {
+                const double dx = Dc[n], dy = Dc[8 + n], dz = Dc[16 + n];
+                const std::int64_t w = nd.t[n];
+                rp[w] = static_cast<T>(static_cast<double>(rp[w]) - (dx * sg[0] + dz * sg[4] + dy * sg[5]));
+                rp[v.N + w] = static_cast<T>(static_cast<double>(rp[v.N + w]) - (dy * sg[1] + dz * sg[3] + dx * sg[5]));
+                rp[2 * v.N + w] = static_cast<T>(static_cast<double>(rp[2 * v.N + w])
+                                                 - (dz * sg[2] + dy * sg[3] + dx * sg[4]));
+            }
+        });
+        Gpu::streamSynchronize();
+    }
+}
+
+template <typename T>
+double FansSolver<T>::norm_r ()
+{
+    const FansGrid v = g;
+    const T* rp = r.data();
+    ReduceOps<ReduceOpSum> op;
+    ReduceData<double> data(op);
+    op.eval(box, data, [=] AMREX_GPU_DEVICE (int k, int j, int i) noexcept -> GpuTuple<double>
+    {
+        const std::int64_t c = v.at(i, j, k);
+        double s = 0;
+        for (int d = 0; d < 3; ++d) {
+            const double a = static_cast<double>(rp[d * v.N + c]);
+            s += a * a;
+        }
+        return {s};
+    });
+    return amrex::get<0>(data.value(op));
+}
+
+// the sum over the film elements of the stresses they add for the fluctuation x
+template <typename T>
+void FansSolver<T>::films_sum (double const E[6], double dT, double sum[6])
+{
+    for (int a = 0; a < 6; ++a) { sum[a] = 0; }
+    if (nfilm == 0) { return; }
+    const FansGrid v = g;
+    const double* up = x.data();
+    const double* B = Bd.data();
+    const std::int64_t* ix = fidx.data();
+    const T* dCp = fdC.data();
+    const T* dbp = fdb.data();
+    GpuArray<double, 6> Ev{};
+    for (int a = 0; a < 6; ++a) { Ev[a] = E[a]; }
+    ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum> op;
+    ReduceData<double, double, double, double, double, double> data(op);
+    op.eval(nfilm, data, [=] AMREX_GPU_DEVICE (std::int64_t t) noexcept
+            -> GpuTuple<double, double, double, double, double, double>
+    {
+        const std::int64_t vox = ix[t];
+        const int i = static_cast<int>(vox / (v.n1 * v.n2)), j = static_cast<int>((vox / v.n2) % v.n1),
+                  k = static_cast<int>(vox % v.n2);
+        double e[6], s[6];
+        v.strain(up, B, Ev, k, j, i, e);
+        GpuArray<double, 6> ea{};
+        for (int a = 0; a < 6; ++a) { ea[a] = e[a]; }
+        FilmStress::at(t, vox, dCp, dbp, v.eig, ea, dT, s);
+        return {s[0], s[1], s[2], s[3], s[4], s[5]};
+    });
+    const auto h = data.value(op);
+    sum[0] = amrex::get<0>(h);
+    sum[1] = amrex::get<1>(h);
+    sum[2] = amrex::get<2>(h);
+    sum[3] = amrex::get<3>(h);
+    sum[4] = amrex::get<4>(h);
+    sum[5] = amrex::get<5>(h);
+}
+
+// the film elements' added stresses onto the stress field o of the voxels v0 .. v1 - 1 (component a at a * cells + the
+// voxel less v0); each element writes its own voxel. The elements of a class are sorted by voxel: the host finds the
+// part of each class in the range.
+template <typename T>
+void FansSolver<T>::films_field (double const E[6], double dT, T* o, std::int64_t v0, std::int64_t v1)
+{
+    if (nfilm == 0) { return; }
+    const FansGrid v = g;
+    const double* up = x.data();
+    const double* B = Bd.data();
+    const std::int64_t* ix = fidx.data();
+    const T* dCp = fdC.data();
+    const T* dbp = fdb.data();
+    const std::int64_t cells = v1 - v0;
+    GpuArray<double, 6> Ev{};
+    for (int a = 0; a < 6; ++a) { Ev[a] = E[a]; }
+    for (std::size_t c = 0; c + 1 < fstart.size(); ++c) {
+        auto b0 = fidx_h.begin() + fstart[c], b1 = fidx_h.begin() + fstart[c + 1];
+        const std::int64_t lo = std::lower_bound(b0, b1, v0) - fidx_h.begin();
+        const std::int64_t hi = std::lower_bound(b0, b1, v1) - fidx_h.begin();
+        if (hi <= lo) { continue; }
+        ParallelFor(hi - lo, [=] AMREX_GPU_DEVICE (std::int64_t s) noexcept
+        {
+            const std::int64_t t = lo + s, vox = ix[t];
+            const int i = static_cast<int>(vox / (v.n1 * v.n2)), j = static_cast<int>((vox / v.n2) % v.n1),
+                      k = static_cast<int>(vox % v.n2);
+            double e[6], sg[6];
+            v.strain(up, B, Ev, k, j, i, e);
+            GpuArray<double, 6> ea{};
+            for (int a = 0; a < 6; ++a) { ea[a] = e[a]; }
+            FilmStress::at(t, vox, dCp, dbp, v.eig, ea, dT, sg);
+            for (int a = 0; a < 6; ++a) {
+                const std::int64_t w = a * cells + (vox - v0);
+                o[w] = static_cast<T>(static_cast<double>(o[w]) + sg[a]);
+            }
+        });
+        Gpu::streamSynchronize();
+    }
 }
 
 template <typename T>
@@ -546,12 +875,14 @@ void FansSolver<T>::mean_stress (double const E[6], double dT, double sbar[6])
     });
     const auto h = data.value(op);
     const double N = static_cast<double>(g.N);
-    sbar[0] = amrex::get<0>(h) / N;
-    sbar[1] = amrex::get<1>(h) / N;
-    sbar[2] = amrex::get<2>(h) / N;
-    sbar[3] = amrex::get<3>(h) / N;
-    sbar[4] = amrex::get<4>(h) / N;
-    sbar[5] = amrex::get<5>(h) / N;
+    double fs[6];
+    films_sum(E, dT, fs);
+    sbar[0] = (amrex::get<0>(h) + fs[0]) / N;
+    sbar[1] = (amrex::get<1>(h) + fs[1]) / N;
+    sbar[2] = (amrex::get<2>(h) + fs[2]) / N;
+    sbar[3] = (amrex::get<3>(h) + fs[3]) / N;
+    sbar[4] = (amrex::get<4>(h) + fs[4]) / N;
+    sbar[5] = (amrex::get<5>(h) + fs[5]) / N;
 }
 
 // the stress and the total strain of every voxel (component, x, y, z), some slabs at a time through the host
@@ -586,6 +917,7 @@ void FansSolver<T>::write_state (double const E[6], double dT, std::string const
                 for (int a = 0; a < 6; ++a) { o[a * cells + t] = static_cast<T>(what == 0 ? s[a] : e[a]); }
             });
             Gpu::streamSynchronize();
+            if (what == 0) { films_field(E, dT, o, i0 * plane, i0 * plane + cells); }
             Gpu::copy(Gpu::deviceToHost, bd.begin(), bd.begin() + 6 * cells, bh.begin());
             for (int a = 0; a < 6; ++a) {
                 f.seekp(static_cast<std::streamoff>((a * g.N + i0 * plane) * static_cast<std::int64_t>(sizeof(T))));
@@ -640,6 +972,20 @@ void solve_fans ()
     pp.query("keep_strain", keep_strain);
     pp.query("out", out_prefix);
     pp.query("result", result);
+    long long nfilm = 0;
+    int film_bbar = 0;
+    std::string film_f, film_d;
+    Vector<long long> film_start;
+    pp.query("nfilm", nfilm);
+    if (nfilm > 0) {
+        pp.get("film", film_f);
+        pp.get("film_d", film_d);
+        pp.getarr("film_start", film_start);
+        pp.query("film_bbar", film_bbar);
+        if (film_start.empty() || film_start.front() != 0 || film_start.back() != nfilm) {
+            amrex::Abort("mpsim_amr: fans.film_start does not span the film elements");
+        }
+    }
 
     const auto Kh = read_f64(kmat_f, static_cast<std::size_t>(nmat) * 576);
     const auto Bh = read_f64(bbar_f, 144);
@@ -651,6 +997,7 @@ void solve_fans ()
     labels.load(lab_file, "", n);
     FansSolver<T> S;
     S.init(labels, n, nmat, Kh, Bh, Ch, Sh, ah);
+    S.nfilm = nfilm;                                  // for the memory it needs; loaded below
     const bool fields = (keep_stress != 0 || keep_strain != 0) && !out_prefix.empty();
     const double need = 1.02 * S.bytes(!eig_f.empty(), fields) + 64e6;
 #ifdef AMREX_USE_GPU
@@ -673,6 +1020,10 @@ void solve_fans ()
         if (!eig_f.empty()) { eh = read_f64(eig_f, nvox); }
         S.alloc(eig_f.empty() ? nullptr : &eh);
     }
+    if (nfilm > 0) {
+        std::vector<std::int64_t> st(film_start.begin(), film_start.end());
+        S.load_films(film_f, nfilm, st, film_d, film_bbar);
+    }
     const double t_setup = amrex::second() - t_start;
 
     std::ostringstream loads;
@@ -685,7 +1036,12 @@ void solve_fans ()
         const double dT = ld.size() > 6 ? ld[6] : 0.0;
         std::string x0f;
         pp.query("x0_" + std::to_string(l), x0f);
-        const double bn = std::sqrt(S.rhs(E, dT));
+        double bn2 = S.rhs(E, dT);
+        if (nfilm > 0) {
+            S.rhs_films(E, dT);
+            bn2 = S.norm_r();
+        }
+        const double bn = std::sqrt(bn2);
         int its = 0;
         double res = 0;
         bool conv = bn == 0;
@@ -694,6 +1050,7 @@ void solve_fans ()
                 const auto h = read_f64(x0f, 3 * nvox);
                 Gpu::copy(Gpu::hostToDevice, h.begin(), h.end(), S.x.begin());
                 S.template apply<double>(S.x.data(), S.Kd.data());
+                S.template apply_films<double>(S.x.data());
                 S.less_q();
             }
             S.precond();
@@ -701,7 +1058,7 @@ void solve_fans ()
             double rz = S.rz();
             for (int it = 1; it <= maxiter; ++it) {
                 its = it;
-                const double pq = S.template apply<T>(S.p.data(), S.Kt.data());
+                const double pq = S.template apply<T>(S.p.data(), S.Kt.data()) + S.template apply_films<T>(S.p.data());
                 if (!(pq > 0)) { break; }
                 res = std::sqrt(std::max(S.step(rz / pq), 0.0)) / bn;
                 if (verbose > 0 && (it % 2 == 0 || res < tol || nvox > 100000000)) {
@@ -733,7 +1090,7 @@ void solve_fans ()
     }
     std::ofstream f(result);
     f << "{\n  \"method\": \"FANS (AMReX " << amrex::Version() << ")\",\n  \"device\": \"" << dev
-      << "\", \"fits\": true, \"need_gb\": " << need / 1e9 << ",\n  \"n\": [" << n[0] << ", " << n[1] << ", " << n[2]
+      << "\", \"fits\": true, \"need_gb\": " << need / 1e9 << ", \"films\": " << nfilm << ",\n  \"n\": [" << n[0] << ", " << n[1] << ", " << n[2]
       << "],\n  \"loads\": [" << loads.str() << "],\n  \"seconds\": {\"setup\": " << fnum(t_setup) << ", \"total\": "
       << fnum(amrex::second() - t_start) << "}\n}\n";
 }

@@ -146,12 +146,8 @@ def _stride(n, max_n):
 
 
 def block_mean(a, s):
-    a = np.asarray(a)
-    if s == 1:
-        return a.astype(np.float32)
-    nx, ny, nz = (d // s for d in a.shape[:3])
-    a = a[:nx * s, :ny * s, :nz * s]
-    return a.reshape(nx, s, ny, s, nz, s).mean(axis=(1, 3, 5)).astype(np.float32)
+    from . import fieldops as FO
+    return FO.block_mean(a, s)
 
 
 def block_pick(a, s):
@@ -169,28 +165,19 @@ def pick_offset_um(s, h):
     return (s // 2 + 0.5 - 0.5 * s) * h
 
 
-def _stats(ds):
-    fin = ds[np.isfinite(ds)]
-    if fin.size == 0:
-        return 0.0, 1.0, 0.0, 1.0
-    p = np.percentile(fin, [1, 99])
-    return float(fin.min()), float(fin.max()), float(p[0]), float(p[1])
+def _stats(a):
+    """The least and the largest finite value of a field and its 1st and 99th percentile (of all values, on every core:
+    fieldops.summary; up to 5.17.4 those of a field over 8 million voxels came from a sample)."""
+    from . import fieldops as FO
+    n, _, mn, mx, p = FO.summary(a, qs=(1, 99))
+    return (float(mn[0]), float(mx[0]), float(p[0, 0]), float(p[0, 1])) if n[0] else (0.0, 1.0, 0.0, 1.0)
 
 
-def _stats_full(a, cap=8_000_000):
-    """_stats of a field on the solver's grid: the extremes exact, the percentiles from an even sample of at most
-    `cap` values (a 500³ field holds 125 million). Also the 1st percentile of the positive values (log scale)."""
-    flat = np.asarray(a).ravel()
-    fin = np.isfinite(flat)
-    if not fin.any():
-        return (0.0, 1.0, 0.0, 1.0), None
-    vals = flat if fin.all() else flat[fin]
-    mn, mx = float(vals.min()), float(vals.max())
-    step = max(1, int(math.ceil(vals.size / cap)))
-    smp = vals[::step]
-    p = np.percentile(smp, [1, 99])
-    pos = smp[smp > 0]
-    return (mn, mx, float(p[0]), float(p[1])), (float(np.percentile(pos, 1)) if pos.size else None)
+def _low_positive(a):
+    """The 1st percentile of a field's positive values (where a logarithmic scale starts), or None."""
+    from . import fieldops as FO
+    n, _, _, _, p = FO.summary(a, qs=(1,), above=0.0)
+    return float(p[0, 0]) if n[0] else None
 
 
 def _region(shape, frac_vol, floor=8):
@@ -209,53 +196,9 @@ def _region(shape, frac_vol, floor=8):
 
 
 def _touch_groups(ids):
-    """A group number for every particle number in `ids` (0 = none) such that
-    no two particles of one group have voxels next to each other (26
-    neighbours): a greedy colouring of the contact graph. A dense packing of
-    spheres needs a handful of groups."""
-    n = int(ids.max()) if ids.size else 0
-    groups = np.zeros(n + 1, np.int64)
-    if n == 0:
-        return groups
-
-    def sl(d, size):
-        return slice(0, size - 1) if d == 1 else (slice(1, size) if d == -1 else slice(None))
-
-    def sl2(d, size):
-        return slice(1, size) if d == 1 else (slice(0, size - 1) if d == -1 else slice(None))
-    keys = []
-    nx, ny, nz = ids.shape
-    for dx in (0, 1):
-        for dy in (-1, 0, 1):
-            for dz in (-1, 0, 1):
-                if (dx, dy, dz) <= (0, 0, 0):
-                    continue
-                a = ids[sl(dx, nx), sl(dy, ny), sl(dz, nz)]
-                b = ids[sl2(dx, nx), sl2(dy, ny), sl2(dz, nz)]
-                m = (a != b) & (a > 0) & (b > 0)
-                if m.any():
-                    lo = np.minimum(a[m], b[m]).astype(np.int64)
-                    hi_ = np.maximum(a[m], b[m]).astype(np.int64)
-                    keys.append(np.unique(lo * (n + 1) + hi_))
-                del a, b, m
-    if not keys:
-        return groups
-    k = np.unique(np.concatenate(keys))
-    a, b = k // (n + 1), k % (n + 1)
-    src = np.concatenate([a, b])
-    dst = np.concatenate([b, a])
-    order = np.argsort(src, kind="stable")
-    dst = dst[order]
-    ptr = np.concatenate([[0], np.cumsum(np.bincount(src, minlength=n + 1))])
-    for i in range(1, n + 1):
-        nb = dst[ptr[i]:ptr[i + 1]]
-        nb = nb[nb < i]
-        if nb.size == 0:
-            continue
-        used = np.unique(groups[nb])
-        free = np.flatnonzero(np.isin(np.arange(used.size + 1), used, invert=True))
-        groups[i] = int(free[0])
-    return groups
+    """Groups of particles none of which touch (viewops.touch_groups)."""
+    from . import viewops as VO
+    return VO.touch_groups(ids)
 
 
 # The smooth surfaces of a large grid on several processes. VTK holds Python's
@@ -396,7 +339,8 @@ class ViewWriter:
         self._built = False
         self._old = None                         # sampled files of an adopted view
         colors = region_colors(table)
-        counts = np.bincount(labels.ravel(), minlength=len(table))
+        from . import voxops as VX
+        counts = VX.counts(labels, len(table))
         self.meta = {
             "shape": self.shape, "spacing_um": self.spacing, "stride": self.stride,
             "full_shape": list(labels.shape), "voxel_um": float(voxel_um),
@@ -502,21 +446,12 @@ class ViewWriter:
         # surfaces, voxel faces and RVE faces are coloured from the solver's grid; the block mean only feeds the
         # browser volume, and its extremes are smoothed away (a thermal stress of 281 MPa was stated as 101 MPa
         # at a stride of 3).
-        if self.stride > 1 and tuple(np.shape(data)) == self._full_shape:
-            (mn, mx, p1, p99), lp_full = _stats_full(data)
-        else:
-            (mn, mx, p1, p99), lp_full = _stats(ds), None
+        seen = data if self.stride > 1 and tuple(np.shape(data)) == self._full_shape else ds
+        mn, mx, p1, p99 = _stats(seen)
         fn = f"field_{key}.f32"
         ds.ravel(order="F").astype("<f4").tofile(os.path.join(self.dir, fn))
         self.fields[key] = ds
-        if log:
-            if lp_full is not None:
-                lp1 = lp_full
-            else:
-                pos = ds[ds > 0]
-                lp1 = float(np.percentile(pos, 1)) if pos.size else 1e-12
-        else:
-            lp1 = None
+        lp1 = (_low_positive(seen) or _low_positive(ds) or 1e-12) if log else None
         self.meta["fields"] = [f for f in self.meta["fields"] if f["key"] != key]
         self.meta["fields"].append({
             "key": key, "file": fn, "label": label, "unit": unit,
@@ -862,6 +797,7 @@ class ViewWriter:
         into shards.
         """
         import pyvista as pv
+        from . import voxops as VX
         grid, own, ss = self.surf_labels, self.surf_owner, self.surf_stride
         s = self.voxel_um * ss
         drawn = [lab["value"] for lab in self._drawn()]
@@ -933,7 +869,7 @@ class ViewWriter:
                     n_ids = 1
                 else:
                     groups = _touch_groups(ids)
-                    present = np.flatnonzero(np.bincount(ids.ravel()))[1:]
+                    present = np.flatnonzero(VX.counts(ids, int(ids.max(initial=0)) + 1))[1:]
                     n_ids = len(present)
                     ids32 = ids.astype(np.int32, copy=False)
                     for gk in range(int(groups[present].max()) + 1 if n_ids else 0):
@@ -1121,26 +1057,12 @@ class ViewWriter:
         voxel boundary, so half a voxel along the normal sometimes still lands
         on the wrong side (speckles of the neighbour's value): the first of
         0.5, 1 and 1.5 voxels that is on the wanted side."""
+        from . import viewops as VO
         pts, nrm = sf["_pts"], sf["_nrm"]
-        hi = np.array(grid.shape) - 1
         core_of = self._core_of()
         own = [sf["label"]] + ([core_of[sf["label"]]] if sf["label"] in core_of else [])
-
-        def side(sign):
-            best, found = None, None
-            for d in (0.5, 1.0, 1.5):
-                idx = np.clip(np.floor((pts + sign * d * h * nrm) / h).astype(np.int32), 0, hi)
-                ins = np.isin(grid[idx[:, 0], idx[:, 1], idx[:, 2]], own)
-                ok = ins if sign < 0 else ~ins
-                if best is None:
-                    best, found = idx, ok
-                else:
-                    take = ok & ~found
-                    best[take] = idx[take]
-                    found |= ok
-            return best
-        inside = side(-1)
-        outside = side(+1)
+        inside = VO.side_voxels(pts, nrm, grid, own, h, True)
+        outside = VO.side_voxels(pts, nrm, grid, own, h, False)
         return (inside, outside, grid[inside[:, 0], inside[:, 1], inside[:, 2]],
                 grid[outside[:, 0], outside[:, 1], outside[:, 2]])
 

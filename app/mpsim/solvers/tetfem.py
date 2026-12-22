@@ -38,15 +38,15 @@ import math
 import time
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 from scipy import sparse
 
 from .. import generate as GEN
 from .. import shapes as SH
+from . import femkern as FK
 
 DELTA = 0.05                 # a cut stays this share of the edge away from its ends
 GAP_MIN = 0.02               # the thinnest film carried, in lattice spacings (a closer contact conducts as this)
-CHUNK = 1_500_000            # tetrahedra assembled at a time
 _PERMS = np.array([[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]], np.int64)
 # edge type from the offset between two corners, index dx*4 + dy*2 + dz
 _ETYPE = np.array([-1, 2, 1, 5, 0, 4, 3, 6], np.int64)
@@ -106,13 +106,15 @@ def _exit(m, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, g
     return 0.5 * (lo + hi)
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def _crossings(idx, n, per, h, owner, codes, centers, R, P, planes, nfaces, Lg, gper, delta, pts, tcut, gedge, film, nk):
     """Where every cut edge crosses the particle surfaces. An edge from one particle to another leaves the first
     at t1 and enters the second at t2: its vertex sits half way; with t2 > t1 a film of matrix lies between
     (film[e] = 1, gedge[e] its width along the edge), else the two overlap (film[e] = 0, a direct contact)."""
     n0, n1, n2 = n[0], n[1], n[2]
-    for e in range(idx.shape[0]):
+    na, nb, nc = nk                                  # a tuple does not enter a parallel loop
+    for e in prange(idx.shape[0]):
+        nk_ = (na, nb, nc)
         base = idx[e] // 7
         et = idx[e] % 7
         k = base % n2
@@ -132,12 +134,12 @@ def _crossings(idx, n, per, h, owner, codes, centers, R, P, planes, nfaces, Lg, 
         film[e] = 0
         gedge[e] = 0.0
         if oa > 0 and ob == 0:
-            t = _exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+            t = _exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
         elif oa == 0 and ob > 0:
-            t = 1.0 - _exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+            t = 1.0 - _exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
         else:
-            t1 = _exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
-            t2 = 1.0 - _exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+            t1 = _exit(oa - 1, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
+            t2 = 1.0 - _exit(ob - 1, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
             t = 0.5 * (t1 + t2)
             # the film's width along the edge; negative where the two overlap (the overlap's length along it, read
             # by the separated treatment of overlaps, build_mesh)
@@ -185,25 +187,30 @@ def _prism(fill, tets, mat, cell, nt, v, r, m, ci):
 
 
 @njit(cache=True)
-def _tri_film(xa, xb, xc, ea, eb, ec, sa, sb, sc, da, db, dc, gedge, film, gmin, wside, wn, aside):
+def _tri_film(xa, xb, xc, ea, eb, ec, sa, sb, sc, da, db, dc, gedge, film, gmin, ri, rv, nr):
     """A triangle of a particle's cut surface: to each of its vertices that lie on a film, a third of its area
     over half the film's width normal to it (e: the cut edge, s: the side of the edge the particle is on, d:
-    the edge's direction); aside the same areas without the width (an added contact resistance acts in series).
-    A vertex on a particle-matrix interface that carries a resistance (film 2) gets the third of the area in
-    aside[e, 0]: the resistance divides it when the system is assembled."""
+    the edge's direction), the area without the width (an added contact resistance acts in series), and the first times
+    the normal. A vertex on a particle-matrix interface that carries a resistance (film 2) gets the third of the area:
+    the resistance divides it when the system is assembled. They are written as entries (edge, side; weight, area,
+    normal) from number nr on, which _add_film adds to wside, aside and wn. Returns the entries so far."""
     ux, uy, uz = xb[0] - xa[0], xb[1] - xa[1], xb[2] - xa[2]
     vx, vy, vz = xc[0] - xa[0], xc[1] - xa[1], xc[2] - xa[2]
     nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
     nrm = math.sqrt(nx * nx + ny * ny + nz * nz)
     if nrm <= 0.0:
-        return
+        return nr
     area = 0.5 * nrm
     for q in range(3):
         e = ea if q == 0 else (eb if q == 1 else ec)
         if e < 0 or film[e] == 0:
             continue
+        ri[nr, 0], ri[nr, 1] = e, 0
+        for b in range(5):
+            rv[nr, b] = 0.0
         if film[e] == 2:
-            aside[e, 0] += area / 3.0
+            rv[nr, 1] = area / 3.0
+            nr += 1
             continue
         sd = sa if q == 0 else (sb if q == 1 else sc)
         d = da if q == 0 else (db if q == 1 else dc)
@@ -212,22 +219,36 @@ def _tri_film(xa, xb, xc, ea, eb, ec, sa, sb, sc, da, db, dc, gedge, film, gmin,
         g = gedge[e] * cosn
         if g < gmin:
             g = gmin
-        wside[e, sd] += 2.0 * (area / 3.0) / g
-        aside[e, sd] += 2.0 * (area / 3.0)
-        if wn.shape[0] > 1:
-            sg = 1.0 if nx * d[0] + ny * d[1] + nz * d[2] >= 0.0 else -1.0
-            wgt = sg * 2.0 * (area / 3.0) / g / nrm
-            wn[e, sd, 0] += wgt * nx
-            wn[e, sd, 1] += wgt * ny
-            wn[e, sd, 2] += wgt * nz
+        ri[nr, 1] = sd
+        rv[nr, 0] = 2.0 * (area / 3.0) / g
+        rv[nr, 1] = 2.0 * (area / 3.0)
+        sg = 1.0 if nx * d[0] + ny * d[1] + nz * d[2] >= 0.0 else -1.0
+        wgt = sg * 2.0 * (area / 3.0) / g / nrm
+        rv[nr, 2], rv[nr, 3], rv[nr, 4] = wgt * nx, wgt * ny, wgt * nz
+        nr += 1
+    return nr
 
 
 @njit(cache=True)
-def _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, film, gmin, wside, wn, sid, mid, rk, cx,
-             dr, pr, rr, xs, ys, pid, prk, pln, aside):
+def _add_film(ri, rv, a, b, wside, wn, aside):
+    """The entries a .. b - 1 of _tri_film added to the edges' sums (an edge of -1: no entry)."""
+    for q in range(a, b):
+        e, sd = ri[q, 0], ri[q, 1]
+        if e < 0:
+            continue
+        wside[e, sd] += rv[q, 0]
+        aside[e, sd] += rv[q, 1]
+        for c in range(3):
+            wn[e, sd, c] += rv[q, 2 + c]
+
+
+@njit(cache=True)
+def _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, film, gmin, ri, rv, nr, sid, mid, rk, cx,
+             dr, pr, rr, xs, ys, pid, prk, pln):
     """One background tetrahedron whose corners (v, at X, unwrapped) lie in different particles o (0: the matrix),
-    divided by particle. ed[m, q] (m < q): the cut edge between corners m and q, measured from m, or -1. Returns
-    (tetrahedra so far, particles in it). A particle-matrix edge with an interface resistance (film 2) has two
+    divided by particle. ed[m, q] (m < q): the cut edge between corners m and q, measured from m, or -1. ri, rv: the
+    entries of its films (_tri_film), from number nr on; twelve at most, only counted (a bound) when fill is False.
+    Returns (tetrahedra so far, particles in it, entries so far). A particle-matrix edge with an interface resistance (film 2) has two
     vertices at its cut: the particle's (3e) and the matrix's (3e + 1), joined when the system is assembled."""
     npoly = 0
     ngroup = 0
@@ -297,9 +318,12 @@ def _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, fi
             pid[npoly, 2], prk[npoly, 2] = mid[x, y2], rk[x, y2]
             pln[npoly] = 3
             if fill:
-                _tri_film(cx[x, y0], cx[x, y1], cx[x, y2], ed[x, y0], ed[x, y1], ed[x, y2],
-                          0 if x < y0 else 1, 0 if x < y1 else 1, 0 if x < y2 else 1,
-                          dr[x, y0], dr[x, y1], dr[x, y2], gedge, film, gmin, wside, wn, aside)
+                nr = _tri_film(cx[x, y0], cx[x, y1], cx[x, y2], ed[x, y0], ed[x, y1], ed[x, y2],
+                               0 if x < y0 else 1, 0 if x < y1 else 1, 0 if x < y2 else 1,
+                               dr[x, y0], dr[x, y1], dr[x, y2], gedge, film, gmin, ri, rv, nr)
+            else:
+                for q in (y0, y1, y2):
+                    nr += film[ed[x, q]] != 0
         elif kx == 2:
             x1, x2, y1, y2 = xs[0], xs[1], ys[0], ys[1]
             pr[0], pr[1], pr[2] = v[x1], sid[x1, y1], sid[x1, y2]
@@ -319,19 +343,18 @@ def _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, fi
                 s22 = 0 if x2 < y2 else 1
                 s21 = 0 if x2 < y1 else 1
                 if min(rk[x1, y1], rk[x2, y2]) < min(rk[x1, y2], rk[x2, y1]):
-                    _tri_film(cx[x1, y1], cx[x1, y2], cx[x2, y2], ed[x1, y1], ed[x1, y2], ed[x2, y2],
-                              s11, s12, s22, dr[x1, y1], dr[x1, y2], dr[x2, y2], gedge, film, gmin,
-                              wside, wn, aside)
-                    _tri_film(cx[x1, y1], cx[x2, y2], cx[x2, y1], ed[x1, y1], ed[x2, y2], ed[x2, y1],
-                              s11, s22, s21, dr[x1, y1], dr[x2, y2], dr[x2, y1], gedge, film, gmin,
-                              wside, wn, aside)
+                    nr = _tri_film(cx[x1, y1], cx[x1, y2], cx[x2, y2], ed[x1, y1], ed[x1, y2], ed[x2, y2],
+                                   s11, s12, s22, dr[x1, y1], dr[x1, y2], dr[x2, y2], gedge, film, gmin, ri, rv, nr)
+                    nr = _tri_film(cx[x1, y1], cx[x2, y2], cx[x2, y1], ed[x1, y1], ed[x2, y2], ed[x2, y1],
+                                   s11, s22, s21, dr[x1, y1], dr[x2, y2], dr[x2, y1], gedge, film, gmin, ri, rv, nr)
                 else:
-                    _tri_film(cx[x1, y2], cx[x2, y2], cx[x2, y1], ed[x1, y2], ed[x2, y2], ed[x2, y1],
-                              s12, s22, s21, dr[x1, y2], dr[x2, y2], dr[x2, y1], gedge, film, gmin,
-                              wside, wn, aside)
-                    _tri_film(cx[x1, y2], cx[x2, y1], cx[x1, y1], ed[x1, y2], ed[x2, y1], ed[x1, y1],
-                              s12, s21, s11, dr[x1, y2], dr[x2, y1], dr[x1, y1], gedge, film, gmin,
-                              wside, wn, aside)
+                    nr = _tri_film(cx[x1, y2], cx[x2, y2], cx[x2, y1], ed[x1, y2], ed[x2, y2], ed[x2, y1],
+                                   s12, s22, s21, dr[x1, y2], dr[x2, y2], dr[x2, y1], gedge, film, gmin, ri, rv, nr)
+                    nr = _tri_film(cx[x1, y2], cx[x2, y1], cx[x1, y1], ed[x1, y2], ed[x2, y1], ed[x1, y1],
+                                   s12, s21, s11, dr[x1, y2], dr[x2, y1], dr[x1, y1], gedge, film, gmin, ri, rv, nr)
+            else:
+                for q in (y1, y2):
+                    nr += 2 * ((film[ed[x1, q]] != 0) + (film[ed[x2, q]] != 0))
         else:
             x1, x2, x3, y = xs[0], xs[1], xs[2], ys[0]
             pr[0], pr[1], pr[2] = sid[x1, y], sid[x2, y], sid[x3, y]
@@ -344,12 +367,15 @@ def _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, fi
             pid[npoly, 2], prk[npoly, 2] = mid[x3, y], rk[x3, y]
             pln[npoly] = 3
             if fill:
-                _tri_film(cx[x1, y], cx[x2, y], cx[x3, y], ed[x1, y], ed[x2, y], ed[x3, y],
-                          0 if x1 < y else 1, 0 if x2 < y else 1, 0 if x3 < y else 1,
-                          dr[x1, y], dr[x2, y], dr[x3, y], gedge, film, gmin, wside, wn, aside)
+                nr = _tri_film(cx[x1, y], cx[x2, y], cx[x3, y], ed[x1, y], ed[x2, y], ed[x3, y],
+                               0 if x1 < y else 1, 0 if x2 < y else 1, 0 if x3 < y else 1,
+                               dr[x1, y], dr[x2, y], dr[x3, y], gedge, film, gmin, ri, rv, nr)
+            else:
+                for q in (x1, x2, x3):
+                    nr += film[ed[q, y]] != 0
         npoly += 1
     if nmat == 0 and ngroup < 3:
-        return nt, ngroup
+        return nt, ngroup, nr
     # the matrix that is left: its hub
     hub = -1
     if nmat > 0:
@@ -423,18 +449,17 @@ def _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, fi
         else:
             nt = _emit(fill, tets, mat, cell, nt, hub, pid[q, 1], pid[q, 2], pid[q, 3], 0, ci)
             nt = _emit(fill, tets, mat, cell, nt, hub, pid[q, 1], pid[q, 3], pid[q, 0], 0, ci)
-    return nt, ngroup
+    return nt, ngroup, nr
 
 
 @njit(cache=True)
-def _decompose(n, per, lab, owner, ecut, nn, h, tcut, gedge, film, gmin, fill, tets, mat, cell, wside, wn, aside):
-    """The tetrahedra of the cut lattice (fill False: only counted). Returns (tetrahedra, lattice tetrahedra
-    that hold two or more particles)."""
+def _slab(i, n, per, lab, owner, ecut, nn, h, tcut, gedge, film, gmin, fill, tets, mat, cell, wside, wn, aside, nt):
+    """The tetrahedra of the lattice cells of layer i (along x), written from number nt on (fill False: only counted).
+    Returns (the number after the last, lattice tetrahedra that hold two or more particles)."""
     n0, n1, n2 = n[0], n[1], n[2]
-    c0 = n0 if per[0] else n0 - 1
     c1 = n1 if per[1] else n1 - 1
     c2 = n2 if per[2] else n2 - 1
-    nt, nfilm = 0, 0
+    nfilm = 0
     v = np.empty(4, np.int64)
     o = np.empty(4, np.int64)
     lb = np.empty(4, np.int64)
@@ -453,46 +478,128 @@ def _decompose(n, per, lab, owner, ecut, nn, h, tcut, gedge, film, gmin, fill, t
     pid = np.empty((8, 4), np.int64)
     prk = np.empty((8, 4), np.int64)
     pln = np.empty(8, np.int64)
-    for i in range(c0):
-        for j in range(c1):
-            for k in range(c2):
-                ci = (i * c1 + j) * c2 + k
-                for p in range(6):
+    ri, rv = np.empty((12, 2), np.int64), np.empty((12, 5))
+    for j in range(c1):
+        for k in range(c2):
+            ci = (i * c1 + j) * c2 + k
+            for p in range(6):
+                for a in range(3):
+                    off[0, a] = 0
+                for m in range(1, 4):
                     for a in range(3):
-                        off[0, a] = 0
-                    for m in range(1, 4):
-                        for a in range(3):
-                            off[m, a] = off[m - 1, a]
-                        off[m, _PERMS[p, m - 1]] += 1
-                    for m in range(4):
-                        ii, jj, kk = i + off[m, 0], j + off[m, 1], k + off[m, 2]
-                        X[m, 0], X[m, 1], X[m, 2] = ii * h, jj * h, kk * h
-                        if ii >= n0:
-                            ii -= n0
-                        if jj >= n1:
-                            jj -= n1
-                        if kk >= n2:
-                            kk -= n2
-                        v[m] = (ii * n1 + jj) * n2 + kk
-                        o[m] = owner[v[m]]
-                        lb[m] = lab[v[m]]
-                    if o[0] == o[1] and o[0] == o[2] and o[0] == o[3]:
-                        nt = _emit(fill, tets, mat, cell, nt, v[0], v[1], v[2], v[3], lb[0], ci)
-                        continue
-                    for m in range(4):
-                        for q in range(m + 1, 4):
-                            if o[m] != o[q]:
-                                et = _ETYPE[(off[q, 0] - off[m, 0]) * 4 + (off[q, 1] - off[m, 1]) * 2
-                                            + (off[q, 2] - off[m, 2])]
-                                ed[m, q] = ecut[v[m] * 7 + et]
-                            else:
-                                ed[m, q] = -1
-                            ed[q, m] = ed[m, q]
-                    nt, ng = _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, film, gmin, wside,
-                                      wn, sid, mid, rk, cx, dr, pr, rr, xs, ys, pid, prk, pln, aside)
-                    if ng >= 2:
-                        nfilm += 1
+                        off[m, a] = off[m - 1, a]
+                    off[m, _PERMS[p, m - 1]] += 1
+                for m in range(4):
+                    ii, jj, kk = i + off[m, 0], j + off[m, 1], k + off[m, 2]
+                    X[m, 0], X[m, 1], X[m, 2] = ii * h, jj * h, kk * h
+                    if ii >= n0:
+                        ii -= n0
+                    if jj >= n1:
+                        jj -= n1
+                    if kk >= n2:
+                        kk -= n2
+                    v[m] = (ii * n1 + jj) * n2 + kk
+                    o[m] = owner[v[m]]
+                    lb[m] = lab[v[m]]
+                if o[0] == o[1] and o[0] == o[2] and o[0] == o[3]:
+                    nt = _emit(fill, tets, mat, cell, nt, v[0], v[1], v[2], v[3], lb[0], ci)
+                    continue
+                for m in range(4):
+                    for q in range(m + 1, 4):
+                        if o[m] != o[q]:
+                            et = _ETYPE[(off[q, 0] - off[m, 0]) * 4 + (off[q, 1] - off[m, 1]) * 2
+                                        + (off[q, 2] - off[m, 2])]
+                            ed[m, q] = ecut[v[m] * 7 + et]
+                        else:
+                            ed[m, q] = -1
+                        ed[q, m] = ed[m, q]
+                nt, ng, nr = _cut_tet(fill, tets, mat, cell, nt, ci, v, X, o, lb, ed, nn, tcut, gedge, film, gmin, ri,
+                                      rv, 0, sid, mid, rk, cx, dr, pr, rr, xs, ys, pid, prk, pln)
+                if fill and nr:
+                    _add_film(ri, rv, 0, nr, wside, wn, aside)
+                if ng >= 2:
+                    nfilm += 1
     return nt, nfilm
+
+
+@njit(cache=True, parallel=True)
+def _slabs(which, n, per, lab, owner, ecut, nn, h, tcut, gedge, film, gmin, fill, tets, mat, cell, wside, wn, aside, start,
+           nfilm):
+    """The layers `which` at once: their tetrahedra counted into start[i + 1], or written from start[i] on (fill)."""
+    for q in prange(which.shape[0]):
+        i = which[q]
+        a, b = _slab(i, n, per, lab, owner, ecut, nn, h, tcut, gedge, film, gmin, fill, tets, mat, cell, wside, wn, aside,
+                     start[i] if fill else 0)
+        if not fill:
+            start[i + 1] = a
+        nfilm[i] = b
+
+
+def _decompose(n, per, lab, owner, ecut, nn, h, tcut, gedge, film, gmin, wside, wn, aside):
+    """The tetrahedra of the cut lattice on every core (5.18.0): (tets, mat, cell, lattice tetrahedra that hold two or
+    more particles). Layers of cells next to each other share the cut edges between them, whose film weights (wside, wn,
+    aside) both add to; so the even layers are filled at once, then the odd ones, then the last of an odd number
+    of layers of a periodic lattice, which meets the first."""
+    c0 = int(n[0]) if per[0] else int(n[0]) - 1
+    start = np.zeros(c0 + 1, np.int64)
+    nf = np.zeros(c0, np.int64)
+    args = (n, per, lab, owner, ecut, nn, h, tcut, gedge, film, gmin)
+    _slabs(np.arange(c0), *args, False, np.zeros((1, 4), np.int64), np.zeros(1, np.uint8), np.zeros(1, np.int32), wside, wn,
+           aside, start, nf)
+    np.cumsum(start, out=start)
+    nt = int(start[-1])
+    tets, mat, cell = np.empty((nt, 4), np.int64), np.empty(nt, np.uint8), np.empty(nt, np.int32)
+    m = c0 - 1 if per[0] and c0 % 2 and c0 > 1 else c0
+    for which in (np.arange(0, m, 2), np.arange(1, m, 2), np.arange(m, c0)):
+        if len(which):
+            _slabs(which, *args, True, tets, mat, cell, wside, wn, aside, start, nf)
+    return tets, mat, cell, int(nf.sum())
+
+
+@njit(cache=True, parallel=True)
+def _cut_edges(owner, per, start, idx, ecut):
+    """The lattice edges whose ends lie in different particles (or a particle and the matrix), as node * 7 + type in
+    rising order: counted per layer into start[i + 1] (idx empty), or written from start[i] on, with their numbers in
+    ecut (-1: an edge that is not cut)."""
+    n0, n1, n2 = owner.shape
+    fill = ecut.shape[0] > 0
+    for i in prange(n0):
+        c = start[i] if fill else 0
+        for j in range(n1):
+            for k in range(n2):
+                o = owner[i, j, k]
+                node = (i * n1 + j) * n2 + k
+                for et in range(7):
+                    ii, jj, kk = i + _EOFF[et, 0], j + _EOFF[et, 1], k + _EOFF[et, 2]
+                    ok = (ii < n0 or per[0]) and (jj < n1 or per[1]) and (kk < n2 or per[2])
+                    if ok:
+                        ii = ii if ii < n0 else 0
+                        jj = jj if jj < n1 else 0
+                        kk = kk if kk < n2 else 0
+                        ok = owner[ii, jj, kk] != o
+                    if fill:
+                        ecut[node * 7 + et] = c if ok else -1
+                        if ok:
+                            idx[c] = node * 7 + et
+                    if ok:
+                        c += 1
+        if not fill:
+            start[i + 1] = c
+
+
+@njit(cache=True, parallel=True)
+def _mark(tets, used):
+    """used[v] for every vertex of the tetrahedra (threads that meet at a vertex write the same)."""
+    for t in prange(tets.shape[0]):
+        for m in range(4):
+            used[tets[t, m]] = True
+
+
+@njit(cache=True, parallel=True)
+def _renumber(tets, new):
+    for t in prange(tets.shape[0]):
+        for m in range(4):
+            tets[t, m] = new[tets[t, m]]
 
 
 def supported(spec, ginfo, table):
@@ -624,28 +731,30 @@ def _lattice_ends(idx, n, per, own):
     return own[base], own[(ii * n1 + jj) * n2 + kk], off.astype(float)
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def _line_depths(pa, pb, dvec, codes, centers, R, P, planes, nfaces, Lg, gper, nk):
     """The overlap of every pair (pa[q], pb[q]) along the line of their centres (dvec: b's centre from a's, the
     nearest image): where the line leaves a less where it enters b, by bisection on the exact shapes (the same point
     test as the mesh). 0 where the line does not pass through the overlap."""
     out = np.zeros(len(pa))
-    for q in range(len(pa)):
+    na, nb, nc = nk
+    for q in prange(len(pa)):
+        nk_ = (na, nb, nc)
         a, b = pa[q], pb[q]
         ax, ay, az = centers[a, 0], centers[a, 1], centers[a, 2]
         bx, by, bz = ax + dvec[q, 0], ay + dvec[q, 1], az + dvec[q, 2]
         D = math.sqrt(dvec[q, 0] ** 2 + dvec[q, 1] ** 2 + dvec[q, 2] ** 2)
         if D <= 0.0:
             continue
-        t1 = _exit(a, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
-        t2 = 1.0 - _exit(b, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+        t1 = _exit(a, ax, ay, az, bx, by, bz, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
+        t2 = 1.0 - _exit(b, bx, by, bz, ax, ay, az, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
         # above the bisection's resolution (2^-18 of the line, twice): touching shapes are not an overlap
         if t1 - t2 > 1e-5:
             out[q] = (t1 - t2) * D
     return out
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
 def _sep_gaps(pa, pb, xa, ev, shift, codes, centers, R, P, planes, nfaces, Lg, gper, nk, reach):
     """The film width along every edge between two separated particles, exactly: edge q runs from xa[q] (in
     particle pa[q]) along ev[q] towards particle pb[q], which is moved away by shift[q] (the pair's depth along the
@@ -653,12 +762,14 @@ def _sep_gaps(pa, pb, xa, ev, shift, codes, centers, R, P, planes, nfaces, Lg, g
     edge that does not reach the moved particle within `reach` edge lengths gets that far."""
     out = np.zeros(len(pa))
     nst = 48
-    for q in range(len(pa)):
+    na, nb, nc = nk
+    for q in prange(len(pa)):
+        nk_ = (na, nb, nc)
         a, b = pa[q], pb[q]
         ax, ay, az = xa[q, 0], xa[q, 1], xa[q, 2]
         dx, dy, dz = ev[q, 0], ev[q, 1], ev[q, 2]
         ln = math.sqrt(dx * dx + dy * dy + dz * dz)
-        t1 = _exit(a, ax, ay, az, ax + dx, ay + dy, az + dz, codes, centers, R, P, planes, nfaces, Lg, gper, nk)
+        t1 = _exit(a, ax, ay, az, ax + dx, ay + dy, az + dz, codes, centers, R, P, planes, nfaces, Lg, gper, nk_)
         sx, sy, sz = shift[q, 0], shift[q, 1], shift[q, 2]
         t2 = reach
         prev = t1
@@ -889,22 +1000,14 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     lab3 = lut[owner]
     nn = int(owner.size)
     # the cut edges: ends in different particles (or a particle and the matrix)
-    idx = []
-    for et in range(7):
-        nb, ok = owner, np.ones(owner.shape, np.bool_)
-        for ax in range(3):
-            if _EOFF[et, ax]:
-                nb = np.roll(nb, -1, axis=ax)
-                if not per[ax]:
-                    sl = [slice(None)] * 3
-                    sl[ax] = -1
-                    ok[tuple(sl)] = False
-        cut = np.flatnonzero(((owner != nb) & ok).ravel())
-        idx.append(cut * 7 + et)
-    idx = np.sort(np.concatenate(idx)).astype(np.int64)
-    ne = int(len(idx))
-    ecut = np.full(nn * 7, -1, np.int32)
-    ecut[idx] = np.arange(ne, dtype=np.int32)
+    owner = np.ascontiguousarray(owner)
+    start = np.zeros(int(n[0]) + 1, np.int64)
+    _cut_edges(owner, per, start, np.zeros(0, np.int64), np.zeros(0, np.int32))
+    np.cumsum(start, out=start)
+    ne = int(start[-1])
+    idx = np.empty(ne, np.int64)
+    ecut = np.empty(nn * 7, np.int32)
+    _cut_edges(owner, per, start, idx, ecut)
     cpt = np.zeros((max(ne, 1), 3))
     tcut = np.zeros(max(ne, 1))
     gedge = np.zeros(max(ne, 1))
@@ -938,19 +1041,15 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     wside = np.zeros((max(ne, 1), 2))
     wn = np.zeros((max(ne, 2), 2, 3))
     aside = np.zeros((max(ne, 1), 2))
-    nt, nfilm = _decompose(n, per, lab, own, ecut, nn, float(h), tcut, gedge, film_e, gmin, False,
-                           np.zeros((1, 4), np.int64), np.zeros(1, np.uint8), np.zeros(1, np.int32), wside, wn, aside)
-    tets = np.empty((nt, 4), np.int64)
-    mat = np.empty(nt, np.uint8)
-    cell = np.empty(nt, np.int32)
-    _decompose(n, per, lab, own, ecut, nn, float(h), tcut, gedge, film_e, gmin, True, tets, mat, cell, wside, wn,
-               aside)
+    tets, mat, cell, nfilm = _decompose(n, per, lab, own, ecut, nn, float(h), tcut, gedge, film_e, gmin, wside, wn, aside)
+    nt = len(tets)
+    del ecut
     # the vertices in use, renumbered: the lattice nodes first, then up to three per cut edge
     used = np.zeros(nn + 3 * ne, np.bool_)
     used[:nn] = True
-    used[tets.ravel()] = True
+    _mark(tets, used)
     new = np.cumsum(used) - 1
-    tets = new[tets]
+    _renumber(tets, new)
     g = np.meshgrid(np.arange(n[0]) * h, np.arange(n[1]) * h, np.arange(n[2]) * h, indexing="ij")
     cut_ids = np.flatnonzero(used[nn:])
     points = np.concatenate([np.stack([a.ravel() for a in g], axis=1), cpt[cut_ids // 3]])
@@ -983,118 +1082,6 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
 # =========================================================================
 # P1 elements
 # =========================================================================
-@njit(cache=True)
-def _grads(tets, t, points, per, L, e, g):
-    """Gradients of the four hat functions of tetrahedron t into g; returns its volume."""
-    v0 = tets[t, 0]
-    for m in range(3):
-        vm = tets[t, m + 1]
-        for a in range(3):
-            d = points[vm, a] - points[v0, a]
-            if per[a]:
-                d -= L[a] * math.floor(d / L[a] + 0.5)
-            e[m, a] = d
-    c0 = e[1, 1] * e[2, 2] - e[1, 2] * e[2, 1]
-    c1 = e[1, 2] * e[2, 0] - e[1, 0] * e[2, 2]
-    c2 = e[1, 0] * e[2, 1] - e[1, 1] * e[2, 0]
-    det = e[0, 0] * c0 + e[0, 1] * c1 + e[0, 2] * c2
-    vol = abs(det) / 6.0
-    if vol <= 0.0:
-        return 0.0
-    inv = 1.0 / det
-    g[1, 0], g[1, 1], g[1, 2] = c0 * inv, c1 * inv, c2 * inv
-    g[2, 0] = (e[2, 1] * e[0, 2] - e[2, 2] * e[0, 1]) * inv
-    g[2, 1] = (e[2, 2] * e[0, 0] - e[2, 0] * e[0, 2]) * inv
-    g[2, 2] = (e[2, 0] * e[0, 1] - e[2, 1] * e[0, 0]) * inv
-    g[3, 0] = (e[0, 1] * e[1, 2] - e[0, 2] * e[1, 1]) * inv
-    g[3, 1] = (e[0, 2] * e[1, 0] - e[0, 0] * e[1, 2]) * inv
-    g[3, 2] = (e[0, 0] * e[1, 1] - e[0, 1] * e[1, 0]) * inv
-    for a in range(3):
-        g[0, a] = -(g[1, a] + g[2, a] + g[3, a])
-    return vol
-
-
-@njit(cache=True)
-def _elem(tets, points, kt, per, L, F, rows, cols, vals):
-    """Element matrices of k grad(u).grad(v) as COO entries, and F[i, d] = -sum k V dphi_i/dx_d."""
-    e = np.empty((3, 3))
-    g = np.empty((4, 3))
-    vol_sum = 0.0
-    for t in range(tets.shape[0]):
-        vol = _grads(tets, t, points, per, L, e, g)
-        base = 16 * t
-        if vol <= 0.0:
-            for q in range(16):
-                rows[base + q] = tets[t, 0]
-                cols[base + q] = tets[t, 0]
-                vals[base + q] = 0.0
-            continue
-        kv = kt[t] * vol
-        vol_sum += vol
-        for m in range(4):
-            vm = tets[t, m]
-            for a in range(3):
-                F[vm, a] -= kv * g[m, a]
-            for q in range(4):
-                rows[base + 4 * m + q] = vm
-                cols[base + 4 * m + q] = tets[t, q]
-                vals[base + 4 * m + q] = kv * (g[m, 0] * g[q, 0] + g[m, 1] * g[q, 1] + g[m, 2] * g[q, 2])
-    return vol_sum
-
-
-@njit(cache=True)
-def _post(tets, points, kt, mat, u, per, L, G, cell, qcell, E, V):
-    """Volume integrals of k grad(T) with T = G.x + u: the total, per voxel, and the energy and volume per material."""
-    e = np.empty((3, 3))
-    g = np.empty((4, 3))
-    qs = np.zeros(3)
-    for t in range(tets.shape[0]):
-        vol = _grads(tets, t, points, per, L, e, g)
-        if vol <= 0.0:
-            continue
-        gx, gy, gz = G[0], G[1], G[2]
-        for m in range(4):
-            um = u[tets[t, m]]
-            gx += um * g[m, 0]
-            gy += um * g[m, 1]
-            gz += um * g[m, 2]
-        kv = kt[t] * vol
-        qs[0] += kv * gx
-        qs[1] += kv * gy
-        qs[2] += kv * gz
-        c = cell[t]
-        qcell[c, 0] += kv * gx
-        qcell[c, 1] += kv * gy
-        qcell[c, 2] += kv * gz
-        E[mat[t]] += kv * (gx * gx + gy * gy + gz * gz)
-        V[mat[t]] += vol
-    return qs
-
-
-@njit(cache=True)
-def _tet_fields(tets, points, kt, u, per, L, G, val):
-    """Per tetrahedron: k grad(T) (3) and T at its centre, T = G.x + u."""
-    e = np.empty((3, 3))
-    g = np.empty((4, 3))
-    for t in range(tets.shape[0]):
-        vol = _grads(tets, t, points, per, L, e, g)
-        gx, gy, gz = G[0], G[1], G[2]
-        um = 0.0
-        if vol > 0.0:
-            for m in range(4):
-                w = u[tets[t, m]]
-                gx += w * g[m, 0]
-                gy += w * g[m, 1]
-                gz += w * g[m, 2]
-        for m in range(4):
-            um += 0.25 * u[tets[t, m]]
-        v0 = tets[t, 0]
-        xc = 0.0
-        for a in range(3):
-            xc += G[a] * (points[v0, a] + 0.25 * (e[0, a] + e[1, a] + e[2, a]))
-        val[t, 0], val[t, 1], val[t, 2], val[t, 3] = kt[t] * gx, kt[t] * gy, kt[t] * gz, um + xc
-
-
 def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None, k_film=None):
     """The stiffness matrix (CSR), the load of a unit gradient along each axis, the mesh volume, and a dict the
     solver keeps its multigrid in (one set-up for all directions).
@@ -1118,19 +1105,23 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None, k_film=
     tets, points = mesh["tets"], mesh["points"]
     nv = len(points)
     kt = np.asarray(vals, float)[mesh["mat"]]
-    F = np.zeros((nv, 3))
-    K = None
-    vol = 0.0
-    for a in range(0, len(tets), CHUNK):
-        b = min(len(tets), a + CHUNK)
-        rows = np.empty(16 * (b - a), np.int32 if nv < 2 ** 31 else np.int64)
-        cols = np.empty_like(rows)
-        v = np.empty(16 * (b - a))
-        vol += _elem(tets[a:b], points, kt[a:b], mesh["per"], mesh["L"], F, rows, cols, v)
-        Kc = sparse.coo_matrix((v, (rows, cols)), shape=(nv, nv)).tocsr()
-        del rows, cols, v
-        K = Kc if K is None else K + Kc
+    vol = float(FK.volumes(mesh, len(vals)).sum())
     sp, sw = mesh.get("springs"), mesh.get("spring_w")
+    ifc = mesh.get("iface")
+    # the graph of the stiffness, then its rows, each vertex its own (femkern, 5.18.0)
+    pairs = [(x[:, 0], x[:, 1]) for x in (sp, ifc) if x is not None and len(x)]
+    if links is not None and len(links[0]):
+        pairs.append((links[0], links[1]))
+    g = FK.graph(tets, nv, pairs)
+    gp, gj = g["indptr"], g["indices"]
+    kd = np.empty(len(gj))
+    F = np.empty((nv, 3))
+    FK.scalar(tets, points, kt, mesh["per"], mesh["L"], g["ptr"], g["inc"], g["edge"], gp, gj, kd, F)
+    del g, kt
+
+    def join(a, b, c):
+        FK.add_pairs(gp, gj, kd, np.ascontiguousarray(a, np.int64), np.ascontiguousarray(b, np.int64),
+                     np.ascontiguousarray(c, float))
     # the matrix is label 0; the films are resin where the matrix carries fines (k_film, pipeline.film_value)
     km = float(np.asarray(vals, float)[0]) if k_film is None else float(k_film)
     if sp is not None and len(sp):
@@ -1168,15 +1159,11 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None, k_film=
                 # thermal R_c above, which meets the exact series sum of slabs and films (-0.3 %)
                 cc = a_ / np.maximum(gm / np.maximum(kp, 1e-300) + np.maximum(rcm, 0.0) * 1e6, 1e-300)
                 c = np.where(touch, cc, c)
-        a, b = sp[:, 0], sp[:, 1]
-        K = K + sparse.coo_matrix((np.concatenate([c, c, -c, -c]),
-                                   (np.concatenate([a, b, a, b]), np.concatenate([a, b, b, a]))), shape=(nv, nv)).tocsr()
+        join(sp[:, 0], sp[:, 1], c)
     extra = {}
     if links is not None and len(links[0]):
         la, lb, lg = links[0], links[1], np.asarray(links[2], float)
-        K = K + sparse.coo_matrix((np.concatenate([lg, lg, -lg, -lg]),
-                                   (np.concatenate([la, lb, la, lb]), np.concatenate([la, lb, lb, la]))),
-                                  shape=(nv, nv)).tocsr()
+        join(la, lb, lg)
         # a contact joins vertices micrometres apart: the macroscopic gradient drives it over their distance
         # (T = G.x + u: the energy g (u_b - u_a + G.dx)^2 adds g dx to the load), and its current is part of the
         # mean flux (conductivity()) - a film spring's vertices lie a film's width apart, where this is nil
@@ -1188,17 +1175,14 @@ def assemble(mesh, vals, r_int=None, r_c=None, contact=None, links=None, k_film=
         np.add.at(F, la, lg[:, None] * dx)
         np.add.at(F, lb, -lg[:, None] * dx)
         extra["links"] = (la, lb, lg, dx)
-    ifc = mesh.get("iface")
     if ifc is not None and len(ifc):
         if r_int is None:
             raise ValueError("this mesh splits the particle-matrix interfaces: their resistance (r_int) is needed")
         ri = np.asarray(r_int, float)[mesh["iface_lab"]]
         # conductance area / R_int, in the stiffness' units (W/m.K x um): area um² x 1e-6 / R_int
         c = np.asarray(mesh["iface_a"], float) * 1e-6 / np.maximum(ri, 1e-30)
-        a, b = ifc[:, 0], ifc[:, 1]
-        K = K + sparse.coo_matrix((np.concatenate([c, c, -c, -c]),
-                                   (np.concatenate([a, b, a, b]), np.concatenate([a, b, b, a]))), shape=(nv, nv)).tocsr()
-    return K, F, vol, extra
+        join(ifc[:, 0], ifc[:, 1], c)
+    return sparse.csr_matrix((kd, gj, gp), shape=(nv, nv)), F, vol, extra
 
 
 def _pcg(A, b, tol, maxiter, callback=None, should_stop=None, x0=None, cache=None, key="mg"):
@@ -1208,16 +1192,21 @@ def _pcg(A, b, tol, maxiter, callback=None, should_stop=None, x0=None, cache=Non
     from scipy.sparse.linalg import LinearOperator, cg
     cache = {} if cache is None else cache
     try:
-        import pyamg
         if key not in cache:
+            from . import amgsetup as AS
             from . import mgsolve as MG
-            ml = pyamg.smoothed_aggregation_solver(A, max_coarse=400, keep=False)
+            ml = AS.hierarchy(A, max_coarse=400)
             cache[key] = (MG.Multigrid(ml, degree=3), MG)
             del ml
         M, MG = cache[key]
-        X, its, res, ok, _ = MG.pcg(None, b.reshape(-1, 1), M, tol=tol, maxiter=maxiter, callback=callback,
-                                    should_stop=should_stop, X0=None if x0 is None else x0.reshape(-1, 1))
-        return X[:, 0].copy(), int(its[0]), float(res[0]), bool(ok[0]), "AMG, all cores"
+        from . import gpu_krylov as GK
+        X0 = None if x0 is None else x0.reshape(-1, 1)
+        got = GK.pcg(M, b.reshape(-1, 1), tol, maxiter, callback, should_stop, X0) if GK.wanted(len(b)) else None
+        how = f"AMG, {GK.where()}" if got is not None else "AMG, all cores" + (f" (not on the GPU: {GK.why()})"
+                                                                               if GK.why() else "")
+        X, its, res, ok, _ = got or MG.pcg(None, b.reshape(-1, 1), M, tol=tol, maxiter=maxiter, callback=callback,
+                                           should_stop=should_stop, X0=X0)
+        return X[:, 0].copy(), int(its[0]), float(res[0]), bool(ok[0]), how
     except InterruptedError:
         raise
     except Exception:                                                # noqa: BLE001
@@ -1286,11 +1275,10 @@ def conductivity(mesh, vals, direction, tol=1e-8, maxiter=3000, callback=None, s
     kt = np.asarray(vals, float)[mesh["mat"]]
     nlab = int(len(vals))
     ncell = int(np.prod(mesh["cells"]))
-    qcell = np.zeros((ncell if fields else 1, 3))
-    cell = mesh["cell"] if fields else np.zeros(len(mesh["tets"]), np.int32)
-    E = np.zeros(nlab)
-    V = np.zeros(nlab)
-    qs = _post(mesh["tets"], points, kt, mesh["mat"], u, per, L, G, cell, qcell, E, V)
+    per_cell = fields and not mesh.get("graded")         # a graded mesh is put on the voxels by FK.raster below
+    qcell = np.zeros((ncell if per_cell else 1, 3))
+    cell = mesh["cell"]
+    qs, E, V = FK.post(mesh["tets"], points, kt, mesh["mat"], u, per, L, G, cell, qcell, nlab)
     e_film = 0.0
     sp = mesh.get("springs")
     if sp is not None and len(sp):
@@ -1316,16 +1304,15 @@ def conductivity(mesh, vals, direction, tol=1e-8, maxiter=3000, callback=None, s
     if fields:
         # the flux in every tetrahedron, as the mesh holds it (tetview draws it on the RVE's faces)
         val = np.empty((len(mesh["tets"]), 4))
-        _tet_fields(mesh["tets"], points, kt, u, per, L, G, val)
+        FK.tet_fields(mesh["tets"], points, kt, u, per, L, G, val)
         out["q_tets"] = (-val[:, :3] / (mesh["cells"][d] * (float(flux_h) if flux_h else mesh["h"] * 1e-6))).astype(np.float32)
         # the potential at every tetrahedron's centre on the scale of the voxel fields (0 .. 1 across the RVE)
         out["u_tets"] = (val[:, 3] / L[d]).astype(np.float32)
     if fields and mesh.get("graded"):
-        from . import tetelast as TE
         cells = mesh["cells"]
         grid = np.zeros((ncell, 4))
         hit = np.zeros(ncell, np.int8)
-        TE.raster(mesh["tets"], points, per, L, float(mesh["h"]), cells, val, grid, hit)
+        FK.raster(mesh["tets"], points, per, L, float(mesh["h"]), cells, val, grid, hit)
         fh = float(flux_h) if flux_h else mesh["h"] * 1e-6
         out["u"] = (grid[:, 3] / L[d]).reshape(tuple(cells))
         out["absolute_potential"] = True

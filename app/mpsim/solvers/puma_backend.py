@@ -400,6 +400,14 @@ def _mr_k2p(y, r2, a, dinv, z):
 
 
 @njit(parallel=True, cache=True)
+def _mr_dot(a, b):
+    acc = 0.0
+    for i in prange(a.size):
+        acc += a[i] * b[i]
+    return acc
+
+
+@njit(parallel=True, cache=True)
 def _dof_diag(ptr, inc_e, inc_a, mat, K, out):
     for d in prange(out.size):
         s = 0.0
@@ -440,7 +448,7 @@ def set_fe_stop(mode):
     _STOP = mode
 
 
-def _minres_parallel(matvec_into, b, tol, maxiter, dinv=None, floor=0.0, stop=None):
+def _minres_parallel(matvec_into, b, tol, maxiter, dinv=None, floor=0.0, stop=None, prec=None, quiet=False):
     """scipy.sparse.linalg.minres (1.11) with M = I, x0 = 0, shift = 0: the same
     recurrences; returns (x, info) as scipy does. Writes PuMA's
     MinResSolverDisplay line every iteration, the driving residual first.
@@ -461,13 +469,20 @@ def _minres_parallel(matvec_into, b, tol, maxiter, dinv=None, floor=0.0, stop=No
     round-off multiple of the matrix scale). A homogeneous RVE has b = 0 up to
     round-off, and ||r|| / ||b|| cannot fall below round-off relative to it.
 
-    stop: "relres" or "scipy" for this call (default: the module setting)."""
+    stop: "relres" or "scipy" for this call (default: the module setting).
+
+    prec: prec(y, z) writes M^-1 y into z for a symmetric positive definite M in place of the diagonal; the residual is
+    then measured in its norm."""
     n = b.size
     eps = np.finfo(float).eps
     x = np.zeros(n)
     r1 = np.array(b, dtype=float, copy=True)
     zb = None
-    if dinv is not None:
+    if prec is not None:
+        zb = np.empty(n)
+        prec(r1, zb)
+        beta1 = float(np.dot(r1, zb))
+    elif dinv is not None:
         zb = dinv * r1
         beta1 = float(np.dot(r1, zb))
     else:
@@ -491,7 +506,11 @@ def _minres_parallel(matvec_into, b, tol, maxiter, dinv=None, floor=0.0, stop=No
         y = next(a for a in pool if a is not r1 and a is not r2)
         matvec_into(v, y)
         alfa = _mr_k1(y, r1, v, beta / oldb if itn >= 2 else 0.0)
-        if zb is None:
+        if prec is not None:
+            _mr_k2(y, r2, alfa / beta)
+            prec(y, zb)
+            bsq = _mr_dot(y, zb)
+        elif zb is None:
             bsq = _mr_k2(y, r2, alfa / beta)
         else:
             bsq = _mr_k2p(y, r2, alfa / beta, dinv, zb)
@@ -535,8 +554,9 @@ def _minres_parallel(matvec_into, b, tol, maxiter, dinv=None, floor=0.0, stop=No
                 istop = 1
             elif itn >= maxiter:
                 istop = 6
-            sys.stdout.write(f"\rIteration: {itn}, driving either residual ({relres:0.3e}, {test2:0.3e}) "
-                             f"--> target = {tol:0.3e}")
+            if not quiet:
+                sys.stdout.write(f"\rIteration: {itn}, driving either residual ({relres:0.3e}, {test2:0.3e}) "
+                                 f"--> target = {tol:0.3e}")
             if istop != 0:
                 break
             continue
@@ -1075,7 +1095,8 @@ def thermo_elastic(labels, E, nu, alpha, voxel_m, void_ratio=1e-4, tol=1e-6,
 # =========================================================================
 def permeability(labels, void_ids, voxel_m, direction, tol=1e-6, maxiter=50000,
                  progress=None, log=None, should_stop=None):
-    """Darcy permeability [m^2] from PuMA's periodic Stokes FE solver."""
+    """Darcy permeability [m^2] from PuMA's periodic Stokes FE solver. tol: ten times this is the relative residual the
+    solve stops at (its permeability is off by the square of that; see _StokesPrec)."""
     pm = require()
     lab = np.asarray(labels)
     binary = np.where(np.isin(lab, void_ids), 0, 1).astype(np.uint16)
@@ -1083,7 +1104,7 @@ def permeability(labels, void_ids, voxel_m, direction, tol=1e-6, maxiter=50000,
     t0 = time.time()
     with _tapped(progress, log, should_stop, tag=direction) as tap:
         if _FE_PARALLEL:
-            keff, (ux, uy, uz) = _permeability_parallel(ws, direction, tol, maxiter)
+            keff, (ux, uy, uz) = _permeability_parallel(ws, direction, 10.0 * tol, maxiter)
         else:
             keff, (ux, uy, uz) = pm.compute_permeability(
                 ws, (1, 1), direction=direction, tol=tol, maxiter=maxiter,
@@ -1116,26 +1137,28 @@ def tortuosity(labels, void_ids, voxel_m, direction, tol=1e-6, maxiter=50000,
 
 
 def surface_area(labels, phase_ids, voxel_m):
-    """Interface area [m^2] and specific surface area [1/m] of a phase set."""
-    pm = require()
-    lab = np.asarray(labels)
-    binary = np.where(np.isin(lab, phase_ids), 1, 0).astype(np.uint16)
-    ws = _workspace(binary, voxel_m)
-    with _tapped():
-        area, specific = pm.compute_surface_area(ws, (1, 1))
-    return float(area), float(specific)
+    """Interface area [m^2] and specific surface area [1/m] of a phase set: PuMA's compute_surface_area - the marching
+    cubes of scikit-image - by counting the patterns of eight voxels on every core (voxops.surface_area, 5.18.0)."""
+    from .. import voxops as VX
+    mask = VX.isin(labels, phase_ids)
+    n1 = VX.counts(mask, 2)[1]
+    if n1 == 0 or n1 == mask.size:
+        raise ValueError("Surface level must be within volume data range.")
+    h = float(voxel_m)
+    area = h * h * VX.surface_area(mask)
+    return area, area / (h ** 3 * (mask.shape[0] - 1) * (mask.shape[1] - 1) * (mask.shape[2] - 1))
 
 
 def mean_intercept_length(labels, phase_ids, voxel_m):
     """PuMA mean intercept length [m] of a phase set along x, y and z: the
-    mean chord of the phase between two interface crossings."""
-    pm = require()
-    lab = np.asarray(labels)
-    binary = np.where(np.isin(lab, phase_ids), 0, 1).astype(np.uint16)
-    ws = _workspace(binary, voxel_m)
-    with _tapped():
-        mil = pm.compute_mean_intercept_length(ws, (0, 0))
-    return [float(v) for v in mil]
+    mean chord of the phase between two interface crossings - the phase's voxels
+    over the crossings out of it (counted on every core, 5.18.0)."""
+    from .. import voxops as VX
+    mask = VX.isin(labels, phase_ids)
+    n1 = int(VX.counts(mask, 2)[1])
+    if n1 == 0:
+        return [0.0, 0.0, 0.0]
+    return [n1 * float(voxel_m) / int(c) if c else float("inf") for c in VX.crossings(mask)]
 
 
 RADIATION_SEED = 20261128          # the ray sources of the extinction coefficient (radiation)
@@ -1157,8 +1180,15 @@ def radiation(labels, void_ids, voxel_m, sources=200, rays=500, should_stop=None
     state = np.random.get_state()
     np.random.seed(RADIATION_SEED)
     try:
+        # (5.18.0) PuMA's rays on every core (raycast.py): the same sources and the same lengths to the last bit; PuMA
+        # moves them on one core (170 s in the fibre insulation example)
+        from . import raycast as RC
+        loc = np.array(np.where(binary == 0)).transpose()
+        if len(loc) > int(sources):
+            loc = loc[np.random.choice(loc.shape[0], size=int(sources), replace=False)]
+        dist = RC.lengths(binary != 0, loc, int(rays))
         with _tapped(None, None, should_stop):
-            beta, beta_std, dist = pm.experimental.compute_radiation(ws, (0, 0), int(sources), int(rays))
+            beta, beta_std = pm.experimental.compute_extinction_coefficients(ws, dist, len(loc), int(rays))
     finally:
         np.random.set_state(state)
     beta = np.atleast_1d(np.asarray(beta, float))
@@ -1182,94 +1212,128 @@ def radiation(labels, void_ids, voxel_m, sources=200, rays=500, should_stop=None
 
 
 # =========================================================================
-# multi-core tortuosity: PuMA's finite-volume diffusion, threaded
+# multi-core tortuosity: PuMA's finite-volume diffusion
 # =========================================================================
 # PuMA's compute_continuum_tortuosity builds a matrix-free product from six
 # np.roll copies of the field per iteration and runs scipy's CG with a Jacobi
-# preconditioner - all on one core. Here PuMA builds everything as before
-# (conductivity map, fixed slices, face coefficients kf_*, right-hand side,
-# initial ramp) and evaluates the effective coefficient and the flux itself;
-# only the product and the CG vector work run in threaded kernels. CG is
-# scipy 1.11's (Templates) recurrence with the same stopping test,
-# ||r|| <= max(atol, 1e-5 ||b||), and the same diagonal preconditioner.
-# The sums are blocked, so the answer does not depend on the thread count.
-@njit(parallel=True, cache=True)
-def _tq_matvec(x, ki, kxm, kxp, kym, kyp, kzm, kzp, out, dot_rows):
-    """out = A x on PuMA's periodic stencil, all arrays (Z, Y, X) views of its
-    Fortran-ordered vectors (x fastest); dot_rows[k] = sum of x*out on slab k."""
-    nz, ny, nx = x.shape
-    for k0 in prange(nz):
-        k = np.int64(k0)
-        kp = k + 1 if k + 1 < nz else 0
-        km = k - 1 if k > 0 else nz - 1
-        acc = 0.0
-        for j in range(ny):
-            jp = j + 1 if j + 1 < ny else 0
-            jm = j - 1 if j > 0 else ny - 1
-            la = 0.0
-            for i in range(nx):
-                ip = i + 1 if i + 1 < nx else 0
-                im = i - 1 if i > 0 else nx - 1
-                v = (ki[k, j, i] * x[k, j, i]
-                     + kxm[k, j, i] * x[k, j, im] + kxp[k, j, i] * x[k, j, ip]
-                     + kym[k, j, i] * x[k, jm, i] + kyp[k, j, i] * x[k, jp, i]
-                     + kzm[k, j, i] * x[km, j, i] + kzp[k, j, i] * x[kp, j, i])
-                out[k, j, i] = v
-                la += x[k, j, i] * v
-            acc += la
-        dot_rows[k] = acc
+# preconditioner - all on one core, and its iterations grow with the length of
+# the box. Here PuMA makes the conductivity map (void 1, solid 0) and evaluates
+# the effective coefficient and the flux; the linear system it states - every
+# pore voxel in balance with its pore neighbours over a face of 1/2, the first
+# and the last slice held at 0 and 1, periodic sides - is written for the pore
+# voxels alone and solved by conjugate gradients with algebraic multigrid
+# (5.18.0; amgsetup.py, mgsolve.py), every core at work, to a relative residual
+# of 1e-7 (PuMA stops at 1e-5): a dozen or two iterations on any grid.
+@njit(cache=True, parallel=True)
+def _tort_number(void, ids, cnt):
+    """The pore voxels between the held slices numbered in the grid's order; their number."""
+    n0, n1, n2 = void.shape
+    for i in prange(n0):
+        c = 0
+        if 0 < i and i < n0 - 1:
+            for j in range(n1):
+                for k in range(n2):
+                    c += void[i, j, k]
+        cnt[i + 1] = c
+    for i in range(n0):
+        cnt[i + 1] += cnt[i]
+    for i in prange(n0):
+        c = cnt[i]
+        for j in range(n1):
+            for k in range(n2):
+                if 0 < i and i < n0 - 1 and void[i, j, k]:
+                    ids[i, j, k] = c
+                    c += 1
+                else:
+                    ids[i, j, k] = -1
+    return cnt[n0]
 
 
-@njit(parallel=True, cache=True)
-def _tq_precond_dot(r, dinv, rows):
-    """rows[k] = sum over slab k of r * dinv * r (= r.z with z = M r)."""
-    nz, ny, nx = r.shape
-    for k in prange(nz):
-        acc = 0.0
-        for j in range(ny):
-            la = 0.0
-            for i in range(nx):
-                v = r[k, j, i]
-                la += v * dinv[k, j, i] * v
-            acc += la
-        rows[k] = acc
+@njit(cache=True, parallel=True)
+def _tort_rows(void, ids, gp, gj, gx, b):
+    """The rows of the pore voxels, at most seven entries each by rising column (from 7 * row on, gp[row + 1] of them), and
+    the right-hand side (the last slice at 1)."""
+    n0, n1, n2 = void.shape
+    for i in prange(1, n0 - 1):
+        col, val = np.empty(7, np.int64), np.empty(7)
+        for j in range(n1):
+            for k in range(n2):
+                r = ids[i, j, k]
+                if r < 0:
+                    continue
+                n = 0
+                dg = 0.0
+                rhs = 0.0
+                for q in range(6):
+                    x, y, z = i, j, k
+                    if q == 0:
+                        x = i - 1
+                    elif q == 1:
+                        x = i + 1
+                    elif q == 2:
+                        y = j - 1 if j > 0 else n1 - 1
+                    elif q == 3:
+                        y = j + 1 if j + 1 < n1 else 0
+                    elif q == 4:
+                        z = k - 1 if k > 0 else n2 - 1
+                    else:
+                        z = k + 1 if k + 1 < n2 else 0
+                    if not void[x, y, z] or (x == i and y == j and z == k):
+                        continue
+                    dg += 0.5
+                    c = ids[x, y, z]
+                    if c < 0:
+                        rhs += 0.5 if x == n0 - 1 else 0.0
+                        continue
+                    t = 0
+                    while t < n and col[t] != c:
+                        t += 1
+                    if t == n:
+                        col[n], val[n] = c, 0.0
+                        n += 1
+                    val[t] -= 0.5
+                col[n], val[n] = r, dg if dg > 0.0 else 1.0           # a pore voxel on its own keeps its value
+                n += 1
+                for t in range(1, n):
+                    c, v = col[t], val[t]
+                    s = t - 1
+                    while s >= 0 and col[s] > c:
+                        col[s + 1], val[s + 1] = col[s], val[s]
+                        s -= 1
+                    col[s + 1], val[s + 1] = c, v
+                gp[r + 1] = n
+                b[r] = rhs
+                for t in range(n):
+                    gj[7 * r + t], gx[7 * r + t] = col[t], val[t]
 
 
-@njit(parallel=True, cache=True)
-def _tq_direction(p, r, dinv, beta):
-    """p = M r + beta p."""
-    nz, ny, nx = p.shape
-    for k in prange(nz):
-        for j in range(ny):
-            for i in range(nx):
-                p[k, j, i] = dinv[k, j, i] * r[k, j, i] + beta * p[k, j, i]
-
-
-@njit(parallel=True, cache=True)
-def _tq_step(x, r, p, q, alpha, rows):
-    """x += alpha p; r -= alpha q; rows[k] = |r|^2 on slab k."""
-    nz, ny, nx = x.shape
-    for k in prange(nz):
-        acc = 0.0
-        for j in range(ny):
-            la = 0.0
-            for i in range(nx):
-                x[k, j, i] += alpha * p[k, j, i]
-                v = r[k, j, i] - alpha * q[k, j, i]
-                r[k, j, i] = v
-                la += v * v
-            acc += la
-        rows[k] = acc
+def _held(void):
+    """The pores joined with the first or the last slice along axis 0 (the other sides periodic), and the cluster number of
+    every voxel (0: solid): a pore closed on both has no value of its own - its rows are singular."""
+    from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
+    from .. import voxops as VX
+    lab, n = VX.label(void)
+    pairs = [np.unique(np.stack([a.ravel(), b.ravel()], 1)[(a > 0).ravel() & (b > 0).ravel()], axis=0)
+             for a, b in ((lab[:, 0], lab[:, -1]), (lab[:, :, 0], lab[:, :, -1]))]
+    p = np.concatenate(pairs) if n else np.zeros((0, 2), int)
+    _, c = connected_components(sparse.coo_matrix((np.ones(len(p)), (p[:, 0], p[:, 1])), (n + 1, n + 1)), directed=False)
+    lab = VX.take((c + 1).astype(np.int32) * (np.arange(n + 1) > 0), lab)
+    ok = np.zeros(int(c.max()) + 2, bool)
+    ok[np.unique(lab[0])] = ok[np.unique(lab[-1])] = True
+    ok[0] = False
+    return VX.take(ok, lab), lab
 
 
 def _tortuosity_parallel(ws, direction, tol, maxiter):
-    """compute_continuum_tortuosity(ws, (0, 0), direction, side_bc="p",
-    tolerance=tol, solver_type="cg") with the CG on all cores. Returns
+    """compute_continuum_tortuosity(ws, (0, 0), direction, side_bc="p") with the solve above. Returns
     (eta, keff, porosity, C) as PuMA does."""
     pm = require()
     from pumapy.physics_models.finite_volume.isotropic_conductivity import IsotropicConductivity
     from pumapy.material_properties.volume_fraction import compute_volume_fraction
     from pumapy.utilities.timer import Timer
+    from scipy import sparse
+    from . import tetfem as TF
     cond_map = pm.IsotropicConductivityMap()
     cond_map.add_material((0, 0), 1)                 # void k = 1, solid k = 0 (PuMA's map)
     cond_map.add_material((1, 32000), 0)
@@ -1278,56 +1342,49 @@ def _tortuosity_parallel(ws, direction, tol, maxiter):
     s.log_input()
     t = Timer()
     s.initialize()
-    s.assemble_bvector()
-    s.setup_cond_matrices()                          # the matrix-free branch of assemble_Amatrix
-    del s.prescribed_bc
+    s.initial_guess = None
+    void = np.ascontiguousarray(s.cond > 0)          # the flow along its first axis
+    n0 = void.shape[0]
+    ramp = np.broadcast_to((np.arange(n0) / (n0 - 1.0)).reshape(-1, 1, 1), void.shape)
+    T = np.zeros(void.shape)
+    held, lab = _held(void)
+    if not np.array_equal(held, void):
+        # closed pores carry nothing and hold a constant: the mean of the first guess, as PuMA's iterations leave it
+        shut = np.where(held, 0, lab)
+        q = np.bincount(shut.ravel(), minlength=2)
+        T += np.where(shut > 0, (np.bincount(shut.ravel(), ramp.ravel(), minlength=2) / np.maximum(q, 1))[shut], 0.0)
+        void = held
+    del held, lab
+    ids = np.empty(void.shape, np.int32 if void.size < 2 ** 31 - 1 else np.int64)
+    n = int(_tort_number(void, ids, np.zeros(n0 + 1, np.int64)))
+    gp, b = np.zeros(n + 1, np.int64), np.zeros(n)
+    gj, gx = np.empty(7 * n, ids.dtype), np.empty(7 * n)
+    _tort_rows(void, ids, gp, gj, gx, b)
+    keep = np.arange(7) < gp[1:, None]
+    A = sparse.csr_matrix((gx.reshape(-1, 7)[keep], gj.reshape(-1, 7)[keep], np.cumsum(gp)), shape=(n, n))
+    del gj, gx, keep
     print("Time to assemble matrices: ", t.elapsed())
     t.reset()
-    shp = (s.len_z, s.len_y, s.len_x)                # Fortran order: x fastest
-
-    def v3(a):
-        return np.ascontiguousarray(a, dtype=float).reshape(shp)
-    ki, kxm, kxp = v3(s.kf_i), v3(s.kf_ixm), v3(s.kf_ixp)
-    kym, kyp, kzm, kzp = v3(s.kf_iym), v3(s.kf_iyp), v3(s.kf_izm), v3(s.kf_izp)
-    dinv = v3(s.kf_inonzero)
-    b = v3(s.bvec)
-    x = v3(np.array(s.initial_guess, float))
     print("Solving Ax=b using cg solver")
-    rows = np.empty(shp[0])
-    q = np.empty(shp)
-    _tq_matvec(x, ki, kxm, kxp, kym, kyp, kzm, kzp, q, rows)
-    r = b - q
-    atol = max(float(tol), 1e-5 * float(np.linalg.norm(b)))
-    resid = float(np.linalg.norm(r))
-    info = 1 if resid > atol else 0
-    p = np.zeros(shp)
-    rho_old = 1.0
-    it = 0
-    while info and it < maxiter:
-        it += 1
-        _tq_precond_dot(r, dinv, rows)
-        rho = float(rows.sum())
-        beta = rho / rho_old if it > 1 else 0.0
-        _tq_direction(p, r, dinv, beta)
-        _tq_matvec(p, ki, kxm, kxp, kym, kyp, kzm, kzp, q, rows)
-        alpha = rho / float(rows.sum())
-        _tq_step(x, r, p, q, alpha, rows)
-        resid = math.sqrt(max(float(rows.sum()), 0.0))
-        if resid <= atol:
-            # as scipy: the true residual decides, not the updated one
-            _tq_matvec(x, ki, kxm, kxp, kym, kyp, kzm, kzp, q, rows)
-            r = b - q
-            resid = float(np.linalg.norm(r))
-            if resid <= atol:
-                info = 0
-        rho_old = rho
-        sys.stdout.write(f"\rIteration: {it}, driving modified residual = {resid:0.10f} --> target = {atol:0.10f}")
-    if info:
-        raise Exception("Convergence to tolerance not achieved.")
+    T[-1] = 1.0                                      # PuMA holds the whole slice
+    m = ids >= 0
+    if n:
+        rtol = min(max(float(tol), 1e-12), 1e-7)
+
+        def show(it, res):
+            sys.stdout.write(f"\rIteration: {it}, driving modified residual = {res:0.10f} --> target = {rtol:0.10f}")
+        bn = float(np.linalg.norm(b))
+        if bn > 0:
+            x, it, res, ok, _ = TF._pcg(A, b, rtol, maxiter, show, None, x0=ramp[m].copy())
+            show(it, res)
+            if not ok:
+                raise Exception("Convergence to tolerance not achieved.")
+        else:
+            x = np.zeros(n)                          # no pore meets the last slice: nothing flows
+        T[m] = x
     print(" ... Done")
-    del ki, kxm, kxp, kym, kyp, kzm, kzp, dinv, q, r, p, b
-    s.kf_i = s.kf_ixm = s.kf_ixp = s.kf_iym = s.kf_iyp = s.kf_izm = s.kf_izp = s.kf_inonzero = None
-    s.x = x.reshape(-1)
+    del A, b, ids, m
+    s.x = T.flatten("F")
     print("Time to solve: ", t.elapsed())
     s.compute_effective_coefficient()
     s.solve_time = t.elapsed()
@@ -1347,9 +1404,14 @@ def _tortuosity_parallel(ws, direction, tol, maxiter):
 # Here the node loop runs compiled (the same statements in the same order),
 # the product computes the 32 rows of every fluid element in parallel and
 # then gathers them per unknown, and MINRES is scipy's recurrence with fused
-# threaded kernels and scipy's own stopping test, as PuMA runs it. Element
-# matrices, numbering, right-hand side, reduction and velocity reconstruction
-# stay PuMA's.
+# threaded kernels. Element matrices, numbering, right-hand side, reduction and
+# velocity reconstruction stay PuMA's.
+#
+# Since 5.18.0 MINRES is preconditioned (_StokesPrec) and stops on the relative residual. PuMA runs it without a
+# preconditioner and stops on |r| <= tol |A| |x|, which a flow of large |x| meets long before it has converged: at
+# tol 1e-6 its permeability was 0.03 % above that of the converged system on 32^3 voxels of a porous medium, 0.24 % on
+# 72^3 (421 iterations; now 67, and the converged value to 1e-9), the off-diagonal terms by 4 - 10 % of themselves
+# and more. The permeability along the force is taken from the stationary form of the flow.
 @njit(cache=True)
 def _perm_pbc(dof_map, last_s, last_r, last_c, top, left, front):
     """PuMA's periodic-numbering loop, compiled (it reads entries it updated
@@ -1361,95 +1423,241 @@ def _perm_pbc(dof_map, last_s, last_r, last_c, top, left, front):
                          + last_s[nms] * (-dof_map[nms] + dof_map[front[nms]]))
 
 
-@njit(parallel=True, cache=True)
-def _stokes_rows(x, el_v, el_p, of, K, G, Pm, tmp):
-    """The 32 rows of every fluid element: tmp[e, :24] the momentum rows,
-    tmp[e, 24:] the continuity rows (PuMA's two einsum pairs)."""
-    ne = el_p.shape[1]
-    for e in prange(ne):
-        for a in range(24):
-            if of[a, e]:
-                s = 0.0
-                for j in range(24):
-                    if of[j, e]:
-                        s += K[a, j] * x[el_v[j, e]]
-                for j in range(8):
-                    s += G[a, j] * x[el_p[j, e]]
-                tmp[e, a] = s
-            else:
-                tmp[e, a] = 0.0
-        for b in range(8):
-            s = 0.0
+@njit(parallel=True, cache=True, fastmath=True)
+def _stokes_rows(x, vn, pn, nv, Kt, Gt, G, Pm, tmp):
+    """The 32 rows of every fluid element: tmp[e, :24] the momentum rows, tmp[e, 24:] the continuity rows (PuMA's two
+    einsum pairs). vn, pn (elements, 8): the numbers of the element's nodes among the velocities (-1: no slip) and the
+    pressures. Kt, Gt: the element matrices by columns."""
+    ne = vn.shape[0]
+    nc = min(256, max(ne, 1))
+    for q in prange(nc):
+        u, p = np.zeros(24), np.zeros(8)
+        y, c = np.empty(24), np.empty(8)
+        for e in range(q * ne // nc, (q + 1) * ne // nc):
+            for a in range(8):
+                v = np.int64(vn[e, a])
+                for i in range(3):
+                    u[3 * a + i] = x[3 * v + i] if v >= 0 else 0.0
+                p[a] = x[nv + pn[e, a]]
+            y[:] = 0.0
             for j in range(24):
-                if of[j, e]:
-                    s += G[j, b] * x[el_v[j, e]]
+                t = u[j]
+                k = Kt[j]
+                for a in range(24):
+                    y[a] += k[a] * t
             for j in range(8):
-                s -= Pm[b, j] * x[el_p[j, e]]
-            tmp[e, 24 + b] = s
+                t = p[j]
+                k = Gt[j]
+                for a in range(24):
+                    y[a] += k[a] * t
+            c[:] = 0.0
+            for j in range(24):
+                t = u[j]
+                k = G[j]
+                for a in range(8):
+                    c[a] += k[a] * t
+            for j in range(8):
+                t = p[j]
+                k = Pm[j]
+                for a in range(8):
+                    c[a] -= k[a] * t
+            for a in range(24):
+                tmp[e, a] = y[a]
+            for a in range(8):
+                tmp[e, 24 + a] = c[a]
 
 
 @njit(parallel=True, cache=True)
-def _stokes_gather(tmp, ptr, idx, y):
-    """y[d] = the element rows that belong to unknown d (np.add.at, gathered)."""
-    t = tmp.reshape(-1)
-    for d in prange(y.shape[0]):
-        s = 0.0
-        for q in range(ptr[d], ptr[d + 1]):
-            s += t[idx[q]]
-        y[d] = s
+def _stokes_gather(tmp, vp, vi, pp, pi, y):
+    """y = the element rows that belong to each unknown (np.add.at, gathered)."""
+    nn = vp.shape[0] - 1
+    for v in prange(nn):
+        a = b = c = 0.0
+        for q in range(vp[v], vp[v + 1]):
+            e, k = vi[q] >> 3, 3 * (vi[q] & 7)
+            a += tmp[e, k]
+            b += tmp[e, k + 1]
+            c += tmp[e, k + 2]
+        y[3 * v], y[3 * v + 1], y[3 * v + 2] = a, b, c
+    for d in prange(pp.shape[0] - 1):
+        a = 0.0
+        for q in range(pp[d], pp[d + 1]):
+            a += tmp[pi[q] >> 3, 24 + (pi[q] & 7)]
+        y[3 * nn + d] = a
 
 
 @njit(cache=True)
-def _stokes_incidence(el_v, el_p, of, n):
-    """For each unknown the rows (e*32 + a) that add to it, in np.add.at's
-    order (local row first, then element)."""
-    ne = el_p.shape[1]
+def _stokes_incidence(node, n):
+    """For each node (0 .. n - 1) the elements it is a corner of, as element * 8 + corner (rising)."""
     ptr = np.zeros(n + 1, np.int64)
-    for a in range(24):
-        for e in range(ne):
-            if of[a, e]:
-                ptr[el_v[a, e] + 1] += 1
-    for b in range(8):
-        for e in range(ne):
-            ptr[el_p[b, e] + 1] += 1
+    for e in range(node.shape[0]):
+        for a in range(8):
+            if node[e, a] >= 0:
+                ptr[node[e, a] + 1] += 1
     for d in range(n):
         ptr[d + 1] += ptr[d]
-    fill = ptr[:-1].copy()
-    idx = np.empty(ptr[n], np.int64)
-    for a in range(24):
-        for e in range(ne):
-            if of[a, e]:
-                d = el_v[a, e]
-                idx[fill[d]] = e * 32 + a
-                fill[d] += 1
-    for b in range(8):
-        for e in range(ne):
-            d = el_p[b, e]
-            idx[fill[d]] = e * 32 + 24 + b
-            fill[d] += 1
-    return ptr, idx
+    at = ptr[:-1].copy()
+    inc = np.empty(ptr[n], np.int64)
+    for e in range(node.shape[0]):
+        for a in range(8):
+            v = node[e, a]
+            if v >= 0:
+                inc[at[v]] = 8 * e + a
+                at[v] += 1
+    return ptr, inc
 
 
 class _StokesOperator:
-    """PuMA's matrix-free Stokes product, parallel; matvec_into(x, y)."""
+    """PuMA's matrix-free Stokes product, parallel; matvec_into(x, y). x: the velocities (three a node), then the
+    pressures."""
 
     def __init__(self, el_v, el_p, of, K, G, Pm, n):
-        self.el_v = np.ascontiguousarray(el_v, dtype=np.int64)
-        self.el_p = np.ascontiguousarray(el_p, dtype=np.int64)
-        self.of = np.ascontiguousarray(of, dtype=np.bool_)
+        el_v, el_p, of = np.asarray(el_v), np.asarray(el_p), np.asarray(of, bool)
+        self.nv = int(el_p.min()) if el_p.size else int(n)             # the pressures follow the velocities
+        self.vn = np.ascontiguousarray(np.where(of[::3], el_v[::3].astype(np.int64) // 3, -1).T, np.int32)
+        self.pn = np.ascontiguousarray((el_p.astype(np.int64) - self.nv).T, np.int32)
         self.K, self.G, self.Pm = (np.ascontiguousarray(a, dtype=np.float64) for a in (K, G, Pm))
-        self.ptr, self.idx = _stokes_incidence(self.el_v, self.el_p, self.of, int(n))
-        self.tmp = np.empty((self.el_p.shape[1], 32))
+        self.Kt, self.Gt = np.ascontiguousarray(self.K.T), np.ascontiguousarray(self.G.T)
+        self.vp, self.vi = _stokes_incidence(self.vn, self.nv // 3)
+        self.pp, self.pi = _stokes_incidence(self.pn, int(n) - self.nv)
+        self.tmp = np.empty((self.vn.shape[0], 32))
         self.shape = (int(n), int(n))
 
     def matvec_into(self, x, y):
-        _stokes_rows(x, self.el_v, self.el_p, self.of, self.K, self.G, self.Pm, self.tmp)
-        _stokes_gather(self.tmp, self.ptr, self.idx, y)
+        _stokes_rows(x, self.vn, self.pn, self.nv, self.Kt, self.Gt, self.G, self.Pm, self.tmp)
+        _stokes_gather(self.tmp, self.vp, self.vi, self.pp, self.pi, y)
 
     def matvec(self, x):
         y = np.empty(self.shape[0])
         self.matvec_into(np.ascontiguousarray(np.ravel(x), dtype=np.float64), y)
         return y
+
+
+# the corners of an element along its edges from each corner (PuMA's order of the eight)
+_CORNER_NB = np.array([[1, 3, 4], [0, 2, 5], [1, 3, 6], [2, 0, 7], [5, 7, 0], [4, 6, 1], [5, 7, 2], [6, 4, 3]], np.int64)
+
+
+@njit(cache=True, parallel=True)
+def _stokes_scalar(ptr, inc, vn, Kb, edge, gp, gj, gx):
+    """The rows of the scalar operator Kb (8 x 8, summed over the fluid elements) on the nodes with a velocity: their
+    lengths into gp[v + 1] (gj empty), or the entries by rising column from gp[v] on."""
+    fill = gj.shape[0] > 0
+    for q in prange(edge.shape[0] - 1):
+        col, val = np.empty(32, np.int64), np.empty(32)
+        for v in range(edge[q], edge[q + 1]):
+            n = 0
+            for s in range(ptr[v], ptr[v + 1]):
+                e, a = inc[s] >> 3, inc[s] & 7
+                for b in range(8):
+                    w = np.int64(vn[e, b])
+                    if w < 0:
+                        continue
+                    t = 0
+                    while t < n and col[t] != w:
+                        t += 1
+                    if t == n:
+                        col[n], val[n] = w, 0.0
+                        n += 1
+                    val[t] += Kb[a, b]
+            if not fill:
+                gp[v + 1] = n
+                continue
+            for t in range(1, n):
+                c, x = col[t], val[t]
+                r = t - 1
+                while r >= 0 and col[r] > c:
+                    col[r + 1], val[r + 1] = col[r], val[r]
+                    r -= 1
+                col[r + 1], val[r + 1] = c, x
+            for t in range(n):
+                gj[gp[v] + t], gx[gp[v] + t] = col[t], val[t]
+
+
+@njit(cache=True, parallel=True)
+def _stokes_pressure(ptr, inc, vn, pn, alpha, mob, gp, gj, gx, mass):
+    """The pressure's Laplacian on the edges of the fluid elements: along an edge the stabilisation alpha and the
+    mobility mob of a node that has a velocity, the mean of its two ends (rows of at most 7 entries, by rising column);
+    mass: the pressure's lumped mass."""
+    for d in prange(ptr.shape[0] - 1):
+        col, val = np.empty(8, np.int64), np.zeros(8)
+        col[0] = d
+        n = 1
+        m = 0.0
+        for s in range(ptr[d], ptr[d + 1]):
+            e, b = inc[s] >> 3, inc[s] & 7
+            m += 0.125
+            for r in range(3):
+                c = _CORNER_NB[b, r]
+                w = np.int64(pn[e, c])
+                g = 0.25 * (alpha + 0.5 * mob * ((1.0 if vn[e, b] >= 0 else 0.0) + (1.0 if vn[e, c] >= 0 else 0.0)))
+                t = 0
+                while t < n and col[t] != w:
+                    t += 1
+                if t == n:
+                    col[n], val[n] = w, 0.0
+                    n += 1
+                val[t] -= g
+                val[0] += g * (1.0 + 1e-9)
+        mass[d] = m
+        for t in range(1, n):
+            c, x = col[t], val[t]
+            r = t - 1
+            while r >= 0 and col[r] > c:
+                col[r + 1], val[r + 1] = col[r], val[r]
+                r -= 1
+            col[r + 1], val[r + 1] = c, x
+        gp[d + 1] = n
+        for t in range(n):
+            gj[7 * d + t], gx[7 * d + t] = col[t], val[t]
+
+
+class _StokesPrec:
+    """The block-diagonal preconditioner of PuMA's Stokes system (5.18.0), which PuMA solves without one:
+
+    * velocities: a V-cycle of algebraic multigrid on the mean of the viscous operator's three diagonal blocks, each
+      component on its own (Korn's inequality bounds the operator by it);
+    * pressures: the inverse of twice the lumped mass - the Schur complement of the viscous stress 2 mu eps(v) in the open
+      pore - and a V-cycle on the Laplacian of its stabilisation and of the velocities' mobility, which it is where the
+      walls hold the flow (the preconditioner of Cahouet and Chabard for a Stokes flow with friction, Int. J. Numer.
+      Methods Fluids 8 (1988) 869-895, doi:10.1002/fld.1650080802).
+
+    The number of iterations then grows little with the grid."""
+
+    def __init__(self, A):
+        from scipy import sparse
+        from . import amgsetup as AS
+        from . import femkern as FK
+        from . import mgsolve as MG
+        nv = A.nv
+        nn, np_ = nv // 3, A.shape[0] - nv
+        kb = A.K.reshape(8, 3, 8, 3)
+        Kb = np.ascontiguousarray((kb[:, 0, :, 0] + kb[:, 1, :, 1] + kb[:, 2, :, 2]) / 3.0)
+        edge = FK.chunks(nn)
+        gp = np.zeros(nn + 1, np.int64)
+        _stokes_scalar(A.vp, A.vi, A.vn, Kb, edge, gp, np.zeros(0, np.int32), np.zeros(0))
+        gp = np.cumsum(gp)
+        gj, gx = np.empty(int(gp[-1]), np.int32), np.empty(int(gp[-1]))
+        if gp[-1]:
+            _stokes_scalar(A.vp, A.vi, A.vn, Kb, edge, gp, gj, gx)
+            L = sparse.csr_matrix((gx, gj, gp), shape=(nn, nn))
+            self.mv = MG.Multigrid(AS.hierarchy(L, max_coarse=400), degree=3)
+            del L
+        del gj, gx
+        gp = np.zeros(np_ + 1, np.int64)
+        gj, gx, mass = np.empty(7 * np_, np.int32), np.empty(7 * np_), np.empty(np_)
+        _stokes_pressure(A.pp, A.pi, A.vn, A.pn, 3.0 * float(A.Pm[0, 0]), 1.0 / (8.0 * float(Kb[0, 0])), gp, gj, gx, mass)
+        keep = np.arange(7) < gp[1:, None]
+        L = sparse.csr_matrix((gx.reshape(-1, 7)[keep], gj.reshape(-1, 7)[keep], np.cumsum(gp)), shape=(np_, np_))
+        self.mp = MG.Multigrid(AS.hierarchy(L, max_coarse=400), degree=2)
+        self.im = 2.0 / np.maximum(mass, 1e-12)
+        self.nv = nv
+
+    def __call__(self, y, z):
+        nv = self.nv
+        if nv:
+            self.mv.apply(y[:nv].reshape(-1, 3), z[:nv].reshape(-1, 3))
+        self.mp.apply(y[nv:].reshape(-1, 1), z[nv:].reshape(-1, 1))
+        z[nv:] += self.im * y[nv:]
 
 
 _STOKES_CLS = None
@@ -1568,23 +1776,56 @@ def _stokes_class():
             # Permeability.solve, with PropertySolver.solve's MINRES on all cores
             self.x_full = np.zeros(4 * self.nels, dtype=float)
             self.del_matrices = False
+            prec = _StokesPrec(self.Amat)
             for d in self.direction:
                 print(f"Running {d} direction")
                 self.assemble_bvector(d)
                 b = np.ascontiguousarray(np.asarray(self.bvec.todense(), dtype=float).ravel())
                 print("Solving Ax=b using minres solver")
-                self.x, info = _minres_parallel(self.Amat.matvec_into, b, self.tolerance, self.maxiter, None, 0.0,
-                                                stop="scipy")
+                got = None
+                from . import gpu_krylov as GK
+                if GK.wanted(b.size):                         # on the GPU (5.18.0)
+                    tol = self.tolerance
+
+                    def show(it, res):
+                        sys.stdout.write(f"\rIteration: {it}, driving either residual ({res:0.3e}, {res:0.3e}) "
+                                         f"--> target = {tol:0.3e}")
+                    got = GK.minres_stokes(self.Amat, prec, b, tol, self.maxiter, show)
+                if got is not None:
+                    self.x, info = got[0], 0 if got[2] <= self.tolerance else self.maxiter
+                else:
+                    self.x, info = _minres_parallel(self.Amat.matvec_into, b, self.tolerance, self.maxiter, None, 0.0,
+                                                    stop="relres", prec=prec)
+                self.device = GK.where() if got is not None else "on the CPU" + (f" (not on the GPU: {GK.why()})"
+                                                                                 if GK.why() else "")
                 if info > 0:
                     raise Exception("Convergence to tolerance not achieved.")
                 print(" ... Done")
                 self.x_full[self.reduce] = self.x
                 self.compute_effective_coefficient(d)
+                # the flow along the force is b.x (the force of a node is 1); 2 b.x - x.A x is the same at the solution and
+                # stationary there, so that its error is the square of the field's
+                k = "xyz".index(d)
+                self.keff[k, k] = 2.0 * float(b @ self.x) - float(self.x @ self.Amat.matvec(self.x))
             self.keff = (self.keff * self.voxlength ** 2) / self.nels
             print(f'\nEffective permeability tensor: \n{self.keff}')
 
     _STOKES_CLS = StokesParallel
     return _STOKES_CLS
+
+
+def stokes_system(solid, direction):
+    """(operator, preconditioner, right-hand side) of PuMA's Stokes flow through the voxels that are 0 (the check of the
+    GPU kernels, gpu_krylov)."""
+    with _tapped():
+        s = _stokes_class()(_workspace(np.asarray(solid, np.uint16), 1.0), (1, 1), direction, 1e-6, 1000, "minres", True, True,
+                            False, True)
+        s.error_check()
+        s.create_element_matrices()
+        s.initialize()
+        s.assemble_Amatrix()
+        s.assemble_bvector(direction)
+    return s.Amat, _StokesPrec(s.Amat), np.ascontiguousarray(np.asarray(s.bvec.todense(), dtype=float).ravel())
 
 
 def _permeability_parallel(ws, direction, tol, maxiter):
