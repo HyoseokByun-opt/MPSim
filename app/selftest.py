@@ -718,6 +718,47 @@ def t_stokes_accuracy():
     return "; ".join(out)
 
 
+@check("The FEM's multigrid with particles loose in an insulator (5.18.1): spheres and polyhedra 1e6 times as conductive as the "
+       "matrix converge in few iterations to the value of a tight solve; a hierarchy that ends in one unknown leaves the null "
+       "mode of a periodic problem out", quick=True)
+def t_fem_loose():
+    from mpsim import generate as GEN
+    from mpsim.solvers import amgsetup as AS
+    from mpsim.solvers import mgsolve as MG
+    from mpsim.solvers import tetfem as TF
+    said = []
+    for shape, vf in (("sphere", 0.35), ("polyhedron", 0.30)):
+        parts = [dict(name="Cu", shape=shape, size_um={"d": 5.0}, dist={"type": "mono"}, vf=vf, orientation={"mode": "iso"},
+                      overlap=False, gap_frac=0.0)]
+        labs, info = GEN.generate(28, 0.5, parts, seed=3, log=lambda *a: None)
+        m = TF.build_mesh(28, 0.5, info, parts, [1], overlap="separate")
+        K = TF.assemble(m, [1.0, 1e6])
+        r = TF.conductivity(m, [1.0, 1e6], 2, tol=1e-6, system=K)
+        ref = TF.conductivity(m, [1.0, 1e6], 2, tol=1e-9, system=K)
+        e = abs(r["k_eff"] / ref["k_eff"] - 1)
+        expect(r["converged"] and ref["converged"] and r["iterations"] < 45 and e < 1e-5,
+               f"{shape}: {r['iterations']} iterations, converged {r['converged']}, {e:.1e} from the tight solve")
+        said.append(f"{shape}s {r['iterations']} iterations, k {r['k_eff']:.5f} ({e:.0e})")
+        # the same matrix down to a single unknown: the preconditioner stays positive
+        ml = AS.hierarchy(K[0], max_coarse=2)
+        n = [lv.A.shape[0] for lv in ml.levels]
+        M = MG.Multigrid(ml, degree=3)
+        rng = np.random.default_rng(1)
+        R = rng.normal(size=(K[0].shape[0], 4))
+        R -= R.mean(axis=0)
+        Z = np.zeros_like(R)
+        M.apply(R, Z)
+        expect(((R * Z).sum(axis=0) > 0).all() and np.abs(Z).max() < 1e6, f"{shape}: levels {n}, not positive")
+        X, its, res, ok, _ = MG.pcg(None, K[1][:, 2:3].copy(), M, tol=1e-6, maxiter=1000)
+        expect(ok[0], f"{shape}: levels {n}: not converged after {its[0]} iterations ({res[0]:.1e})")
+        said[-1] += f"; down to {n[-1]} unknown(s) {its[0]}"
+    # a null mode is rounding (either sign) beside the finest level's entries; a true mode stays
+    for v in (3e-7, -3e-7):
+        expect(MG._coarse_inverse(np.array([[v]]), 8.9e9)[0, 0] == 0.0, "the rounding of a null mode was inverted")
+    expect(abs(MG._coarse_inverse(np.diag([4.0, 1e-9]), 10.0)[0, 0] - 0.25) < 1e-15, "a true mode was lost")
+    return "; ".join(said)
+
+
 @check("The multigrid solves on the GPU (5.18.0, gpu_krylov.py): its kernels - run here on the CPU through Taichi - give the "
        "CPU's temperatures, displacements and velocities within 1e-8, and a system too large for the card stays on the CPU",
        quick=False)

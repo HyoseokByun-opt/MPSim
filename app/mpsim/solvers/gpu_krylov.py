@@ -426,7 +426,8 @@ def _pcg_on(K, M, Bm, tol, maxiter, callback, should_stop, X0):
             raise InterruptedError
         K["product_d"](*A, P, B, Q, 0)
         pq = dots(K["dot"], P, Q)
-        alpha = np.where(active & (pq > 0), rz / np.where(pq > 0, pq, 1.0), 0.0)
+        active = active & (pq > 0)                      # as mgsolve.pcg: the column ends as not converged
+        alpha = np.where(active, rz / np.where(pq > 0, pq, 1.0), 0.0)
         K["advance"](X, R, P, Q, pad(alpha))
         it += 1
         its[active] = it

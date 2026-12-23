@@ -151,6 +151,8 @@ def mori_tanaka_elastic_spheres(phi, K, Gm, alpha, matrix=0):
     Gm = np.asarray(Gm, float)
     alpha = np.asarray(alpha, float)
     Km, Gmm = K[matrix], Gm[matrix]
+    if Km <= 0.0 and Gmm <= 0.0:                 # inclusions in empty space carry nothing between them
+        return 0.0, 0.0, float(alpha[matrix])
     b = (Km + 4.0 / 3.0 * Gmm) / (K + 4.0 / 3.0 * Gmm)
     zeta = Gmm * (9.0 * Km + 8.0 * Gmm) / (6.0 * (Km + 2.0 * Gmm))
     c = (Gmm + zeta) / (Gm + zeta)

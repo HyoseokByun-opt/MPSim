@@ -6,12 +6,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.18.0-0b62c4" alt="version 5.18.0">
+  <img src="https://img.shields.io/badge/version-5.18.1-0b62c4" alt="version 5.18.1">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
   <a href="https://doi.org/10.5281/zenodo.23120194"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.23120194.svg" alt="DOI 10.5281/zenodo.23120194"></a>
-  <img src="https://img.shields.io/badge/self--test-174%20checks-2da44e" alt="174 self-test checks">
+  <img src="https://img.shields.io/badge/self--test-175%20checks-2da44e" alt="175 self-test checks">
   <a href="#documentation"><img src="https://img.shields.io/badge/user%20guide-EN%20%7C%20KO-8250df" alt="user guide in English and Korean"></a>
 </p>
 
@@ -233,6 +233,11 @@ The main capabilities are listed below.
   The permeability is also more accurate: the solve stopped too early on large grids, and the value was off by about
   1 % on 96³ voxels in 5.17.4; it now equals the converged one to 1e-8. The release was built on a laptop without an NVIDIA GPU:
   the GPU routes were run with CPU stand-ins, and no time on a GPU has been measured.
+- **Loose conductors on the FEM (5.18.1).** The conduction solve of the tetrahedral FEM could stop unconverged after 3,000
+  iterations where metal particles that touch nothing lie in a pore or a resin (a sintered paste, a porous metal). The
+  multigrid now tells strong connections from weak ones and leaves out the null mode of a periodic problem: such a
+  structure of 10.5 million tetrahedra converges in 167 iterations, and an ordinary compound in half to two thirds of the
+  iterations it took before, with the same conductivity.
 - **Large grids without paging (5.17.0).** The finite volume and FANS keep as little as they can: a face's conductance is
   read from a table by the labels of its voxels, the stiffness acts in the modes of the voxel element (250 operations a
   voxel instead of 1,150), and the preconditioner works in single precision, which steers the iterations and not the

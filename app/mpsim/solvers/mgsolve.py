@@ -192,6 +192,16 @@ def _rho_lanczos(op, dinv, steps=12):
     return float(np.linalg.eigvalsh(T).max())
 
 
+def _coarse_inverse(A, scale):
+    """The inverse of the coarsest matrix without its null modes (the constant of a periodic problem). They are zero up to
+    the rounding of the products that made the matrix, about 1e-16 of the finest level's largest entry. Up to 5.18.0 the
+    limit was 1e-10 of the coarsest matrix's own largest eigenvalue: a hierarchy that ended in a single unknown inverted
+    that rounding, and the preconditioner was no longer positive."""
+    w, V = np.linalg.eigh(0.5 * (A + A.T))
+    keep = w > 1e3 * np.finfo(float).eps * max(float(scale), float(np.abs(w).max(initial=0.0)))
+    return (V[:, keep] / w[keep]) @ V[:, keep].T
+
+
 class Multigrid:
     """A PyAMG hierarchy as a preconditioner for blocks of vectors. degree: Chebyshev steps before and after."""
 
@@ -199,11 +209,12 @@ class Multigrid:
         self.degree = int(degree)
         self.lv = []
         nlev = len(ml.levels)
+        scale = float(np.abs(ml.levels[0].A.diagonal()).max())
         for q, lev in enumerate(ml.levels):
             block = sparse.issparse(lev.A) and lev.A.format == "bsr" and lev.A.blocksize != (1, 1)
             if q == nlev - 1:
                 d = {"A": _op(lev.A), "n": lev.A.shape[0]}
-                d["pinv"] = np.linalg.pinv(lev.A.toarray(), rcond=1e-10, hermitian=True)
+                d["pinv"] = _coarse_inverse(lev.A.toarray(), scale)
             elif block:
                 # a block hierarchy (elasticity, 5.13.0): its matrices are used as PyAMG made them - the CSR copies
                 # of 5.10-5.12 doubled the finest operator while the hierarchy was copied - and the level is let go
@@ -331,7 +342,8 @@ def pcg(A, Bm, M, tol=1e-8, maxiter=3000, callback=None, should_stop=None, X0=No
             raise InterruptedError
         mm(a, Pk, Q)
         _dots(Pk, Q, pq)
-        alpha = np.where(active & (pq > 0), rz / np.where(pq > 0, pq, 1.0), 0.0)
+        active = active & (pq > 0)                      # no step along such a direction: the column ends as not converged
+        alpha = np.where(active, rz / np.where(pq > 0, pq, 1.0), 0.0)
         _axpy(X, alpha, Pk)
         _axpy(Rk, -alpha, Q)
         it += 1

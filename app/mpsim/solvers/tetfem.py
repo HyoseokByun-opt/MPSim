@@ -1195,7 +1195,7 @@ def _pcg(A, b, tol, maxiter, callback=None, should_stop=None, x0=None, cache=Non
         if key not in cache:
             from . import amgsetup as AS
             from . import mgsolve as MG
-            ml = AS.hierarchy(A, max_coarse=400)
+            ml = AS.hierarchy(A, max_coarse=1000, theta=0.01)     # 0.01: particles loose in an insulator (5.18.1)
             cache[key] = (MG.Multigrid(ml, degree=3), MG)
             del ml
         M, MG = cache[key]
