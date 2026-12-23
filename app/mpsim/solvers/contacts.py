@@ -177,7 +177,7 @@ def pairs(ginfo, Lg, gper, conductive, reach=0.5):
     gap = np.zeros(len(a))
     frac = np.zeros(len(a))
     planes, nfaces = ginfo["planes"]
-    nk = (np.zeros(n + 1, np.int64), np.zeros(1, np.int64), np.zeros(1))
+    nk = TF.no_necks(n)
     _line_gaps(a.astype(np.int64), b.astype(np.int64), np.ascontiguousarray(d), parts["codes"].astype(np.int64), cen,
                np.ascontiguousarray(parts["R"], float), np.ascontiguousarray(parts["P"], float), planes, nfaces,
                np.asarray(Lg, float), np.asarray(gper, np.bool_), nk, gap, frac)

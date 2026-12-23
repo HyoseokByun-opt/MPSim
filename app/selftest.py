@@ -2719,12 +2719,71 @@ def t_tetneck():
     expect(ms.get("n_separated", 0) == 0 and gs.get("n_separated", 0) == 0 and abs(ks / k3 - 1) < 1e-9
            and abs(kgs / kg3 - 1) < 1e-9, f"overlap separate: bonded pair separated ({ms.get('n_separated')}, "
            f"{gs.get('n_separated')}), k {ks:.5f} against {k3:.5f}, graded {kgs:.5f} against {kg3:.5f}")
-    # 0.3^2 x R = 0.09 µm is the bond width; spheres 0.2 µm apart keep their film
-    info2 = _hand_particles(ph, [[2.13, 2.13, 0.9], [2.13, 2.13, 3.0]], [np.eye(3)] * 2, [0, 0], L)
+    # 0.3^2 x R = 0.08 µm is the bond width; spheres 0.2 µm apart on both sides (the cell repeats) keep their films
+    ph = [_hand_phase("sphere", {"d": 1.8})]
+    info2 = _hand_particles(ph, [[2.13, 2.13, 1.03], [2.13, 2.13, 3.03]], [np.eye(3)] * 2, [0, 0], L)
     m2 = TF.build_mesh(24, L / 24, info2, ph, [1], neck=0.3)
     m20 = TF.build_mesh(24, L / 24, info2, ph, [1])
     expect(len(m2["tets"]) == len(m20["tets"]) and np.array_equal(m2["mat"], m20["mat"]), "spheres apart were joined")
-    return f"C33 {c0:.3f} -> {c3:.3f} GPa (graded {cg3:.3f}); k {k0:.3f} -> {k3:.3f} (graded {kg3:.3f}); spheres 0.1 µm apart unchanged"
+    return f"C33 {c0:.3f} -> {c3:.3f} GPa (graded {cg3:.3f}); k {k0:.3f} -> {k3:.3f} (graded {kg3:.3f}); spheres 0.2 µm apart unchanged"
+
+
+@check("The neck of a bonded contact is as wide as entered (5.18.2): spheres on a cubic lattice joined by necks of 0.4 "
+       "of their radius conduct what FEniCSx gives for the meshed neck (quadratic elements) within 1.5 %, and three times "
+       "finer cells at the necks change it by less than 1.5 %; a neck of 0.25 within 3 %")
+def t_neckwidth():
+    from mpsim.solvers import tetfem as TF
+    from mpsim.solvers import tetmesh as TM
+    # an eighth of the cubic cell, gmsh + FEniCSx P2, 14 cells across the neck's radius: 0.19671 and 0.30107 of the solid
+    L, d, N = 8.0, 4.0, 40
+    ph = [_hand_phase("sphere", {"d": d})]
+    at = [[(i & 1) * d + 2.13, (i >> 1 & 1) * d + 2.178, (i >> 2 & 1) * d + 2.226] for i in range(8)]
+    info = _hand_particles(ph, at, [np.eye(3)] * 8, [0] * 8, L)
+    vals = np.array([1e-6, 1.0])
+    got = []
+    for x, ref, r in ((0.4, 0.30107, 0), (0.4, 0.30107, 2), (0.25, 0.19671, 1)):
+        m = TM.build_mesh(N, L / N, info, ph, [1], neck=x, refine=r, contact=r, res=16)
+        got.append((x, r, TF.conductivity(m, vals, 2, tol=1e-8)["k_eff"], ref, m["n_bonded"]))
+    a, b, c = [q[2] / q[3] - 1 for q in got]
+    expect(all(q[4] == 12 for q in got) and abs(a) < 0.015 and abs(b) < 0.015 and abs(b - a) < 0.015 and abs(c) < 0.03,
+           "; ".join(f"neck {q[0]} refined {q[1]}: {q[2]:.5f} against {q[3]:.5f}" for q in got))
+    return "; ".join(f"neck {q[0]:g}, cells at the neck {L / N / 2 ** q[1]:g} µm: {q[2]:.4f} ({q[3]:.4f}, {100 * (q[2] / q[3] - 1):+.1f} %)"
+                     for q in got)
+
+
+@check("The necks' material comes from the particles they join (5.18.2): spheres and irregular polyhedra with necks of 0.4 "
+       "fill as much of the mesh as the particles without necks (0.5 %), on the lattice and on the graded mesh, where necks added on "
+       "top raise it; the two meshes conduct alike (3 %)")
+def t_neckcontent():
+    from mpsim import generate as GEN
+    from mpsim.solvers import tetfem as TF
+    from mpsim.solvers import tetmesh as TM
+
+    def solid(m):
+        x = m["points"][m["tets"]]
+        d = x[:, 1:] - x[:, :1]
+        d -= m["L"] * np.floor(d / m["L"] + 0.5)
+        v = np.abs(np.linalg.det(d)) / 6.0
+        return float(v[m["mat"] == 1].sum() / v.sum())
+    out = []
+    for shape, vf in (("sphere", 0.55), ("polyhedron", 0.45)):
+        L, N = 12.0, 48
+        ph = [dict(name="a", shape=shape, size_um={"d": 3.0}, dist={"type": "mono"}, vf=vf, orientation={"mode": "iso", "spread_deg": 0},
+                   overlap=False, gap_frac=0.0)]
+        _, info = GEN.generate(N, L / N, ph, seed=3, log=lambda *a: None, contacts="keep", gap_vox=0.0)
+        k = {}
+        for kind, mk in (("lattice", lambda **q: TF.build_mesh(N, L / N, info, ph, [1], **q)),
+                         ("graded", lambda **q: TM.build_mesh(N, L / N, info, ph, [1], res=12, refine=0, contact=0, **q))):
+            m = mk(neck=0.4, neck_keep=True)
+            c, a, b = m["neck_content"], solid(mk(neck=0.4)), solid(mk())       # with the necks added; without necks
+            expect(c["kept"] and abs(solid(m) / b - 1) < 0.005 and abs((a - b) / (c["content_added"] - c["content"]) - 1) < 0.25,
+                   f"{shape} {kind}: {solid(m):.4f} against {b:.4f} without necks; added {a - b:.4f} against "
+                   f"{c['content_added'] - c['content']:.4f}")
+            k[kind] = TF.conductivity(m, np.array([1.0, 1000.0]), 2, tol=1e-8)["k_eff"]
+        expect(abs(k["graded"] / k["lattice"] - 1) < 0.03, f"{shape}: k {k}")
+        out.append(f"{shape}: {100 * c['content']:.2f} vol% kept ({100 * solid(m):.2f} in the mesh, {100 * b:.2f} without necks; {100 * c['content_added']:.2f} "
+                   f"with the necks added), k {k['lattice']:.2f} / {k['graded']:.2f}")
+    return "; ".join(out)
 
 
 @check("Compression with contacts and friction (particle dynamics): two distant spheres give the plain resin's "

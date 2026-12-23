@@ -23,8 +23,8 @@ shapes instead:
 This is the conformal decomposition finite element method (Noble, Newren, Lechman 2010) on a regular background
 mesh. On the same mesh FEniCSx gives the same numbers (self-test), since both solve the same P1 Galerkin system.
 
-Bonded contacts (5.10.0): with neck > 0, the points within half a bond width of the surfaces of two particles
-belong to the particles (the neck is their material), so that the two are joined as overlapping particles are -
+Bonded contacts (5.10.0): with neck > 0, the points whose distances to the surfaces of two particles add up to no
+more than the bond width belong to the particles (the neck is their material), so that the two are joined as overlapping particles are -
 the neck of a sintered, pressed or reacted contact, of radius neck x the smaller particle's radius where the two
 touch, smaller where a gap is left, none where the gap exceeds the width (neck_pairs).
 
@@ -80,15 +80,28 @@ def _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, grow)
 
 @njit(cache=True)
 def _inside(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, nk):
-    """Whether the point belongs to particle m: inside its shape, or in one of its bonded contacts - within half
-    the pair's bond width of both surfaces (nk: for every particle its partners and those half widths)."""
-    if _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, 0.0):
+    """Whether the point belongs to particle m: inside its shape, or in one of its bonded contacts - where the
+    distances to the two surfaces add up to no more than the pair's bond width (nk: for every particle its partners
+    and those widths). (Up to 5.18.1 each distance had to stay within half the width: at the surfaces the neck then
+    ended at 0.71 of its radius, and beyond it a thin disc hung in the gap - filled by a coarse mesh, open in a fine one.)
+    nk's last entry: how far each particle's own surface has receded to give its necks their material (keep_content);
+    the necks keep their place, set by the surfaces the particles had."""
+    nptr, nidx, nwid, rec = nk
+    if _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, -rec[m]):
         return True
-    nptr, nidx, nhalf = nk
     for q in range(nptr[m], nptr[m + 1]):
-        if (_inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, nhalf[q])
-                and _inside_by(nidx[q], x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, nhalf[q])):
-            return True
+        w, b = nwid[q], nidx[q]
+        if (_inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, w)
+                and _inside_by(b, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, w)):
+            lo, hi = 0.0, w                          # the distance to m by bisection, what is left of the width for b
+            for _ in range(12):
+                g = 0.5 * (lo + hi)
+                if _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, g):
+                    hi = g
+                else:
+                    lo = g
+            if _inside_by(b, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, w - hi):
+                return True
     return False
 
 
@@ -112,9 +125,9 @@ def _crossings(idx, n, per, h, owner, codes, centers, R, P, planes, nfaces, Lg, 
     at t1 and enters the second at t2: its vertex sits half way; with t2 > t1 a film of matrix lies between
     (film[e] = 1, gedge[e] its width along the edge), else the two overlap (film[e] = 0, a direct contact)."""
     n0, n1, n2 = n[0], n[1], n[2]
-    na, nb, nc = nk                                  # a tuple does not enter a parallel loop
+    na, nb, nc, nd = nk                              # a tuple does not enter a parallel loop
     for e in prange(idx.shape[0]):
-        nk_ = (na, nb, nc)
+        nk_ = (na, nb, nc, nd)
         base = idx[e] // 7
         et = idx[e] % 7
         k = base % n2
@@ -620,12 +633,15 @@ def supported(spec, ginfo, table):
     return None
 
 
-NO_NECKS = None
+def no_necks(n):
+    """neck_pairs' structure for n particles without a bonded contact."""
+    return np.zeros(n + 1, np.int64), np.zeros(1, np.int64), np.zeros(1), np.zeros(max(n, 1))
 
 
 def neck_pairs(ginfo, neck, Lg, gper, law=None):
-    """The bonded contacts of a structure: for every particle its partners and half the pair's bond width, as
-    (pointers, partners, half widths), and the largest half width. Two particles are bonded where their surfaces
+    """The bonded contacts of a structure: for every particle its partners and the pair's bond width, as
+    (pointers, partners, widths, recession of every particle's surface: 0 here, see keep_content), and the largest
+    width. Two particles are bonded where their surfaces
     are closer than the gap two touching spheres of their sizes have a distance neck x r_s from the contact,
     neck^2 r_s (r_s + r_b) / (2 r_b) (r: half the smallest dimension of a particle, s the smaller, b the larger) -
     a neck of radius neck x r_s where the two touch, smaller where a gap is left, none beyond that width.
@@ -636,7 +652,7 @@ def neck_pairs(ginfo, neck, Lg, gper, law=None):
     parts = ginfo["particles"]
     n = len(parts["codes"])
     if neck <= 0.0 or n < 2:
-        return (np.zeros(n + 1, np.int64), np.zeros(1, np.int64), np.zeros(1)), 0.0
+        return no_necks(n), 0.0
     from scipy.spatial import cKDTree
     meta = ginfo.get("poly_meta")
     rmin = np.array([0.5 * SH.min_dim(int(c), P, meta) for c, P in zip(parts["codes"], parts["P"])], float)
@@ -667,21 +683,199 @@ def neck_pairs(ginfo, neck, Lg, gper, law=None):
             if float(np.sqrt((d * d).sum())) <= rc[i] + rc[j] + w:
                 ii += [i, j]
                 jj += [j, i]
-                hh += [0.5 * w, 0.5 * w]
+                hh += [w, w]
     if not ii:
-        return (np.zeros(n + 1, np.int64), np.zeros(1, np.int64), np.zeros(1)), 0.0
+        return no_necks(n), 0.0
     ii, jj, hh = np.array(ii, np.int64), np.array(jj, np.int64), np.array(hh, float)
     o = np.argsort(ii, kind="stable")
     nptr = np.zeros(n + 1, np.int64)
     np.add.at(nptr, ii + 1, 1)
-    return (np.cumsum(nptr), jj[o], hh[o]), float(hh.max())
+    return (np.cumsum(nptr), jj[o], hh[o], np.zeros(n)), float(hh.max())
+
+
+@njit(cache=True)
+def _neck_points(points, nbin, Lg, gper, codes, centers, R, P, planes, nfaces, ext, nk, rmax, own, depth, mate):
+    """Every point against the particles and their necks: own[v] the particle (1-based) that holds it, depth[v] how
+    far below that particle's surface it lies (rmax or more: rmax) or -1 where a neck holds it as well; outside the
+    particles, own[v] = 0 and mate[v] the two particles (1-based) of the neck that holds it (0: none)."""
+    nptr, nidx, nwid, _ = nk
+    nv = points.shape[0]
+    bs = np.empty(3)
+    for a in range(3):
+        bs[a] = Lg[a] / nbin[a]
+    cnt = np.zeros(nbin[0] * nbin[1] * nbin[2] + 1, np.int64)
+    bi = np.empty(nv, np.int64)
+    for v in range(nv):
+        i = min(max(int(points[v, 0] / bs[0]), 0), nbin[0] - 1)
+        j = min(max(int(points[v, 1] / bs[1]), 0), nbin[1] - 1)
+        k = min(max(int(points[v, 2] / bs[2]), 0), nbin[2] - 1)
+        bi[v] = (i * nbin[1] + j) * nbin[2] + k
+        cnt[bi[v] + 1] += 1
+    for c in range(1, cnt.shape[0]):
+        cnt[c] += cnt[c - 1]
+    order = np.empty(nv, np.int64)
+    fillp = cnt[:-1].copy()
+    for v in range(nv):
+        order[fillp[bi[v]]] = v
+        fillp[bi[v]] += 1
+    lo = np.empty(3, np.int64)
+    hi = np.empty(3, np.int64)
+    for m in range(codes.shape[0]):
+        for a in range(3):
+            lo[a] = int(math.floor((centers[m, a] - ext[m, a]) / bs[a]))
+            hi[a] = int(math.floor((centers[m, a] + ext[m, a]) / bs[a]))
+            if hi[a] - lo[a] + 1 > nbin[a]:
+                lo[a], hi[a] = 0, nbin[a] - 1
+        for i in range(lo[0], hi[0] + 1):
+            ii = i % nbin[0] if gper[0] else i
+            if ii < 0 or ii >= nbin[0]:
+                continue
+            for j in range(lo[1], hi[1] + 1):
+                jj = j % nbin[1] if gper[1] else j
+                if jj < 0 or jj >= nbin[1]:
+                    continue
+                for k in range(lo[2], hi[2] + 1):
+                    kk = k % nbin[2] if gper[2] else k
+                    if kk < 0 or kk >= nbin[2]:
+                        continue
+                    c = (ii * nbin[1] + jj) * nbin[2] + kk
+                    for s in range(cnt[c], cnt[c + 1]):
+                        v = order[s]
+                        if own[v] != 0:
+                            continue
+                        x, y, z = points[v, 0], points[v, 1], points[v, 2]
+                        if _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, 0.0):
+                            own[v] = m + 1
+                            mate[v, 0] = mate[v, 1] = 0
+                            for q in range(nptr[m], nptr[m + 1]):
+                                if _inside_by(nidx[q], x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, nwid[q]):
+                                    depth[v] = -1.0
+                                    break
+                            else:
+                                if _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, -rmax[m]):
+                                    depth[v] = rmax[m]
+                                else:
+                                    a0, a1 = 0.0, rmax[m]
+                                    for _ in range(16):
+                                        g = 0.5 * (a0 + a1)
+                                        if _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, -g):
+                                            a0 = g
+                                        else:
+                                            a1 = g
+                                    depth[v] = 0.5 * (a0 + a1)
+                        elif mate[v, 0] == 0:
+                            for q in range(nptr[m], nptr[m + 1]):
+                                w, b = nwid[q], nidx[q]
+                                if (_inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, w)
+                                        and _inside_by(b, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, w)):
+                                    a0, a1 = 0.0, w
+                                    for _ in range(12):
+                                        g = 0.5 * (a0 + a1)
+                                        if _inside_by(m, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, g):
+                                            a1 = g
+                                        else:
+                                            a0 = g
+                                    if _inside_by(b, x, y, z, codes, centers, R, P, planes, nfaces, Lg, gper, w - a1):
+                                        mate[v, 0], mate[v, 1] = m + 1, b + 1
+                                        break
+
+
+def keep_content(ginfo, nk, grow, Lg, gper, keep=True, n=None):
+    """The content of the structure with its bonded contacts, and (keep) the recession of every particle's surface
+    that gives the necks their material: a neck outside the particles is paid half by each of its two, from its
+    surface away from the necks, so that the particles and necks together hold what the particles held (5.18.2; the
+    necks were added on top before). By counting points of a low-discrepancy sequence, for every shape.
+    Returns (nk with the recessions, {"content", "content_added", "recession_rel", "kept"}): the content of the
+    particles, that with the necks added on top, the mean recession / half the smallest dimension (by volume)."""
+    parts = ginfo["particles"]
+    npart = len(parts["codes"])
+    n = int(n or min(max(2000 * npart, 1_000_000), 8_000_000))
+    g = 1.2207440846057596                              # the plastic number: Kronecker's sequence in three dimensions
+    q = np.arange(1, n + 1, dtype=float)
+    pts = np.stack([np.mod(0.5 + q / g ** (a + 1), 1.0) * float(Lg[a]) for a in range(3)], axis=1)
+    codes = parts["codes"].astype(np.int64)
+    centers, R, P = (np.ascontiguousarray(parts[k], float) for k in ("centers", "R", "P"))
+    planes, nfaces = ginfo["planes"]
+    meta = ginfo.get("poly_meta")
+    rmin = np.array([0.5 * SH.min_dim(int(c), p, meta) for c, p in zip(codes, P)], float)
+    ext = np.array([np.abs(R[m]).T @ np.array(SH.local_half_extents(codes[m], P[m], planes, nfaces)) for m in range(npart)])
+    ext = ext + grow
+    nb = max(1, int(round((n / 12.0) ** (1.0 / 3.0))))
+    nbin = np.maximum(1, np.round(nb * np.asarray(Lg) / np.max(Lg)).astype(np.int64))
+    own, depth, mate = np.zeros(n, np.int64), np.zeros(n), np.zeros((n, 2), np.int64)
+    _neck_points(pts, nbin, np.asarray(Lg, float), np.asarray(gper), codes, centers, R, P, planes, nfaces, ext, nk, 0.6 * rmin, own,
+                 depth, mate)
+    held = own > 0
+    neck_ = ~held & (mate[:, 0] > 0)
+    out = {"content": float(held.mean()), "content_added": float((held | neck_).mean()), "recession_rel": 0.0, "kept": True}
+    rec = np.zeros(npart)
+    if keep and neck_.any():
+        owe = 0.5 * (np.bincount(mate[neck_, 0] - 1, minlength=npart) + np.bincount(mate[neck_, 1] - 1, minlength=npart))
+        free = np.flatnonzero(held & (depth >= 0.0))
+        order = free[np.lexsort((depth[free], own[free]))]
+        first = np.searchsorted(own[order], np.arange(1, npart + 2))
+        for m in np.flatnonzero(owe > 0):
+            d = depth[order[first[m]:first[m + 1]]]
+            k = owe[m]
+            if len(d) == 0 or k >= len(d) or d[int(k)] >= 0.6 * rmin[m]:
+                rec[m] = 0.6 * rmin[m]                               # necks as large as the particle itself
+            else:
+                i = int(k)
+                a = d[i - 1] if i > 0 else 0.0
+                rec[m] = a + (k - i) * (d[i] - a)
+        v = np.bincount(own[held] - 1, minlength=npart).astype(float)
+        out["recession_rel"] = float((v * rec / rmin).sum() / v.sum())
+        lost = held & (depth >= 0.0) & (depth < rec[np.maximum(own - 1, 0)])
+        out["content_kept"] = float((held | neck_).mean() - lost.mean())
+        out["kept"] = bool(out["content_kept"] <= 1.003 * out["content"])
+    return (nk[0], nk[1], nk[2], rec), out
+
+
+def neck_cells(ginfo, nk, cell):
+    """The cells of the mesh across a neck's radius, median over the bonded pairs (cell: the edge of the cells at every
+    particle's contacts). Measured on necked spheres and pastes: 2 or more give the conductivity within 3 %, 0.75 a fifth
+    too much."""
+    parts, meta = ginfo["particles"], ginfo.get("poly_meta")
+    r = np.array([0.5 * SH.min_dim(int(c), p, meta) for c, p in zip(parts["codes"], parts["P"])], float)
+    a = np.repeat(np.arange(len(r)), np.diff(nk[0]))
+    b = nk[1][:len(a)]
+    if not len(a):
+        return None
+    x = np.sqrt(2.0 * nk[2][:len(a)] * r[a] * r[b] / (r[a] + r[b]))
+    return float(np.median(x / np.minimum(np.broadcast_to(cell, r.shape)[a], np.broadcast_to(cell, r.shape)[b])))
+
+
+def neck_text(c, keep):
+    """The log's words on the content with its bonded contacts (keep_content)."""
+    a, b = 100 * c["content"], 100 * c["content_added"]
+    n = c.get("neck_cells")
+    fine = "" if n is None else (f"; {n:.1f} cells across a neck's radius" + ("" if n >= 2 else
+                                 " - fewer than 2: refine the mesh (more cells across a particle, or a finer voxel)"))
+    if not keep:
+        return f"; the necks are added to the particles: {a:.2f} -> {b:.2f} vol%" + fine
+    return (f"; the necks' material ({b - a:.2f} vol%) comes from their particles, whose surfaces recede by "
+            f"{100 * c['recession_rel']:.2f} % of their radius on average: {a:.2f} -> {100 * c.get('content_kept', c['content']):.2f} vol%"
+            + ("" if c["kept"] else " (some necks are as large as their particles: not all of it could be taken)") + fine)
+
+
+@njit(cache=True, parallel=True)
+def _recede(owner, h, codes, centers, R, P, planes, nfaces, Lg, gper, rec):
+    """The lattice nodes that a receded surface leaves outside its particle go to the matrix (owner 0)."""
+    n0, n1, n2 = owner.shape
+    for i in prange(n0):
+        for j in range(n1):
+            for k in range(n2):
+                o = owner[i, j, k]
+                if o > 0 and rec[o - 1] > 0.0 and not _inside_by(o - 1, i * h, j * h, k * h, codes, centers, R, P, planes,
+                                                                nfaces, Lg, gper, -rec[o - 1]):
+                    owner[i, j, k] = 0
 
 
 @njit(cache=True)
 def _neck_owners(owner, h, per, codes, centers, R, P, planes, nfaces, Lg, gper, nk, grow):
     """The lattice nodes in a bonded contact, given to the particle of lower number of the pair (owner: 3D, the
     particle number + 1 at every node, 0 in the matrix). Returns the nodes changed."""
-    nptr, nidx, nhalf = nk
+    nptr = nk[0]
     n0, n1, n2 = owner.shape
     changed = 0
     for m in range(codes.shape[0]):
@@ -737,9 +931,9 @@ def _line_depths(pa, pb, dvec, codes, centers, R, P, planes, nfaces, Lg, gper, n
     nearest image): where the line leaves a less where it enters b, by bisection on the exact shapes (the same point
     test as the mesh). 0 where the line does not pass through the overlap."""
     out = np.zeros(len(pa))
-    na, nb, nc = nk
+    na, nb, nc, nd = nk
     for q in prange(len(pa)):
-        nk_ = (na, nb, nc)
+        nk_ = (na, nb, nc, nd)
         a, b = pa[q], pb[q]
         ax, ay, az = centers[a, 0], centers[a, 1], centers[a, 2]
         bx, by, bz = ax + dvec[q, 0], ay + dvec[q, 1], az + dvec[q, 2]
@@ -762,9 +956,9 @@ def _sep_gaps(pa, pb, xa, ev, shift, codes, centers, R, P, planes, nfaces, Lg, g
     edge that does not reach the moved particle within `reach` edge lengths gets that far."""
     out = np.zeros(len(pa))
     nst = 48
-    na, nb, nc = nk
+    na, nb, nc, nd = nk
     for q in prange(len(pa)):
-        nk_ = (na, nb, nc)
+        nk_ = (na, nb, nc, nd)
         a, b = pa[q], pb[q]
         ax, ay, az = xa[q, 0], xa[q, 1], xa[q, 2]
         dx, dy, dz = ev[q, 0], ev[q, 1], ev[q, 2]
@@ -798,7 +992,7 @@ def _sep_gaps(pa, pb, xa, ev, shift, codes, centers, R, P, planes, nfaces, Lg, g
 
 def _bonded_keys(nk, n_p):
     """The pair keys (lo * (n_p + 1) + hi) of the bonded contacts of neck_pairs - joined on purpose, never separated."""
-    nptr, nidx, _ = nk
+    nptr, nidx = nk[0], nk[1]
     if nptr is None or len(nptr) < 2 or int(nptr[-1]) == 0:
         return np.zeros(0, np.int64)
     a = np.repeat(np.arange(len(nptr) - 1, dtype=np.int64), np.diff(np.asarray(nptr, np.int64)))
@@ -860,11 +1054,11 @@ def _separate_overlaps(oa, ob, de, gedge, film, centers, Lg, gper, cos_min=0.2, 
         first = np.zeros(len(uk), np.int64)
         first[inv[::-1]] = np.arange(len(inv))[::-1]
         n_p = int(centers.shape[0])
-        no_necks = (np.zeros(n_p + 1, np.int64), np.zeros(1, np.int64), np.zeros(1))
+        none = no_necks(n_p)
         dl = _line_depths(a[first].astype(np.int64), b[first].astype(np.int64), np.ascontiguousarray(dvec[first]),
                           np.asarray(codes, np.int64), np.ascontiguousarray(centers, float), np.ascontiguousarray(R, float),
                           np.ascontiguousarray(P, float), planes, nfaces, np.asarray(Lg, float), np.asarray(gper),
-                          no_necks)
+                          none)
         dp = np.maximum(dp, dl)
     sel = dp[inv] > 0.0
     e = pp[sel]
@@ -885,7 +1079,7 @@ def _separate_overlaps(oa, ob, de, gedge, film, centers, Lg, gper, cos_min=0.2, 
                              np.ascontiguousarray(ev[e], float), np.ascontiguousarray(sh), np.asarray(codes, np.int64),
                              np.ascontiguousarray(centers, float), np.ascontiguousarray(R, float),
                              np.ascontiguousarray(P, float), planes, nfaces, np.asarray(Lg, float), np.asarray(gper),
-                             no_necks, 3.0)
+                             none, 3.0)
     else:
         gedge[e] = gedge[e] + dp[inv][sel] / cos[sel]
     film[e] = 1
@@ -962,7 +1156,7 @@ def _springs(nn, ne, used, new, film_e, wside, wn, aside, cpt, points, lut, oa, 
 
 
 def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, delta=DELTA, log=None, neck=0.0,
-               neck_law=None, overlap="merged", split_phases=None, t0_um=None):
+               neck_law=None, overlap="merged", split_phases=None, t0_um=None, neck_keep=False):
     """The body-fitted mesh of a generated structure on the lattice of its voxel corners.
 
     N, h, nz: the voxel grid (nz: a film's voxels in z). mat_of_phase[i]: the material label of generator phase
@@ -987,8 +1181,14 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     Lg = np.array([N * h, N * h, nzv * h], float)
     nk, grow = neck_pairs(ginfo, float(neck), Lg, gper, neck_law)
     n_neck_nodes = 0
+    content = None
     if grow > 0.0:
         owner = np.ascontiguousarray(owner)
+        nk, content = keep_content(ginfo, nk, grow, Lg, gper, keep=neck_keep)
+        content["neck_cells"] = neck_cells(ginfo, nk, float(h))
+        if neck_keep:
+            _recede(owner, float(h), parts["codes"].astype(np.int64), np.ascontiguousarray(parts["centers"], float),
+                    np.ascontiguousarray(parts["R"], float), np.ascontiguousarray(parts["P"], float), planes, nfaces, Lg, gper, nk[3])
         n_neck_nodes = _neck_owners(owner, float(h), per, parts["codes"].astype(np.int64),
                                     np.ascontiguousarray(parts["centers"], float), np.ascontiguousarray(parts["R"], float),
                                     np.ascontiguousarray(parts["P"], float), planes, nfaces, Lg, gper, nk, grow)
@@ -1064,6 +1264,7 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
             "springs": springs, "spring_w": sw, "spring_n": sn, "n_clamped": clamped, "seconds": time.time() - t0,
             "spring_a": sa, "spring_lab": slab, "iface": iface, "iface_a": ia, "iface_lab": ilab, "t0_um": gmin,
             "neck": float(neck), "n_bonded": int(len(nk[1]) // 2) if grow > 0.0 else 0, "n_neck_nodes": int(n_neck_nodes),
+            "neck_content": content,
             "overlap": overlap, "n_separated": int(n_sep), "n_iface_edges": int(n_if),
             "film_gap_um": (float(np.median(gedge[fe])) if len(fe) else 0.0)}
     if log:
@@ -1072,6 +1273,7 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
             f"median {mesh['film_gap_um']:.3g} µm - carried as interface elements"
             + (f"; bonded contacts with a neck of {neck:g} x the particle radius: {mesh['n_bonded']:,} pairs of "
                f"particles are close enough to be joined" if neck > 0 else "")
+            + (neck_text(content, neck_keep) if content else "")
             + (f"; {n_sep:,} overlapping pairs met as touching ones (their films widened by the overlap)" if n_sep else "")
             + (f"; {len(iface):,} interface elements carry the particle-matrix resistance" if len(iface) else "")
             + (f"; thinnest film {1000 * gmin:.3g} nm" if t0_um is not None else "")

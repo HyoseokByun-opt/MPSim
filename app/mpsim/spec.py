@@ -1050,6 +1050,9 @@ def normalize(form):
         # the neck by the pair's size (sintering, 5.10.3): tet_neck at the radius tet_neck_ref_um of the smaller
         # particle, neck x (r / r_ref)^-tet_neck_exp elsewhere (2/3 grain-boundary, 4/7 surface diffusion); 0 = off
         "tet_neck_ref_um": float(_num(opts.get("tet_neck_ref_um", 0), "radius at which the neck is tet_neck (um)", 0, 1e4)),
+        # where the necks' material comes from (5.18.2): "keep" - their particles, so that the content stays as entered
+        # (a sintered part held by its walls, a compound); "add" - on top of them (a powder free to shrink)
+        "tet_neck_volume": "add" if opts.get("tet_neck_volume") == "add" else "keep",
         "tet_neck_exp": float(_num(opts.get("tet_neck_exp", 2.0 / 3.0), "exponent of the neck's size law", 0, 2)),
         # overlapping particles on the tetrahedral mesh: "separate" (default, 5.12.0) met as touching particles -
         # their films widened by the overlap depth, so an overlap is geometry only and the contact conducts and holds

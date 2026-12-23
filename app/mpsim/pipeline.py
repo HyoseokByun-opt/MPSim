@@ -3762,7 +3762,7 @@ def _tet_build(geo, spec, h_um, log, split=None):
             geo["t0_note"] = why
             log(f"    thinnest resin film between particles: {why}")
         kw = dict(nz=geo.get("nz"), log=log, neck=float(o.get("tet_neck", 0.0)), neck_law=law,
-                  overlap=o.get("tet_overlap", "separate"), split_phases=set(split or ()), t0_um=t0_um)
+                  neck_keep=o.get("tet_neck_volume", "keep") != "add", overlap=o.get("tet_overlap", "separate"), split_phases=set(split or ()), t0_um=t0_um)
         res = tet_res(spec)
         mode, ref = o.get("tet_mesh", "auto"), o.get("tet_refine", "auto")
         if mode == "auto":
@@ -3815,6 +3815,8 @@ def _tet_info(m):
     out["n_vertices"] = int(len(m["points"]))
     out["neck"] = float(m.get("neck", 0.0))
     out["n_bonded"] = int(m.get("n_bonded", 0))
+    if m.get("neck_content"):
+        out["neck_content"] = dict(m["neck_content"])
     out["overlap"] = m.get("overlap", "merged")
     out["n_separated"] = int(m.get("n_separated", 0))
     out["n_iface"] = int(len(m.get("iface") if m.get("iface") is not None else []))

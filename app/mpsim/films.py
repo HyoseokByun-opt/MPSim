@@ -297,10 +297,9 @@ def line_depths(ginfo, a, b, L, zper):
         if per[ax]:
             dvec[:, ax] -= L[ax] * np.floor(dvec[:, ax] / L[ax] + 0.5)
     planes, nfaces = ginfo["planes"]
-    no_necks = (np.zeros(n + 1, np.int64), np.zeros(1, np.int64), np.zeros(1))
     return TF._line_depths(a, b, np.ascontiguousarray(dvec), np.asarray(parts["codes"], np.int64), C,
                            np.ascontiguousarray(parts["R"], float), np.ascontiguousarray(parts["P"], float), planes,
-                           nfaces, np.asarray(L, float), per, no_necks)
+                           nfaces, np.asarray(L, float), per, TF.no_necks(n))
 
 
 def film_mask(owner, ginfo, h, t0_um, solid, no_film_pairs=None, merged_pairs=None, merged_phase=None, zper=True):

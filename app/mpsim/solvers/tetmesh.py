@@ -475,9 +475,9 @@ def _owners(points, nbin, Lg, gper, codes, centers, R, P, planes, nfaces, ext, o
 def _cross(ea, eb, points, per, L, owner, codes, centers, R, P, planes, nfaces, Lg, gper, delta, pts, tcut, gedge,
            film, nk):
     """tetfem._crossings for edges given by their end nodes (ea -> eb)."""
-    na, nb, nc = nk
+    na, nb, nc, nd = nk
     for e in prange(ea.shape[0]):
-        nk_ = (na, nb, nc)
+        nk_ = (na, nb, nc, nd)
         ax, ay, az = points[ea[e], 0], points[ea[e], 1], points[ea[e], 2]
         dx, dy, dz = points[eb[e], 0] - ax, points[eb[e], 1] - ay, points[eb[e], 2] - az
         if per[0]:
@@ -780,7 +780,7 @@ def count_cells(N, h, ginfo, nz=None, res=4.0, refine=None, contact=1, coarsest=
 
 def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, delta=TF.DELTA, log=None, res=4.0,
                refine=None, contact=1, coarsest=None, neck=0.0, neck_law=None, overlap="merged", split_phases=None,
-               t0_um=None):
+               t0_um=None, neck_keep=False):
     """The graded body-fitted mesh of a generated structure. Arguments as tetfem.build_mesh, and: res, cells
     across the smallest dimension of a particle at its surface; refine, the halvings of the voxel for the finest
     cell (default: as many as the finest particle needs, three at most); contact, the further levels where two
@@ -805,7 +805,11 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     ext = np.zeros((len(codes), 3))
     _extents(codes, R, P, planes, nfaces, ext)
     nk, grow = TF.neck_pairs(ginfo, float(neck), Lg, gper, neck_law)
-    ext += grow                                       # a neck reaches half its width beyond the particle
+    content = None
+    if grow > 0.0:
+        nk, content = TF.keep_content(ginfo, nk, grow, Lg, gper, keep=neck_keep)
+        content["neck_cells"] = TF.neck_cells(ginfo, nk, s0 * 2.0 ** np.maximum(lev - int(contact), 0))
+    ext += grow                                       # a neck reaches at most its width beyond the particle
     S = (1 << lmax) * s0
     nroot = (nf >> lmax).astype(np.int64)
     ptr = np.zeros(int(nroot.prod()) + 1, np.int64)
@@ -890,6 +894,7 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
             "spring_a": sa, "spring_lab": slab, "iface": iface, "iface_a": ia, "iface_lab": ilab, "t0_um": gmin,
             "overlap": overlap, "n_separated": int(n_sep), "n_iface_edges": int(n_if),
             "neck": float(neck), "n_bonded": int(len(nk[1]) // 2) if grow > 0.0 else 0,
+            "neck_content": content,
             "coarsest_um": float(S), "levels": levels.tolist(), "refine": int(refine), "n_leaves": int(len(leaves)),
             "film_gap_um": (float(np.median(gedge[fe])) if len(fe) else 0.0)}
     if log:
@@ -897,6 +902,7 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
             f"{s0:.3g} µm (at the finest particles) to {S:.3g} µm, {len(leaves):,} of them "
             f"(a uniform mesh of the finest cell: {int(nf.prod()):,}); {len(fe):,} film edges"
             + (f", bonded contacts (neck {neck:g}) between {mesh['n_bonded']:,} pairs" if neck > 0 else "")
+            + (TF.neck_text(content, neck_keep) if content else "")
             + (f"; {n_sep:,} overlapping pairs met as touching ones" if n_sep else "")
             + (f"; {len(iface):,} interface elements carry the particle-matrix resistance" if len(iface) else "")
             + (f"; thinnest film {1000 * gmin:.3g} nm" if t0_um is not None else "")

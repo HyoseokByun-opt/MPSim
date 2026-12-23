@@ -56,6 +56,10 @@ def main():
     docs, odocs = os.path.join(ROOT, "docs"), os.path.join(OUT, "docs")
     os.makedirs(os.path.join(odocs, "guide", "figures"))
     n += copytree(os.path.join(docs, "images"), os.path.join(odocs, "images"))
+    for f in sorted(os.listdir(docs)):                   # features, examples, verification
+        if f.endswith(".md"):
+            shutil.copy2(os.path.join(docs, f), os.path.join(odocs, f))
+            n += 1
     # the AI edition's own images go with it (tools/make_aimpsim.py), not with the standard edition
     for f in os.listdir(os.path.join(odocs, "images")):
         if f.startswith("aimpsim_"):
