@@ -122,6 +122,16 @@ doi:10.1063/1.365209) for the conduction and Mori-Tanaka for the elasticity; the
 pure resin, with the two particles' interfacial resistances on their faces as on the FEM. The input curve by volume is
 drawn weighted by volume, so the few large particles of a wide distribution are sampled as well as its body.
 
+### Sintering (5.19.0)
+
+A paste of apart spheres is dried until its particles touch, and every contact then grows a neck over a temperature
+profile, by surface, grain-boundary and lattice diffusion, while the particles approach each other and the body shrinks
+freely, along z only (a film on a substrate) or not at all. The growth law of a neck follows a front-tracking solution of
+two sintering spheres within 2 % rms. Every analysis then solves the necked structure; the finite elements cut each neck
+at its own radius. The drying and the sintering are kept step by step in 3D, coloured by the size of the necks. Copper
+carries published diffusion constants, two silver inks constants fitted to a measured resistivity; the rate of any other
+powder is fitted with one factor. Spheres only; no grain growth.
+
 ### Compression while the resin flows
 
 The periodic RVE is shortened along z with its sides free or held, step by
@@ -357,6 +367,12 @@ curves, capillary underfill filling time and filler settling complete the analys
 Effective moisture diffusivity (solved on the water activity), saturated uptake, the uptake curve of a
 part and hygroscopic swelling.
 
+### Curing (5.19.0)
+
+Conversion, exotherm through the part, glass transition, gel and vitrification of the resin over the oven's temperature
+(Kamal–Sourour with diffusion control, DiBenedetto), its chemical and thermal strain, and the strain of the filled
+compound from elastic solves of its microstructure.
+
 ### Electromagnetic shielding
 
 Frequency-resolved complex homogenisation coupled with a transmission-line model, and a
@@ -441,6 +457,8 @@ one filler of a blend; fields on the RVE faces and on sections, arrows, animated
 | | Mechanical test (tension or compression) | Effective stiffness + one solve at the test load with the elasticity's method | Force-displacement line, apparent modulus, Poisson's ratio or lateral stress, von Mises and axial stress and strain fields, load at the matrix strength |
 | Multiphysics | Thermal stress and warpage (thin film) | Film FV heat flow → FANS voxel FE with a thermal eigenstrain per voxel → laminate theory | Temperature field, curvature and warpage, in-plane stress through the film, largest principal and peeling stress per region, substrate stress |
 | | Joule heating (thin film) | Film FV potential and heat solved in turn with σ(T) | Voltage, peak and face temperatures per step, runaway estimate, current-density and Joule-heat fields |
+| Process | Curing | Kamal–Sourour with diffusion control and heat conduction through the part; DiBenedetto; elastic solves of the RVE | Conversion, exotherm, Tg, gel and vitrification, strain of the resin and of the compound |
+| | Sintering (particle arrangement) | Particle model with a neck radius and an approach per contact | Neck radius, density, shrinkage, contacts and resistivity over time; the necked structure for every analysis |
 | | Cure during the compression | Kamal–Sourour + Castro–Macosko in the 3D compression | Conversion, viscosity, stress and temperature against time, gel stop |
 | Rheology | Viscosity and flowability | FANS creeping flow; particle dynamics (lubrication DEM); Krieger–Dougherty with Farr–Groot φm | Relative viscosity, flow curve, φm, underfill filling time, settling, local shear-rate field |
 | Reliability | Moisture uptake and swelling | Periodic FV on the water activity; swelling eigenstrain with the elasticity's method | D_eff tensor, saturated uptake, uptake curve, swelling strain and CME |

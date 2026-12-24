@@ -21,11 +21,13 @@
     const MV = window.MPSViewer || {};
     if (!window.vtk || !host || !steps || !steps.length || !MV.crispMix) return null;
     const fill = !!opts.fill, F = steps.length, built = meta.built || 0;
+    // a sintering (visual.add_sinter_anim): the second colour is the size of every neck, not a stress
+    const SINT = P.kind === "sintering";
     // every step on the solver's own voxels: nx x ny x nz of the voxel size
     // the analyses use (the box the step's grid holds, which the solves of
     // the last step ran on; the press's continuous box differs from it by
     // less than a voxel)
-    const h0 = meta.spacing_um || Math.min(...steps[0].L_um.map((v, a) => v / steps[0].dims[a]));
+    const h0 = P.step_h_um || meta.spacing_um || Math.min(...steps[0].L_um.map((v, a) => v / steps[0].dims[a]));
     const boxOf = (s) => s.dims.map((n) => n * h0);
     // the camera holds every step: the box shortens in z and widens across
     const U = [0, 1, 2].map((a) => Math.max(...steps.map((s) => s.dims[a] * h0)));
@@ -42,12 +44,12 @@
         <button class="btn sm" data-p3="prev" title="The step before">&#9664;</button>
         <button class="btn sm" data-p3="play" style="min-width:58px">Play</button>
         <button class="btn sm" data-p3="next" title="The next step">&#9654;</button>
-        <input type="range" data-p3="step" min="0" max="${F - 1}" value="${F - 1}" style="flex:1;min-width:140px" title="Step of the compression">
+        <input type="range" data-p3="step" min="0" max="${F - 1}" value="${F - 1}" style="flex:1;min-width:140px" title="Step of the ${SINT ? "drying and sintering" : "compression"}">
         <select data-p3="speed" class="sm" style="width:auto" title="Playing speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
       </div>
       <div class="row gap" style="align-items:center;margin-top:4px;flex-wrap:wrap">
-        <select data-p3="show" class="sm" style="width:auto" title="What of the box is drawn"><option value="box">Whole box</option><option value="cut">Box cut at the middle (y)</option><option value="particles">Particles and pores only</option></select>
-        <select data-p3="colour" class="sm" style="width:auto"><option value="mat">Colour: materials</option><option value="vm">Colour: von Mises stress in the resins</option></select>
+        <select data-p3="show" class="sm" style="width:auto" title="What of the box is drawn"><option value="box">Whole box</option><option value="cut">Box cut at the middle (y)</option>${SINT ? "" : `<option value="particles">Particles and pores only</option>`}</select>
+        <select data-p3="colour" class="sm" style="width:auto"><option value="mat">Colour: materials</option><option value="vm">Colour: ${SINT ? "size of the necks" : "von Mises stress in the resins"}</option></select>
         <select data-p3="scale" class="sm" style="width:auto" title="The colour range of the stress"><option value="step">Range: each step its own</option><option value="all">Range: the largest of all steps</option></select>
         <button class="btn sm" data-p3="iso" title="Back to the iso view">Iso view</button>
         <button class="btn sm" data-p3="gif" title="Every step as an animated GIF (the view as it is turned now)">Save GIF</button>
@@ -188,6 +190,8 @@
     function legendHTML(vmax) {
       if (st.colour === "vm") {
         const stops = Array.from({ length: 13 }, (_, i) => `rgb(${jet(i / 12).map((c) => Math.round(255 * c))}) ${(100 * i) / 12}%`).join(",");
+        if (SINT) return `<b>Neck radius / particle radius</b><div style="display:flex;align-items:center;gap:6px;margin-top:4px"><span>0</span><div style="width:120px;height:10px;border:1px solid #afb8c1;background:linear-gradient(to right,${stops})"></div><span>1</span></div>
+          <div style="color:#57606a;margin-top:3px">the necks; the particles grey</div>${START}`;
         return `<b>von Mises stress in the resins (Pa)</b><div style="display:flex;align-items:center;gap:6px;margin-top:4px"><span>0</span><div style="width:120px;height:10px;border:1px solid #afb8c1;background:linear-gradient(to right,${stops})"></div><span>${fmt(vmax)}</span></div>
           <div style="color:#57606a;margin-top:3px">${st.scale === "all" ? "one range for every step" : "the range of this step"}; spheres and pores grey</div>${START}`;
       }
@@ -199,11 +203,13 @@
     function readout(k) {
       const s = steps[k];
       let t = `Step ${k + 1}/${F}`;
+      if (SINT) t += s.stage === "drying" ? " · the liquid leaves" : " · sintering";
       if (s.compression !== null && s.compression !== undefined) t += ` · compression ${(100 * s.compression).toFixed(1)} %`;
       t += `<br>box ${boxOf(s).map((v) => v.toPrecision(3)).join(" × ")} µm (${s.dims.join(" × ")} voxels)`;
       if (s.sigma_zz_Pa !== null && s.sigma_zz_Pa !== undefined) t += ` · σzz ${fmt(s.sigma_zz_Pa)} Pa`;
-      if (s.time_s !== undefined) {
-        t += `<br>t ${fmt(s.time_s)} s · ${s.T_C.toFixed(1)} °C`;
+      if (SINT) t += `<br>solids ${(100 * s.density).toFixed(1)} vol%` + (s.neck ? ` · neck ${s.neck.toFixed(3)} of the particle radius` : "");
+      if (s.time_s !== undefined && s.time_s !== null) {
+        t += SINT ? `<br>${fmt(s.time_s / 60)} min · ${s.T_C.toFixed(1)} °C` : `<br>t ${fmt(s.time_s)} s · ${s.T_C.toFixed(1)} °C`;
         const al = Object.entries(s.alpha || {});
         if (al.length) t += " · conversion " + al.map(([n, a]) => `${n.split(" (")[0]} ${a.toFixed(3)}`).join(", ");
       }
@@ -270,7 +276,7 @@
     slider.addEventListener("input", () => { setPlaying(false); show(+slider.value); });
     q("speed").addEventListener("change", (e) => { st.speed = e.target.value; });
     q("show").addEventListener("change", (e) => { st.show = e.target.value; show(st.k); });
-    q("colour").addEventListener("change", (e) => { st.colour = e.target.value; q("scale").style.display = st.colour === "vm" ? "" : "none"; show(st.k); });
+    q("colour").addEventListener("change", (e) => { st.colour = e.target.value; q("scale").style.display = st.colour === "vm" && !SINT ? "" : "none"; show(st.k); });
     q("scale").addEventListener("change", (e) => { st.scale = e.target.value; show(st.k); });
     q("scale").style.display = "none";
     q("iso").addEventListener("click", iso);
@@ -282,15 +288,17 @@
       try {
         await window.GifRec.record({
           count: F, delay: Math.max(80, DELAY[st.speed]), maxWidth: 900,
-          filename: `${(opts.name || "compression").replace(/[^\w.-]+/g, "_")}_compression.gif`,
+          filename: `${(opts.name || (SINT ? "sintering" : "compression")).replace(/[^\w.-]+/g, "_")}_${SINT ? "sintering" : "compression"}.gif`,
           frame: async (k) => { await show(k); const imgs = await rw.captureImages(); return imgs[0]; },
           overlay: (g, w, h, k) => {
             const s = steps[k];
             g.font = "13px system-ui, sans-serif"; g.fillStyle = "#1f2328"; g.textAlign = "left";
-            g.fillText(`Compression · step ${k + 1}/${F}` + (s.compression !== null ? ` · ${(100 * s.compression).toFixed(1)} %` : "")
+            if (SINT) g.fillText(`${s.stage === "drying" ? "Drying" : "Sintering"} · solids ${(100 * s.density).toFixed(1)} vol%`
+              + (s.time_s !== null ? ` · ${fmt(s.time_s / 60)} min · ${s.T_C.toFixed(0)} °C · neck ${s.neck.toFixed(2)}` : ""), 12, h - 12);
+            else g.fillText(`Compression · step ${k + 1}/${F}` + (s.compression !== null ? ` · ${(100 * s.compression).toFixed(1)} %` : "")
               + (s.sigma_zz_Pa !== null ? ` · σzz ${fmt(s.sigma_zz_Pa)} Pa` : ""), 12, h - 12);
             if (st.colour === "vm") {
-              window.GifRec.colourBar(g, w - 90, 46, Math.round(h * 0.38), "von Mises (Pa)", 0, (st.scale === "all" ? P.vm_max3d : s.vm_max) || 1, jet, fmt);
+              window.GifRec.colourBar(g, w - 90, 46, Math.round(h * 0.38), SINT ? "neck / radius" : "von Mises (Pa)", 0, (st.scale === "all" ? P.vm_max3d : s.vm_max) || 1, jet, fmt);
             } else {
               (P.legend || []).forEach((l, j) => {
                 g.fillStyle = l.color; g.fillRect(w - 170, 22 + 18 * j, 11, 11);

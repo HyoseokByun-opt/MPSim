@@ -7187,6 +7187,166 @@ def t_particle_list():
         shutil.rmtree(root, ignore_errors=True)
     return "voxel for voxel: " + ", ".join(out) + "; a plain table of spheres with phases; box and grid of a list; no box refused"
 
+
+
+@check("Sintering, the law of one neck (5.19.0): copper spheres at 800 °C with published diffusion constants, nothing fitted, against "
+       "Kuczynski's seven necks of 1949 (3.6-13.6 µm, within 20 %); one sphere joined to its own images gives the pair's neck", quick=True)
+def t_sinterlaw():
+    from mpsim import materials as M
+    from mpsim.solvers import sinter as SI
+    cu = M.library_by_id()["cu"]["props"]
+    # hours, sphere radius, neck radius (µm): Kuczynski, Trans. AIME 185 (1949) 169, table reprinted by Mori et al. 1986. A sphere on
+    # a plate: the equivalent radius R_h of the pair is twice the sphere's
+    meas = [(.5, 47, 8), (.5, 39.8, 7), (.5, 35.3, 6), (.5, 11, 3.6), (2, 53, 10), (4, 40.1, 9), (16.5, 45, 13.6)]
+    got = []
+    for hr, a, x in meas:
+        r = 2.0 * a
+        s = SI.Sinter(np.array([[r, r, r]]), [r], [2 * r] * 3, [cu])
+        s.run(SI.Profile([(0, 800.0), (3600 * hr, 800.0)]))
+        got.append(float(s.x.mean()))
+    e = [g / m[2] - 1 for g, m in zip(got, meas)]
+    expect(len(s.x) == 3 and max(abs(v) for v in e) < 0.20 and abs(got[-1] - 12.43) < 0.12,
+           "; ".join(f"{g:.2f} against {m[2]}" for g, m in zip(got, meas)))
+    p = SI.Sinter(np.array([[0.0, 0, 0], [180.0, 0, 0]]), [90.0, 90.0], [900.0] * 3, [cu], constraint="fixed")
+    x0 = float(p.x[0])
+    p.run(SI.Profile([(0, 800.0), (3600 * 16.5, 800.0)]))
+    return ("computed/measured neck: " + ", ".join(f"{g:.1f}/{m[2]:g}" for g, m in zip(got, meas)) + f" µm (mean {100 * np.mean(e):+.0f} %); two spheres "
+            f"alone: {x0:.1f} -> {float(p.x[0]):.2f} µm")
+
+
+@check("Sintering, a packing (5.19.0): the liquid leaves (35 -> 60 vol%), the spheres meet and shrink together; a film shrinks along z "
+       "only; the solid keeps its volume; the constants a rate factor multiplies act as a longer time", quick=True)
+def t_sinterpack():
+    from mpsim import materials as M
+    from mpsim.solvers import sinter as SI
+    ag = M.library_by_id()["ag_ink_ht"]["props"]
+    rng = np.random.default_rng(2)
+    n, R = 200, np.full(200, 0.025)
+    L = np.full(3, (n * 4 / 3 * np.pi * 0.025 ** 3 / 0.35) ** (1 / 3))
+    X, L, phi, fr = SI.consolidate(rng.random((n, 3)) * L, R, L, 0.60, seed=1)
+    X, z = SI.cohere(X, R, L, 5.0)
+    expect(abs(phi - 0.60) < 2e-3 and 4.0 < z < 7.0, f"dried to {phi:.3f}, {z:.2f} contacts per particle")
+    prof = SI.Profile([(0, 25.0), (60 * 22.5, 250.0), (60 * 52.5, 250.0)])
+    out = {}
+    for c in ("free", "film"):
+        s = SI.Sinter(X, R, L, [ag], constraint=c).run(prof)
+        out[c] = (s.density(), 1 - s.L / L, float((s.x / s.R[s.I]).mean()), float(SI.conductance(s).mean()))
+    f, m = out["free"], out["film"]
+    expect(f[0] > 0.62 and np.ptp(f[1]) < 1e-9 and abs(m[1][0]) < 1e-12 and m[1][2] > 0.01 and 0.2 < f[2] < 0.9 and 0 < f[3] < 1,
+           f"free {f}, film {m}")
+    expect(abs((1 - f[1][0]) ** -3 * phi - f[0]) < 1e-3, "the solid's volume changed")
+    a = SI.Sinter(X, R, L, [ag], rate=8.0).run(SI.Profile([(0, 200.0), (600, 200.0)]))
+    b = SI.Sinter(X, R, L, [ag]).run(SI.Profile([(0, 200.0), (4800, 200.0)]))
+    expect(abs(a.density() - b.density()) < 2e-3 and abs(a.x.mean() / b.x.mean() - 1) < 0.01,
+           f"rate 8 for 10 min {a.density():.4f}, {a.x.mean():.5f}; rate 1 for 80 min {b.density():.4f}, {b.x.mean():.5f}")
+    return (f"dried to {100 * phi:.1f} vol% with {z:.2f} contacts; 250 °C 30 min: free {100 * f[0]:.1f} % dense, necks {f[2]:.2f} R, shrinkage "
+            f"{100 * f[1][0]:.2f} % each way; film {100 * m[0]:.1f} %, {100 * m[1][2]:.2f} % along z only")
+
+
+@check("Sintering, from the recipe to the property (5.19.0): a periodic array of copper spheres sintered and solved in one run - the neck of "
+       "the law, the solid's volume kept, the conductivity of the necked lattice on the FEM (converged 0.1212 of the solid)")
+def t_sinterrun():
+    import shutil
+    from mpsim import pipeline as PL
+    d = tempfile.mkdtemp()
+    try:
+        form = {"name": "t", "matrix": {"material_id": "air"},
+                "phases": [{"material_id": "cu", "shape": "sphere", "size": {"d": 180.0, "unit": "um"}, "dist": {"type": "mono"},
+                            "fraction": {"value": 52.203, "basis": "vol"}}],
+                "rve": {"auto": False, "L_um": 180.18, "voxel_um": 180.18 / 24, "quality": "fast", "periodic_array": True, "arrangement": "sintered",
+                        "sint_start_C": 800, "sint_ramp": 0, "sint_hold_C": 800, "sint_hold_min": 990},
+                "analyses": {"electrical": True}, "options": {"directions": "z"}}
+        PL.run(form, d, log=lambda *a: None, event=lambda *a, **k: None)
+        with open(os.path.join(d, "result.json"), encoding="utf-8") as fh:
+            r = json.load(fh)
+        s = r["realisations"][0]["sintered"]
+        k = r["properties"]["electrical"]["diag"][2] / 5.96e7
+        with open(os.path.join(d, "view", "meta.json"), encoding="utf-8") as fh:
+            m = json.load(fh)
+        expect(abs(s["neck_mean"] - 0.1382) < 0.002 and s["n"] == 27 and abs(s["voxel_solid"] - s["density"]) < 0.01 and abs(k / 0.1212 - 1) < 0.06
+               and m["press"]["kind"] == "sintering" and len(m["press"]["steps3d"]) >= 2,
+               f"neck {s['neck_mean']:.4f}, solid {s['voxel_solid']:.4f} against {s['density']:.4f}, conductivity {k:.4f}")
+        return (f"neck {s['neck_mean']:.4f} of the radius (law 0.1382), solid {100 * s['density']:.2f} %, conductivity {k:.4f} of copper's "
+                f"(0.1212, {100 * (k / 0.1212 - 1):+.1f} %); {len(m['press']['steps3d'])} steps for the viewer")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@check("Sintering, necks too small for the mesh (5.19.0): as contact elements of their radius on a coarse mesh, against gmsh + FEniCSx "
+       "P2 of the cubic lattice (necks 0.15 and 0.25 of the radius: 0.1249 and 0.1967 of the solid, within 7 %)")
+def t_sintercontacts():
+    from mpsim import generate as GEN
+    from mpsim import pipeline as PL
+    from mpsim import spec as SP
+    from mpsim.solvers import contacts as CT
+    from mpsim.solvers import tetfem as TF
+    from mpsim.solvers import tetmesh as TM
+    spec = SP.normalize({"name": "t", "matrix": {"material_id": "air"}, "phases": [
+        {"material_id": "cu", "shape": "sphere", "size": {"d": 180.0, "unit": "um"}, "fraction": {"value": 50, "basis": "vol"}}],
+        "rve": {"auto": False, "L_um": 181.0, "voxel_um": 7.5}, "analyses": {"electrical": True}})
+    gph = PL._generator_phases(spec)
+    planes = GEN.generate(24, 7.5, gph, seed=1, log=lambda *a: None, contacts="keep", gap_vox=0)[1]["planes"]
+    r, N = 90.0, 36
+    L = 6 * r
+    X = np.array([[i, j, k] for i in range(3) for j in range(3) for k in range(3)], float) * 2 * r + [3.1, 7.7, 1.3]
+    n = len(X)
+    d = X[None] - X[:, None]
+    d -= L * np.round(d / L)
+    I, J = np.nonzero(np.abs(np.sqrt((d * d).sum(-1)) - 2 * r) < 1e-6)
+    ptr = np.concatenate([[0], np.cumsum(np.bincount(I, minlength=n))]).astype(np.int64)
+    out = []
+    for xr, ref in ((0.15, 0.1249), (0.25, 0.1967)):
+        x = np.full(len(I), xr * r)
+        parts = {"codes": np.zeros(n, np.int64), "P": np.column_stack([np.full(n, r), np.zeros((n, 5))]), "R": np.repeat(np.eye(3)[None], n, 0),
+                 "phase": np.zeros(n, np.int64), "axes": np.repeat(np.eye(3)[None, 2], n, 0), "centers": X}
+        info = {"particles": parts, "planes": planes, "film": False, "N": N, "h_um": L / N, "L_um": L,
+                "necks": {"ptr": ptr, "idx": J.astype(np.int64), "w": x * x / r, "grow": 1.0, "rec": np.zeros(n), "R": np.full(n, r), "x_med": xr * r,
+                          "x": x, "as_contacts": True}}
+        m = TM.build_mesh(N, L / N, info, gph, [1], res=10, refine=0, contact=0, overlap="separate", t0_um=0.005)
+        lab = np.zeros((4, 4, 4), np.uint8)
+        lab[0] = 1
+        net = PL.contact_network(spec, {"ginfo": info, "gen_phases": gph}, m, lab, lambda *a: None)
+        pats = CT.patches(m, info, net["pairs"], net["sel"], net["t0"])
+        lk = CT.conduction_links(net["pairs"], net["sel"], pats, np.ones(n), 1e-9, lambda a, b: 0.0, net["t0"])
+        v = np.array([1e-9, 1.0])
+        out.append((xr, TF.conductivity(m, v, 2, system=TF.assemble(m, v, links=lk[:3]))["k_eff"], ref, len(net["sel"])))
+    expect(all(q[3] == 81 and abs(q[1] / q[2] - 1) < 0.07 for q in out), f"{out}")
+    return "; ".join(f"neck {q[0]:g} R: {q[1]:.4f} ({q[2]:.4f}, {100 * (q[1] / q[2] - 1):+.1f} %)" for q in out)
+
+
+@check("Curing (5.19.0): the rate against an ODE solver, the heat against the adiabatic rise, Tg between its two ends, the measured cure of "
+       "Jørgensen et al. 2024 (50 °C then 80 °C: -0.60 % strain), and the compound's strain against the homogenised CTE", quick=True)
+def t_cure():
+    from scipy.integrate import solve_ivp
+    from mpsim import materials as M
+    from mpsim.solvers import curing as CU
+    from mpsim.solvers import fans as FA
+    p = M.library_by_id()["epoxy_infusion"]["props"]
+    kin = CU.kinetics(p)
+    r = CU.run([(0, 60.0), (7200, 60.0)], p, 0.05, 0.0, 0.14, 1116, 1900, 0.0)
+    ode = solve_ivp(lambda t, y: [CU._rate(y[0], 333.15, kin)], (0, 7200), [CU.X0], rtol=1e-9, atol=1e-12, method="LSODA").y[0, -1]
+    expect(abs(r["X_end"] - ode) < 2e-3, f"conversion {r['X_end']:.5f} against {ode:.5f}")
+    hot = CU.run([(0, 60.0), (3600, 60.0)], p, 400.0, 0.0, 1e-6, 1116, 1900, 4.7e5)       # a block that loses no heat
+    rise, want = hot["T_mid_C"][-1] - 60.0, 4.7e5 / 1900 * (hot["X_end"] - CU.X0)
+    expect(abs(rise / want - 1) < 5e-3, f"adiabatic rise {rise:.2f} against {want:.2f} K")
+    expect(abs(CU.glass_transition(0.0, p) + 42) < 1e-9 and abs(CU.glass_transition(1.0, p) - 89) < 1e-9, "Tg at the ends")
+    oven = [[0, 20.9], [15, 22.5], [30, 40.5], [42, 52.5], [44, 53], [58, 49.6], [341, 50.1], [345, 52.7], [356, 67.2], [366, 77.7], [373, 83.7], [376, 83.8],
+            [387, 80.4], [410, 80.2], [730, 80.7], [772, 56.4], [811, 43.3], [857, 35], [926, 28.9], [1017, 25.9], [1283, 22.6], [1297, 20.3], [1545, 20.7]]
+    m = CU.run([(60 * a, b) for a, b in oven], p, 4.0, 15.0, 0.14, 1116, 1900, 4.7e5)
+    expect(abs(100 * m["strain_end"] + 0.603) < 0.06 and abs(m["T_max_C"] - 82.7) < 4, f"strain {100 * m['strain_end']:.3f} %, hottest {m['T_max_C']:.1f}")
+    # the compound: strain = A x the resin's + B x dT gives the homogenised CTE when the resin's strain is its CTE
+    lab = np.zeros((16, 16, 16), np.uint8)
+    lab[4:12, 4:12, 4:12] = 1
+    E, nu = np.array([3.0, 72.0]), np.array([0.35, 0.17])
+    a = [np.mean(FA.homogenize(lab, E, nu, np.array(v), tol=1e-8)["alpha"][:3]) for v in ((71.1, 0.5), (1000.0, 0.0), (0.0, 0.5))]
+    expect(abs(a[1] / 1000 * 71.1 + a[2] - a[0]) < 1e-3 * a[0], f"{a}")
+    out = dict(m)
+    c = CU.compound_strain(out, (0.4, 0.0), (0.4, 0.0))
+    expect(abs(c[-1] - 0.4 * m["strain_end"]) < 1e-9, "the compound's strain")
+    return (f"conversion {r['X_end']:.4f} ({ode:.4f}); adiabatic rise {rise:.1f} K ({want:.1f}); measured cure: {100 * m['strain_end']:.3f} % (-0.603 measured), "
+            f"hottest {m['T_max_C']:.1f} °C (82.7)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")

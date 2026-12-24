@@ -2,7 +2,7 @@
 
 Every example is a preset or a short study that the program repeats. The [README](../README.md) gives the overview.
 
-**Contents:** [Mould underfill](#a-mould-underfill-from-flow-to-cure) · [Closed mould](#a-filled-resin-against-a-porous-one-in-a-closed-mould) · [Close contacts](#fine-particles-and-close-contacts) · [Warpage](#thermal-stress-and-warpage-of-a-moulded-underfill-on-a-die) · [Joule heating](#joule-heating-of-an-ag-filled-adhesive-joint-up-to-thermal-runaway) · [Curing in the mould](#a-moulded-underfill-that-gels-before-the-mould-closes) · [Sensitivity](#which-inputs-move-the-conductivity)
+**Contents:** [Mould underfill](#a-mould-underfill-from-flow-to-cure) · [Closed mould](#a-filled-resin-against-a-porous-one-in-a-closed-mould) · [Sintered silver](#a-silver-ink-from-the-liquid-to-the-sintered-film) · [Cure of a filled epoxy](#a-filled-epoxy-in-the-oven) · [Close contacts](#fine-particles-and-close-contacts) · [Warpage](#thermal-stress-and-warpage-of-a-moulded-underfill-on-a-die) · [Joule heating](#joule-heating-of-an-ag-filled-adhesive-joint-up-to-thermal-runaway) · [Curing in the mould](#a-moulded-underfill-that-gels-before-the-mould-closes) · [Sensitivity](#which-inputs-move-the-conductivity)
 
 ## A mould underfill from flow to cure
 
@@ -156,6 +156,68 @@ y held (a closed mould), on 60³ voxels in four steps of the three-dimensional r
 - The stress concentrates in the resin films between the spheres and around the closing pores; the axial stress rises
   from 66 to 147 Pa as the pores flatten. The compressed box conducts 0.331 W/m·K through z.
 
+## A silver ink from the liquid to the sintered film
+
+A dispersed silver ink insulates; heated, it carries current almost as well as solid silver. *Domain → Particle
+arrangement → After sintering* computes what happens between: the liquid leaves until the particles touch, every contact
+grows a neck by diffusion along the surfaces and the grain boundaries, and the particles move together. The preset
+*Sintering · silver ink film* follows 638 particles of 50 nm (CV 0.2) from 35 vol% to a film heated at 10 °C/min to 300 °C
+and held for 30 min, which can shrink in thickness only. It takes about 4 minutes on a 14-core laptop.
+
+<p align="center">
+  <img src="images/sinter_steps.webp" alt="Drying and sintering of a silver ink step by step, the necks coloured by their radius" width="62%">
+</p>
+
+| | Dried | At 273 °C, heating | 300 °C, 30 min |
+|---|---|---|---|
+| Relative density | 55 % | 58 % | 86 % |
+| Neck radius / particle radius | point contacts | 0.44 | 0.85 |
+| Thickness lost since drying | – | 5 % | 36 % |
+
+The resistivity in the plane of the film ends at 2.47 µΩ·cm, against 1.6 for dense silver.
+
+**The constants.** H. Park et al. measured the resistivity of a 50 nm silver ink after 30 min at five temperatures
+(*Materials* **17**, 978 (2024), [doi:10.3390/ma17050978](https://doi.org/10.3390/ma17050978)). Two diffusion constants
+were fitted to the values at 150 and 250 °C; the other three test the fit. The preset *Benchmark · DOE · silver ink sintered
+at five temperatures* repeats it.
+
+| 30 min at | 150 °C | 200 °C | 250 °C | 300 °C | 350 °C |
+|---|---|---|---|---|---|
+| Measured, µΩ·cm | 30.4 | 15.7 | 7.1 | 2.6 | 2.6 |
+| MPSim, µΩ·cm | 30.6 (fitted) | 13.3 (−16 %) | 6.8 (fitted) | 2.6 (−1 %) | 2.3 (−13 %) |
+
+**What was assumed.** The paper gives no packing, shrinkage or diffusion constants. The fit takes 55 vol% of silver after
+drying, five contacts per particle, and surface and grain-boundary diffusion equally fast. With 62 vol% the three predicted
+values are off by up to 38 %. A pair of constants belongs to the assumptions it was fitted with.
+
+**For a paste of your own,** measure one resistivity, density or neck size and set the *rate factor* until the run gives it.
+The speed does not transfer between powders: a loose copper powder densified about 200 times faster than its published
+diffusion constants say (S. A. McDonald et al., *Sci. Rep.* **7**, 5251 (2017),
+[doi:10.1038/s41598-017-04742-1](https://doi.org/10.1038/s41598-017-04742-1)). The model holds spheres of any sizes, without
+grain growth.
+
+## A filled epoxy in the oven
+
+The *Curing* analysis takes the oven's temperature and returns what the resin does: its conversion, the heat it releases,
+its glass transition, and the strain it leaves. The preset *Curing · epoxy + silica 50 vol%* cures a part of 4 mm at 80 °C for 4 hours.
+
+| | |
+|---|---|
+| Conversion at the end | 0.96 |
+| Hottest point | 109 °C, 29 K above the oven |
+| Glass transition | 79 °C; it reaches the oven's temperature and stops the reaction |
+| Strain of the resin alone | −1.02 % |
+| Strain of the compound with 50 vol% silica | −0.37 % |
+
+The kinetics, the glass transition, the shrinkage and the expansion of the resin are those J. K. Jørgensen et al. published
+(*Polymers* **16**, 2435 (2024), [doi:10.3390/polym16172435](https://doi.org/10.3390/polym16172435)). For the resin alone they
+measured the strain with a fibre-optic sensor in eight cures; from the oven's temperature MPSim gives the final strain within 7 % on average and
+15 % at most. The filled compound was not measured. Stress relaxation near the glass transition is left out.
+
+<p align="center">
+  <img src="images/sintering.png" alt="The silver ink in three stages, its resistivity over the sintering temperature, and the strain of the epoxy during a cure, computed and measured" width="100%">
+</p>
+
 ## Fine particles and close contacts
 
 A voxel grid draws a particle as a staircase, and two touching particles as voxels that share a face. In the real compound a
@@ -208,7 +270,8 @@ silane-coated glass spheres of 1 to 30 µm (76 GPa, ν 0.23) in tension. The sam
 
 ### Sintered and pressed contacts
 
-Particles that were sintered or pressed together are joined over an area. *Solver settings →
+Particles that were sintered or pressed together are joined over an area. The necks of a sintering process come from its
+temperature profile ([above](#a-silver-ink-from-the-liquid-to-the-sintered-film)); here one size is given to all of them. *Solver settings →
 Bonded contacts: neck radius / particle radius* joins two particles where their surfaces come close: a neck of that radius
 where they touch, smaller where a gap is left, as material of the particles (conduction and elasticity, lattice and graded
 mesh). AlSiC with 63 vol% SiC and a measured 8.21 ppm/K (Guo et al., the baseplate preset): 9.28 / 9.18 / 8.95 / 8.84 ppm/K

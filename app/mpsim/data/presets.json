@@ -317,6 +317,115 @@
    }
   },
   {
+   "id": "sinter_ag_film",
+   "name": "Sintering · silver ink film: 50 nm particles from apart in the ink to 300 °C, resistivity",
+   "description": "How a dispersed silver paste becomes a conductor. Silver particles of 50 nm (CV 0.2) lie apart in the liquid at 35 vol%; the liquid leaves until they fill 55 vol% and touch; then the film is heated at 10 °C/min to 300 °C and held for 30 min, shrinking along z only, as on a substrate. Result (638 particles, about 4 min): the necks grow to 0.85 of the particle radius, the film shrinks by 36 % in thickness to a relative density of 86 %, and its resistivity in the plane is 2.47 µΩ·cm against 1.6 for dense silver. The Result Viewer plays the whole process in 3D, coloured by the size of the necks. The diffusion constants are those fitted to the 50 nm ink of Park et al., Materials 17 (2024) 978, doi:10.3390/ma17050978 (the benchmark preset below shows the fit); the ink itself holds only 31 wt% (4 vol%) of silver, so the run starts when most of its solvent has gone.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "ag_ink_ht",
+      "name": "Ag 50 nm",
+      "shape": "sphere",
+      "size": {
+       "d": 50,
+       "unit": "nm"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.2
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 0.5,
+     "voxel_um": 0.00625,
+     "auto_enlarge": false,
+     "quality": "fast",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_start_C": 25,
+     "sint_ramp": 10,
+     "sint_hold_C": 300,
+     "sint_hold_min": 30,
+     "sint_constraint": "film",
+     "sint_green": 55,
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem"
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "xyz"
+    },
+    "name": "Sintering · silver ink film: 50 nm particles from apart in the ink to 300 °C, resistivity"
+   }
+  },
+  {
+   "id": "cure_epoxy_silica",
+   "name": "Curing · epoxy + silica 50 vol%: conversion, exotherm, Tg and the shrinkage of the compound",
+   "description": "What happens in the oven to a filled epoxy. An infusion epoxy with 50 vol% of 10 µm silica spheres, a part of 4 mm: 2 °C/min to 80 °C, 4 h, cooled at 2 °C/min, 15 W/m²K from the oven's air. Result (about 5 min, most of it the two elastic states of the RVE): conversion 0.96; the heat of reaction lifts the part to 109 °C, 29 K above the oven; the glass transition climbs to 79 °C, where it meets the oven's temperature and stops the reaction. The resin alone would strain by -1.02 %, the compound by -0.37 %: the silica holds back all but 0.37 of it. The resin's kinetics, Tg, shrinkage and expansion are those of Jørgensen et al., Polymers 16 (2024) 2435, doi:10.3390/polym16172435; no measurement of this filled compound is claimed.",
+   "form": {
+    "matrix": {
+     "material_id": "epoxy_infusion"
+    },
+    "phases": [
+     {
+      "material_id": "sio2",
+      "name": "Silica",
+      "shape": "sphere",
+      "size": {
+       "d": 10,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.3
+      },
+      "fraction": {
+       "value": 50,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": true,
+     "quality": "fast",
+     "seed": 1
+    },
+    "analyses": {
+     "cure": true,
+     "cte": true
+    },
+    "options": {
+     "directions": "z",
+     "cure": {
+      "mode": "steps",
+      "start_C": 25,
+      "ramp": 2,
+      "hold_C": 80,
+      "hold_min": 240,
+      "cool": 2,
+      "thickness_mm": 4,
+      "h_conv": 15,
+      "composite": true
+     }
+    },
+    "name": "Curing · epoxy + silica 50 vol%: conversion, exotherm, Tg and the shrinkage of the compound"
+   }
+  },
+  {
    "id": "eca_ag_flake",
    "name": "Conductive adhesive · epoxy + Ag flakes 20 vol%",
    "description": "Oblate spheroids (thickness/diameter 0.15) aligned in plane; in-plane and through-plane percolation are compared.",
@@ -3872,6 +3981,317 @@
     "ref": "Boyer et al. 2011"
    },
    "description": "Against a published measurement. 500 spheres of 10 µm (the particle dynamics draws them with a CV of 0.1: equal spheres order into sliding layers) at 50 vol% in a Newtonian liquid of 1 Pa·s, sheared at 10 1/s to a strain of 10 (the mean over the second half): lubrication between close surfaces with a roughness of 5 nm, contact springs, no attraction. Friction coefficient 0.25 (the default). F. Boyer, É. Guazzelli and O. Pouliquen (Phys. Rev. Lett. 107 (2011) 188301, doi:10.1103/PhysRevLett.107.188301) measured non-Brownian spheres in a viscous liquid under imposed pressure and gave the shear viscosity as eq. (8), with μ1 0.32, μ2 0.7, I0 0.005 and φm 0.585: 31.9 at 50 vol%. Result (about 5 min): 22.9 ± 1.2 (-28.29 %). At 40 / 55 vol% the law gives 7.39 / 145, the particle dynamics 6.09 / 104 with friction 0.25 and 6.45 / 409 with 0.5 (30.3 at 50 vol%): no single coefficient follows the law over the three loadings. Earlier versions gave this law as 20.7 at 50 vol% and chose 0.25 with it - an evaluation without the (μ2 − μ1) part of the contact term."
+  },
+  {
+   "id": "bench_sinter_kuczynski",
+   "name": "Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C",
+   "description": "A measurement reproduced with nothing fitted. G. C. Kuczynski (JOM 1 (1949) 169, doi:10.1007/BF03398090) sintered copper spheres on a copper plate and measured the neck under each. This preset is his longest run: a sphere of 45 µm radius, 16.5 h at 800 °C, neck radius 13.6 µm. A sphere of radius a on a plate has the same gap around its neck as two spheres of radius 2a in contact, so the model is one cell of a periodic array of 180 µm spheres. Diffusion constants, surface energy and dihedral angle are the published ones of the library's copper. Result (about 3 min): neck radius 12.4 µm (−9 %), linear shrinkage 0.30 %. The seven measured necks (radius 11-53 µm, 0.5-16.5 h; table as reprinted by Mori et al. 1986, doi:10.2497/jjspm.33.291) come out at 6.6 / 6.3 / 6.1 / 4.2 / 8.9 / 9.3 / 12.4 µm against 8 / 7 / 6 / 3.6 / 10 / 9 / 13.6 (−17 to +16 %, −4 % on average; self-test).",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu spheres",
+      "shape": "sphere",
+      "size": {
+       "d": 180,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "mono"
+      },
+      "fraction": {
+       "value": 52.203,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 180.18,
+     "voxel_um": 4.5045,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "periodic_array": true,
+     "sint_start_C": 800,
+     "sint_hold_C": 800,
+     "sint_hold_min": 990
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "z"
+    },
+    "name": "Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Kuczynski 1949"
+   }
+  },
+  {
+   "id": "bench_sinter_wilson",
+   "name": "Benchmark · Wilson & Shewmon: shrinkage of 145 µm copper spheres at 905 °C",
+   "description": "A measurement approached with nothing fitted. T. L. Wilson and P. G. Shewmon (Trans. AIME 236 (1966) 48; values read from the replot in Moriyoshi and Komatsu 1978, doi:10.2109/jcersj1950.86.991_130) followed the shrinkage of loose copper spheres of 145 µm at 905 °C for 108 h. The preset packs such spheres, lets them settle to 62 vol% (assumed) and sinters them with the published constants of the library's copper. Result (333 spheres, about 2 min): linear shrinkage 0.19 / 0.36 / 0.54 / 0.86 / 1.58 % after 1 / 4 / 10 / 28 / 108 h, against 0.24 / 0.37 / 0.50 / 0.69 / 1.09 measured (-23 to +44 % over the seven measured times). The computed curve is steeper than the measured one. At 750 °C the same constants give about 3 times the measured shrinkage. Look at the shrinkage in the Sintering section of the Result Viewer; the conductivity is solved as well.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu spheres",
+      "shape": "sphere",
+      "size": {
+       "d": 145,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "mono"
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 1150,
+     "voxel_um": 11.5,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_start_C": 905,
+     "sint_hold_C": 905,
+     "sint_hold_min": 6480
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "z"
+    },
+    "name": "Benchmark · Wilson & Shewmon: shrinkage of 145 µm copper spheres at 905 °C"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Wilson & Shewmon 1966"
+   }
+  },
+  {
+   "id": "bench_sinter_koh",
+   "name": "Benchmark · DOE · Koh & Fortini: conductivity of sintered copper at three porosities",
+   "description": "Conductivity against density, which needs no sintering rate. J. C. Y. Koh and A. Fortini (Int. J. Heat Mass Transfer 16 (1973) 2013, doi:10.1016/0017-9310(73)90104-X) measured sintered copper powder of three porosities e and gave k/k_solid = (1 − e)/(1 + 11 e²). The preset is a DOE that stops the sintering of 20 µm copper spheres at the three densities, starting from 58 vol%, and solves the thermal conductivity with every neck at its own size. Result (about 3 min a case at most): 0.250 / 0.590 / 0.768 of copper's conductivity at porosities of 0.385 / 0.203 / 0.093, against 0.234 / 0.548 / 0.828 (+7 % / +8 % / -7 %). The powder's density before sintering is not published; 58 vol% is assumed, and a denser start gives thinner necks at the same final density (60 vol%: 0.18 at a porosity of 0.385).",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu spheres",
+      "shape": "sphere",
+      "size": {
+       "d": 20,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "mono"
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 150,
+     "voxel_um": 1.5,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_start_C": 1000,
+     "sint_hold_C": 1000,
+     "sint_hold_min": 10000000.0,
+     "sint_green": 58,
+     "sint_stop": 79.7
+    },
+    "analyses": {
+     "thermal": true
+    },
+    "options": {
+     "directions": "xyz"
+    },
+    "name": "Benchmark · DOE · Koh & Fortini: conductivity of sintered copper at three porosities"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Koh & Fortini 1973"
+   },
+   "doe": {
+    "name": "Koh & Fortini · conductivity over porosity",
+    "design": "full",
+    "edge": "fixed",
+    "parameters": [
+     {
+      "path": "rve.sint_stop",
+      "label": "Sintering: relative density at which it stops",
+      "unit": "%",
+      "values": [
+       61.5,
+       79.7,
+       90.7
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "bench_sinter_ag_ink",
+   "name": "Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024",
+   "description": "Two constants fitted, three temperatures predicted. H. Park et al. (Materials 17 (2024) 978, doi:10.3390/ma17050978) heated films of a 50 nm silver ink for 30 min at 150-350 °C and measured the resistivity. The mobility and the activation energy (surface and grain-boundary diffusion taken as equally fast) were set with the values at 150 and 250 °C; 200, 300 and 350 °C were left out. The preset is a DOE over the five temperatures (about 4 min a case at most); compare the conductivity along x and y, in the plane of the film. Result: 30.6 / 13.3 / 6.8 / 2.6 / 2.3 µΩ·cm at 150 / 200 / 250 / 300 / 350 °C, against 30.4 / 15.7 / 7.1 / 2.6 / 2.6 measured (+1 % / -16 % / -4 % / -1 % / -13 %). The 55 vol% of silver once dried and the 5 contacts per particle are assumptions (guide 14B.5). At 350 °C the run reaches the model's density limit of 95 %; the paper saw grains of 300-400 nm from 300 °C on, a coarsening the model does not hold.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "ag_ink_ht",
+      "name": "Ag 50 nm",
+      "shape": "sphere",
+      "size": {
+       "d": 50,
+       "unit": "nm"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.2
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 0.5,
+     "voxel_um": 0.00625,
+     "auto_enlarge": false,
+     "quality": "fast",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_start_C": 250,
+     "sint_ramp": 0,
+     "sint_hold_C": 250,
+     "sint_hold_min": 30,
+     "sint_constraint": "film",
+     "sint_green": 55,
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem"
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "xyz"
+    },
+    "name": "Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Park et al. 2024"
+   },
+   "doe": {
+    "name": "Silver ink · temperature",
+    "design": "full",
+    "edge": "fixed",
+    "parameters": [
+     {
+      "path": "rve.sint_hold_C",
+      "label": "Sintering: hold temperature",
+      "unit": "°C",
+      "values": [
+       150,
+       200,
+       250,
+       300,
+       350
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "bench_cure_jorgensen",
+   "name": "Benchmark · epoxy cured in an oven: temperature and strain against Jørgensen et al. 2024",
+   "description": "A published cure recomputed from the oven's temperature alone. J. K. Jørgensen et al. (Polymers 16 (2024) 2435, doi:10.3390/polym16172435; data doi:10.5281/zenodo.11395720) cured 4 mm of an infusion epoxy in an oven with a thermometer and a fibre-optic strain sensor inside. This is their cure of 6 h at 50 °C followed by 80 °C; the table holds the oven's record in 24 points. Result (seconds): strain at the end -0.603 % against −0.603 % measured (chemical -0.35, thermal -0.25), hottest 85.5 °C against 82.7, the resin's temperature within 0.8 K rms, Tg 82 °C at a conversion of 0.975. It is the best of the eight cures of the paper; over all eight the final strain misses by 7 % on average and 15 % at most. The resin's constants come from the same paper, so this checks the program, not the prediction for an unknown resin.",
+   "form": {
+    "matrix": {
+     "material_id": "epoxy_infusion",
+     "name": "Epoxy"
+    },
+    "phases": [],
+    "rve": {
+     "auto": false,
+     "L_um": 10,
+     "voxel_um": 0.625,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1
+    },
+    "analyses": {
+     "cure": true
+    },
+    "options": {
+     "directions": "z",
+     "cure": {
+      "mode": "table",
+      "table": "0 20.9\n15 22.5\n30 40.5\n42 52.5\n44 53\n58 49.6\n341 50.1\n345 52.7\n356 67.2\n366 77.7\n373 83.7\n376 83.8\n387 80.4\n410 80.2\n730 80.7\n772.1 56.4\n811.1 43.3\n857.1 35\n926.1 28.9\n1017.1 25.9\n1283.1 22.6\n1284.1 21\n1297.1 20.3\n1545.1 20.7",
+      "thickness_mm": 4,
+      "h_conv": 15,
+      "composite": false
+     }
+    },
+    "name": "Benchmark · epoxy cured in an oven: temperature and strain against Jørgensen et al. 2024"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Jørgensen et al. 2024"
+   }
   }
  ]
 }

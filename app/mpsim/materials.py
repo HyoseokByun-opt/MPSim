@@ -60,6 +60,28 @@ OPTIONAL_META = {
     "cm_A":       ("cure: Castro-Macosko exponent A", "-", -50.0, 50.0),
     "cm_B":       ("cure: Castro-Macosko exponent B", "-", -50.0, 50.0),
     "visc_Ea":    ("cure: activation energy of the uncured viscosity", "kJ/mol", 0.0, 500.0),
+    # the cure analysis (5.19.0, solvers/curing.py): diffusion control 1/(1 + exp(C (X - Xc0 - XcT T))), DiBenedetto's
+    # Tg from cure_tg0 to tg, the volume shrinkage and the expansion of the rubber while it forms
+    "cure_C":      ("cure: diffusion control C (0: none)", "-", 0.0, 1000.0),
+    "cure_XcT":    ("cure: critical conversion per kelvin", "1/K", -1.0, 1.0),
+    "cure_Xc0":    ("cure: critical conversion at 0 K", "-", -100.0, 100.0),
+    "cure_tg0":    ("cure: Tg of the uncured resin", "°C", -200.0, 300.0),
+    "cure_lambda": ("cure: DiBenedetto's parameter", "-", 0.01, 1.0),
+    "cure_shrink": ("cure: volume shrinkage from liquid to cured", "%", 0.0, 50.0),
+    "cure_shrink_set": ("cure: volume shrinkage after the resin carries load", "%", 0.0, 50.0),
+    "cure_X_load": ("cure: conversion at which the resin carries load", "-", 0.01, 0.999),
+    "alpha2_gel":  ("cure: CTE above Tg when the resin first carries load", "ppm/K", -100.0, 2000.0),
+    # sintering (5.19.0, solvers/sinter.py): delta D = delta D0 exp(-Q / R T) of the surface and the grain boundary, D of
+    # the lattice, the surface energy, the volume of an atom, the dihedral angle where a boundary meets the surface
+    "sint_dDs":   ("sintering: surface diffusion δD₀", "m³/s", 0.0, 1.0),
+    "sint_Qs":    ("sintering: surface diffusion, activation energy", "kJ/mol", 0.0, 1000.0),
+    "sint_dDb":   ("sintering: grain-boundary diffusion δD₀", "m³/s", 0.0, 1.0),
+    "sint_Qb":    ("sintering: grain-boundary diffusion, activation energy", "kJ/mol", 0.0, 1000.0),
+    "sint_Dv":    ("sintering: lattice diffusion D₀", "m²/s", 0.0, 1.0),
+    "sint_Qv":    ("sintering: lattice diffusion, activation energy", "kJ/mol", 0.0, 1000.0),
+    "sint_gamma": ("sintering: surface energy", "J/m²", 0.001, 20.0),
+    "sint_omega": ("sintering: volume of an atom", "10⁻²⁹ m³", 0.01, 100.0),
+    "sint_psi":   ("sintering: dihedral angle", "°", 60.0, 180.0),
 }
 
 
