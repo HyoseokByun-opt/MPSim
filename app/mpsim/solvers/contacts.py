@@ -289,18 +289,12 @@ def network_sigma(pr, sel, sig_part, rc_pair, t0_um):
     dsum = 0.0
     for q in sel:
         a, b = int(pr["a"][q]), int(pr["b"][q])
-        aa = _spot(pr, q, t0_um)
+        aa = float(spot_radius(pr["ra"][q], pr["rb"][q], t0_um))
         r = (1.0 / (4.0 * sig_part[a] * aa * 1e-6) + 1.0 / (4.0 * sig_part[b] * aa * 1e-6)
              + float(rc_pair(a, b)) / (math.pi * (aa * 1e-6) ** 2))
         rmax = max(rmax, r)
         dsum += float(pr["ra"][q] + pr["rb"][q])
     return 1.0 / (rmax * (dsum / len(sel)) * 1e-6)
-
-
-def _spot(pr, q, t0_um):
-    """The spot radius of pair q: its own where the structure brings it (pr["spot"], the neck of a sintered contact),
-    the closest approach's otherwise."""
-    return float(pr["spot"][q]) if pr.get("spot") is not None else float(spot_radius(pr["ra"][q], pr["rb"][q], t0_um))
 
 
 def spot_radius(ra, rb, t0_um):
@@ -338,7 +332,7 @@ def patches(mesh, ginfo, pr, sel, t0_um, patch_h=None):
     for q in sel:
         a, b = int(pr["a"][q]), int(pr["b"][q])
         x = pr["point"][q]
-        aa = _spot(pr, q, t0_um)
+        aa = float(spot_radius(pr["ra"][q], pr["rb"][q], t0_um))
         rp = max((PATCH_H if patch_h is None else patch_h) * h, PATCH_R * min(float(pr["ra"][q]), float(pr["rb"][q])),
                  1.5 * aa)
         dv = np.asarray(pr["dvec"][q], float)
@@ -424,7 +418,7 @@ def conduction_links(pr, sel, pats, k_part, k_m, rc_pair, t0_um, rc_scale=1.0, u
             n_short += 1
             continue
         a, b = int(pr["a"][q]), int(pr["b"][q])
-        aa = _spot(pr, q, t0_um)
+        aa = float(spot_radius(pr["ra"][q], pr["rb"][q], t0_um))
         rp = pats[i][2]
         sa, sb = float(k_part[a]), float(k_part[b])
         rc = float(rc_pair(a, b)) * float(rc_scale)
@@ -463,7 +457,7 @@ def elastic_links(pr, sel, pats, E_part, nu_part, E_m, nu_m, t0_um, use=None, ca
             n_short += 1
             continue
         a, b = int(pr["a"][q]), int(pr["b"][q])
-        aa = _spot(pr, q, t0_um)
+        aa = float(spot_radius(pr["ra"][q], pr["rb"][q], t0_um))
         rp = pats[i][2]
         Ea, Eb, na, nb = float(E_part[a]), float(E_part[b]), float(nu_part[a]), float(nu_part[b])
         Ga, Gb = Ea / (2 * (1 + na)), Eb / (2 * (1 + nb))

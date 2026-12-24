@@ -6353,7 +6353,7 @@ def film_from_particles(N, h, nz, phases, parts, planes, poly_meta, want_contact
     return labels, info
 
 
-def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None, necks=True):
+def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None):
     """The particle each voxel belongs to (0 where none is), and the phase of
     every particle number, on a grid of N x N x nz voxels of size h. Network
     phases have no particle list and stay 0 here. The viewer draws a separate
@@ -6362,17 +6362,10 @@ def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None, neck
     offset_um: the particles are drawn this much towards the origin, so that
     a coarse grid samples the points another grid's pick does.
     shape: a periodic box of these voxels (a compressed structure) in place
-    of N x N x nz. A sintered structure (info["necks"], solvers/sinter.py): its spheres receded by what their
-    surfaces gave to the necks, and the necks drawn, each voxel to the nearer particle (necks False: the spheres
-    of the contact law alone, for the mesh that cuts the necks itself)."""
+    of N x N x nz."""
     parts = info["particles"]
     planes, nfaces = info["planes"]
     n = len(parts["codes"])
-    nk = info.get("necks") if necks else None
-    P_ = np.ascontiguousarray(parts["P"])
-    if nk is not None:
-        P_ = np.array(P_, float)
-        P_[:, 0] -= np.asarray(nk["rec"], float)
     film = bool(info.get("film"))
     if nz is None:
         nz = N if not film else int(round(info["T_um"] / h))
@@ -6384,11 +6377,8 @@ def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None, neck
         buf = np.empty(int(math.ceil(ext / h) + 6) ** 3, np.int64)
         raster_all(owner, phase_of, overlap_of, net_of, float(h), parts["codes"].astype(np.int64),
                    np.ascontiguousarray(parts["centers"] - float(offset_um)), np.ascontiguousarray(parts["R"]),
-                   P_, planes, nfaces, np.zeros(n),
+                   np.ascontiguousarray(parts["P"]), planes, nfaces, np.zeros(n),
                    parts["phase"].astype(np.int64), 1, buf, film)
-        if nk is not None and nk["grow"] > 0:
-            from .solvers import sinter as SI
-            SI.paint_necks(owner, h, info, offset_um)
     return owner, phase_of
 
 

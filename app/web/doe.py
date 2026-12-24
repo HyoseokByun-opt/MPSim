@@ -50,8 +50,6 @@ def realised(study, r):
     phases = sp.get("phases") or []
     if not labs or len(labs) != len(slabs) or not phases:
         return {}
-    if (sp.get("rve") or {}).get("arrangement") == "sintered":
-        return {}                                        # drying and sintering change content and sizes on purpose
     vf, wt = {}, {}
     for lab, sl in zip(labs, slabs):
         i = sl.get("phase")

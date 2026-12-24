@@ -729,13 +729,6 @@ def post_checks(plan_, gen_info, quality="standard"):
         if tgt <= 0:
             continue
         err = abs(p["vf_voxel"] - tgt) / tgt
-        if gen_info.get("sintered"):
-            s_ = gen_info["sintered"]
-            checks.append({"id": f"vf_{i}", "group": "Generated structure", "label": f"{p['name']}: content after sintering",
-                           "value": p["vf_voxel"], "target": tgt, "unit": "frac", "status": "pass",
-                           "note": f"{100*tgt:.2f} % in the paste → {100*s_['green']:.2f} % once dried → {100*s_['density']:.2f} % sintered "
-                                   f"(all particles; this phase {100*p['vf_voxel']:.2f} % on the voxels)"})
-            continue
         if gen_info.get("pressed"):
             # the compression changes the content on purpose: the box loses
             # volume where pores close (the spheres keep theirs)
@@ -855,9 +848,6 @@ def post_checks(plan_, gen_info, quality="standard"):
             # a particle list is drawn as it is: its overlaps are the list's (a warning, never a failure)
             status = "warn"
             note += " - the particles of the list overlap as listed (each shared voxel is kept by the first in the list)"
-        if gen_info.get("sintered"):
-            status, note = "info", (f"{100 * rel:.2f} % of the particle voxels lie in two spheres: the particles approached each other as they "
-                                    "sintered, and what the overlaps took went into the necks (the solid's content is kept)")
         checks.append({"id": "overlap", "group": "Generated structure",
                        "label": "Voxel overlap check: voxels in two particles (every particle drawn again)",
                        "value": rel, "target": lim, "unit": "rel", "status": status, "note": note})

@@ -332,7 +332,7 @@ def contacts_key(opts):
     return c
 
 
-def structure_key(gen_phases, plan, contacts, seed, want_cf, sheared=None, dispersion=None, pressed=None, sintered=None):
+def structure_key(gen_phases, plan, contacts, seed, want_cf, sheared=None, dispersion=None, pressed=None):
     """What identifies one generated realisation: the generator's own inputs
     (phase names aside), the grid, the contact handling and the seed - and,
     for the arrangement after shear flow, what it depends on (shear_key), and
@@ -365,8 +365,6 @@ def structure_key(gen_phases, plan, contacts, seed, want_cf, sheared=None, dispe
         key["sheared"] = sheared                 # only a sheared one: random packings keep their keys
     if pressed:
         key["pressed"] = pressed
-    if sintered:
-        key["sintered"] = sintered
     if dispersion and dispersion.get("mode", "uniform") != "uniform":
         key["dispersion"] = {k: v for k, v in dispersion.items() if k != "peak_vf"}
     blob = json.dumps(key, sort_keys=True, default=float)
@@ -706,222 +704,6 @@ def press_structure(spec, plan, gen_labels, ginfo, log, event, prog, should_stop
     return lab, info
 
 
-SINT_KEYS = ("sint_green", "sint_profile", "sint_constraint", "sint_rate", "sint_stop", "sint_contacts", "sint_pressure_MPa")
-
-
-def sinter_key(spec):
-    """What the arrangement after sintering depends on (None for any other): the process and the constants of the
-    materials that sinter."""
-    rv = spec["rve"]
-    if rv.get("arrangement") != "sintered":
-        return None
-    from .solvers import sinter as SI
-    return {"v": 1, **{k: rv.get(k) for k in SINT_KEYS},
-            "mat": [{k: ph["props"].get(k) for k in SI.KEYS} for ph in spec["phases"] if ph["vf"] > 0]}
-
-
-def sinter_structure(spec, plan, gen_labels, ginfo, seed, log, event, prog, should_stop, steps_dir=None):
-    """The packing as a paste of apart spheres whose liquid leaves, whose particles meet and grow necks over the
-    temperature profile (solvers/sinter.py). Returns (labels, info) of the periodic box it ends in: the spheres where
-    they went, the neck of every contact (info["necks"], read by the meshes and the rasters) and the record of the
-    process (info["sintered"])."""
-    from .solvers import sinter as SI
-    t0 = time.time()
-    rv, table, phases = spec["rve"], spec["labels"], spec["phases"]
-    N, h = int(plan["N"]), float(plan["h_um"])
-    gph = ginfo_phases_spec(spec)
-    parts = {k: np.asarray(v).copy() for k, v in ginfo["particles"].items() if k in ("codes", "P", "R", "phase", "axes", "centers")}
-    X, R = np.asarray(parts["centers"], float), np.asarray(parts["P"], float)[:, 0].copy()
-    L = np.full(3, N * h)
-    use = sorted({int(q) for q in parts["phase"]})
-    props = [phases[q]["props"] for q in use]
-    mat = np.array([use.index(int(q)) for q in parts["phase"]], np.int64)
-    constraint = rv["sint_constraint"]
-    prof = SI.Profile([(60.0 * a, b) for a, b in rv["sint_profile"]])
-    array = len(R) <= 2 or bool(rv.get("periodic_array"))
-    name = "Structure generation · sintering"
-    log(f"  sintering: {len(R)} spheres; " + " -> ".join(f"{b:g} °C at {a:g} min" for a, b in rv["sint_profile"])
-        + f"; {dict(free='free to shrink', film='shrinks along z only (a film on a substrate)', fixed='held at its size')[constraint]}")
-    frames, series = [], {k: [] for k in ("time_s", "T_C", "density", "neck", "neck_p10", "neck_p90", "contacts",
-                                          "shrink_x", "shrink_y", "shrink_z", "sigma_rel_x", "sigma_rel_y", "sigma_rel_z")}
-    V = 4 / 3 * np.pi * float((R ** 3).sum())
-    phi0 = V / float(np.prod(L))
-    paste_box = [N * h] * 3
-
-    # the player's grid: finer than the solver's while the box stays small to draw
-    fine = max(1, min(4, int(200 // max(N, 1))))
-    hd = h / fine
-
-    def draw(X, R, L, nk=None):
-        """The voxels of a state for the step player: labels and neck codes."""
-        shp = [max(4, int(round(v / hd))) for v in L]
-        s = np.array([n * hd for n in shp]) / L
-        p = dict(parts, centers=np.mod(X, L) * s, P=np.column_stack([R * float(np.cbrt(np.prod(s)))] + [parts["P"][:, k] for k in
-                                                                                                       range(1, parts["P"].shape[1])]))
-        inf = {"particles": p, "planes": ginfo["planes"], "film": False}
-        own, ph_of = GEN.rasterize_owner(shp[0], hd, inf, gph, shape=shp)
-        code = np.zeros(own.shape, np.uint8)
-        if nk is not None:
-            inf["necks"] = dict(nk, R=p["P"][:, 0], rec=np.zeros(len(R)))
-            code = SI.paint_necks(own, hd, inf)
-        lut = np.where(ph_of >= 0, ph_of + 1, 0).astype(np.uint8)
-        lut[0] = 0
-        return lut[own], code, [n * hd for n in shp]
-
-    def keep_frame(stage, X, R, L, nk=None, **q):
-        if steps_dir is None:
-            return
-        lab, code, Lv = draw(X, R, L, nk)
-        f = SI.step_faces(lab, code, Lv)
-        f["vol"] = SI.step_files(steps_dir, len(frames), lab, code)
-        f.update(stage=stage, **q)
-        frames.append(f)
-    if steps_dir:
-        shutil.rmtree(steps_dir, ignore_errors=True)
-    # ---- the liquid leaves: the spheres meet
-    green, z0 = phi0, None
-    if not array:
-        limit = 0.995
-        try:
-            from .solvers.viscosity import rcp_farr_groot
-            limit = float(rcp_farr_groot(2 * R, R ** 3 / float((R ** 3).sum())))
-        except Exception:                                            # noqa: BLE001
-            pass
-        want = rv["sint_green"] / 100.0 if rv["sint_green"] else max(phi0, 0.97 * limit)
-        event("stage", name=name, detail=f"the liquid leaves: {100 * phi0:.1f} -> {100 * want:.1f} vol% of solids",
-              progress=prog.sub(0.2))
-        if want < phi0 - 1e-3:
-            log(f"   !! the solids content after the liquid left ({100 * want:.1f} vol%) is below the recipe's "
-                f"({100 * phi0:.1f} vol%): the recipe's is kept")
-            want = phi0
-        X, L, green, fr = SI.consolidate(X, R, L, want, seed=seed, should_stop=should_stop,
-                                         progress=lambda p: event("stage", name=name, detail=f"the liquid leaves: {100 * p:.1f} vol% "
-                                                                  f"of solids", progress=prog.sub(0.2 + 0.2 * (p - phi0) / max(want - phi0, 1e-6))))
-        for k in np.unique(np.round(np.linspace(0, len(fr) - 1, 4 if len(fr) > 3 else len(fr))).astype(int)):
-            keep_frame("drying", fr[k][1], R, fr[k][2], density=fr[k][0], neck=0.0, time_s=None, T_C=None)
-        X, z0 = SI.cohere(X, R, L, rv["sint_contacts"])
-        log(f"  the liquid left: {100 * phi0:.2f} -> {100 * green:.2f} vol% of solids"
-            + (f" (jammed below the {100 * want:.1f} asked for)" if green < want - 2e-3 else "")
-            + f", {z0:.2f} contacts per particle")
-    else:
-        X, L = SI.touch(X, R, L)
-        # the cell repeated until every contact joins two different spheres: necks are drawn between pairs
-        m = np.maximum(1, np.ceil(4.2 * R.max() / L)).astype(int)
-        if m.max() > 1:
-            sh = np.stack(np.meshgrid(*[np.arange(k) for k in m], indexing="ij"), -1).reshape(-1, 3) * L
-            X = (X[None] + sh[:, None]).reshape(-1, 3)
-            R, mat = np.tile(R, len(sh)), np.tile(mat, len(sh))
-            parts = {k: np.tile(v, (len(sh),) + (1,) * (v.ndim - 1)) for k, v in parts.items()}
-            L, V = L * m, V * len(sh)
-            log(f"  the array's cell is repeated {' × '.join(str(k) for k in m)}: {len(R)} spheres")
-        green = phi0 = V / float(np.prod(L))
-        paste_box = [float(v) for v in L]
-        keep_frame("sintering", X, R, L, density=phi0, neck=0.0, time_s=0.0, T_C=prof(0.0))
-    # ---- the necks
-    s = SI.Sinter(X, R, L, props, mat=mat, rate=rv["sint_rate"], constraint=constraint, pressure_Pa=1e6 * rv["sint_pressure_MPa"])
-    L1 = s.L.copy()
-    stop = rv["sint_stop"] / 100.0 if rv["sint_stop"] else 0.95
-    last = {"neck": 0.0, "rho": s.density(), "log": time.time()}
-
-    def record(s, force=False):
-        xr = s.x / np.minimum(s.R[s.I], s.R[s.J]) if len(s.x) else np.zeros(1)
-        m, rho = float(xr.mean()), s.density()
-        n = len(series["time_s"])
-        # points of the curves: where the neck, the density or the time moved on
-        if not force and n and abs(m - series["neck"][-1]) < 0.004 and abs(rho - series["density"][-1]) < 0.002 and (
-                s.t < 1.15 * series["time_s"][-1]):
-            return
-        g = SI.conductance(s)
-        sh = 1 - s.L / L1
-        for k, v in zip(series, (s.t, prof(s.t), rho, m, float(np.quantile(xr, .1)), float(np.quantile(xr, .9)), 2 * len(s.x) / s.N,
-                                 sh[0], sh[1], sh[2], g[0], g[1], g[2])):
-            series[k].append(float(v))
-        if force or m - last["neck"] > 0.08 or rho - last["rho"] > 0.03:
-            last.update(neck=m, rho=rho)
-            ptr, idx, w, grow = SI.joined(s, s.R)
-            keep_frame("sintering", s.X, s.R, s.L, dict(ptr=ptr, idx=idx, w=w, grow=grow), density=rho, neck=m, time_s=s.t, T_C=prof(s.t))
-        if time.time() - last["log"] > 1.0:
-            last["log"] = time.time()
-            event("stage", name=name, detail=f"{prof(s.t):.0f} °C, {s.t / 60:.4g} of {prof.end / 60:g} min · neck {m:.3f} of the radius · "
-                  f"density {100 * rho:.1f} %", progress=prog.sub(0.4 + 0.6 * min(0.99, max(s.t / prof.end, (rho - green) / max(stop - green, 1e-6)
-                                                                                       if rv["sint_stop"] else 0.0))))
-    record(s, True)
-    s.run(prof, rho_max=stop, on_step=record, should_stop=should_stop)
-    record(s, True)
-    # ---- the box on the solvers' grid: every length scaled by less than half a voxel in the box's edge
-    rho = s.density()
-    shp = [max(4, int(round(v / h))) for v in s.L]
-    if constraint == "free":
-        shp = [shp[0]] * 3
-    fit = np.array([n * h for n in shp]) / s.L
-    f1 = float(np.cbrt(np.prod(fit)))
-    # what the overlaps took went to the necks: the radii at which the union of the spheres holds the solid
-    lo_, hi_ = 1.0, 1.0
-    while hi_ < 1.3 and SI.union_fraction(s.X, s.R * hi_, s.L) < rho:
-        lo_, hi_ = hi_, 1.05 * hi_
-    for _ in range(9 if hi_ > 1.0 else 0):
-        f2 = 0.5 * (lo_ + hi_)
-        lo_, hi_ = (f2, hi_) if SI.union_fraction(s.X, s.R * f2, s.L) < rho else (lo_, f2)
-    f2 = 0.5 * (lo_ + hi_)
-    r = s.R * f1 * f2
-    s.X, s.r, s.L, s.x = np.mod(s.X, s.L) * fit, s.r * fit, s.L * fit, s.x * f1
-    ptr, idx, w, grow = SI.joined(s, r)
-    newp = dict(parts, centers=np.ascontiguousarray(s.X), P=np.ascontiguousarray(np.column_stack([r] + [parts["P"][:, k] for k in range(1, parts["P"].shape[1])])))
-    info = {"particles": newp, "planes": ginfo["planes"], "poly_meta": ginfo.get("poly_meta"), "film": False, "N": shp[0], "h_um": h,
-            "L_um": shp[0] * h}
-    Lg, gper = np.array([n * h for n in shp], float), np.array([True, True, True])
-    rec = np.zeros(len(r))
-    content = None
-    if grow > 0:
-        nk, content = TF.keep_content(info, (ptr, idx, w, np.zeros(len(r))), grow, Lg, gper, keep=True)
-        rec = nk[3]
-    info["necks"] = {"ptr": ptr, "idx": idx, "w": w, "grow": grow, "rec": rec, "R": r,
-                     "x_med": float(np.median(s.x)) if len(s.x) else 0.0, "x": getattr(s, "x_of_pairs", None)}
-    if shp[2] != shp[0]:
-        info["shape"] = list(shp)
-    own, ph_of = GEN.rasterize_owner(shp[0], h, info, gph, shape=shp)
-    lut = np.where(ph_of >= 0, ph_of + 1, 0).astype(np.uint8)
-    lut[0] = 0
-    lab = lut[own]
-    net_of = GEN._phase_arrays(gph, "keep")[1]
-    cf = np.zeros(own.shape, np.uint8)
-    n_contact = int(GEN.contact_faces(own, ph_of, net_of, cf, True))
-    n_touch = GEN.touching_pairs(own, ph_of, net_of, True)
-    counts = np.bincount(lab.ravel(), minlength=len(phases) + 1)
-    pinfo = []
-    for i in range(len(phases)):
-        m = lab == (i + 1)
-        faces = sum(int(np.count_nonzero(m != np.roll(m, -1, axis=ax))) for ax in range(3))
-        old = dict(ginfo["phases"][i])
-        old.update({"vf_voxel": float(counts[i + 1] / lab.size), "surface_voxel_um2": faces * h * h, "surface_true_um2": None,
-                    "n_particles": int(np.count_nonzero(newp["phase"] == i))})
-        pinfo.append(old)
-    xr = s.x / np.minimum(s.R[s.I], s.R[s.J]) / f1 if len(s.x) else np.zeros(0)
-    vox_r = s.x / h
-    info.update({"phases": pinfo, "contact_faces": n_contact, "touching_pairs": n_touch, "contacts_mode": "keep", "contacts_removed": 0,
-                 "contact_mask": cf if ginfo.get("contact_mask") is not None else None, "voxel_conflicts": 0,
-                 "route": ginfo["route"] + f", the liquid removed to {100 * green:.1f} vol%, sintered to {100 * rho:.1f} %",
-                 "seconds": float(ginfo.get("seconds", 0.0)) + time.time() - t0})
-    solid = float((lab > 0).mean())
-    info["sintered"] = {
-        "phi0": phi0, "green": green, "density": rho, "profile": [list(q) for q in rv["sint_profile"]], "constraint": constraint,
-        "rate": rv["sint_rate"], "stopped_at_density": bool(rv["sint_stop"] and rho >= stop - 1e-6), "time_s": s.t, "z0": z0,
-        "neck_mean": float(xr.mean()) if len(xr) else 0.0, "neck_hist": np.histogram(xr, bins=np.linspace(0, 1, 26))[0].tolist() if len(xr) else [],
-        "neck_um": float(s.x.mean()) / f1 if len(s.x) else 0.0, "contacts_per_particle": 2 * len(s.x) / s.N, "n": s.N,
-        "shrink": [series["shrink_x"][-1], series["shrink_y"][-1], series["shrink_z"][-1]], "box0_um": paste_box, "box_um": [n * h for n in shp],
-        "neck_voxels": float(np.median(vox_r)) if len(vox_r) else 0.0, "voxel_solid": solid, "content": content, "dihedral": s.psi,
-        "constants": {phases[q]["name"]: {k: phases[q]["props"].get(k) for k in SI.KEYS} for q in use},
-        "steps": s.steps, "seconds": time.time() - t0, "series": series, "frames": frames, "array": array, "step_h_um": hd}
-    log(f"  sintered: density {100 * green:.1f} -> {100 * rho:.1f} %, neck {info['sintered']['neck_mean']:.3f} of the particle radius "
-        f"(mean over {len(s.x)} contacts, {info['sintered']['contacts_per_particle']:.2f} per particle), linear shrinkage "
-        + " / ".join(f"{100 * v:.2f}" for v in info["sintered"]["shrink"]) + f" % (x / y / z); {s.steps} steps, {time.time() - t0:.0f} s; "
-        f"box {' × '.join(str(n) for n in shp)} voxels")
-    if len(vox_r) and info["sintered"]["neck_voxels"] < 5:
-        log(f"   the necks' radius spans {info['sintered']['neck_voxels']:.1f} voxels (median): the voxels cannot resolve them - at 1.9 voxels "
-            f"they conduct 2.4 times too well, at 5 and more as the FEM; the tetrahedral FEM cuts every neck at its own size")
-    return lab, info
-
-
 def ginfo_phases_spec(spec):
     """The generator's phase dicts of a spec (the press redraws its film with them)."""
     return [dict(ph) for ph in _generator_phases(spec)]
@@ -1211,7 +993,7 @@ def contact_network(spec, geo, mesh, labels, log):
         meant = np.array([bool(gen[q].get("overlap")) if q < len(gen) else False for q in gph], bool)
         keep &= ~(meant[pr["a"]] & meant[pr["b"]]) | (pr["gap"] > 0)
         o = spec["options"]
-        if float(o.get("tet_neck", 0.0)) > 0 or ginfo.get("necks") is not None:
+        if float(o.get("tet_neck", 0.0)) > 0:
             law = (float(o["tet_neck_ref_um"]), float(o.get("tet_neck_exp", 2.0 / 3.0))) if o.get("tet_neck_ref_um") else None
             nk, _ = TF.neck_pairs(ginfo, float(o["tet_neck"]), Lg, gper, law)
             bk = TF._bonded_keys(nk, len(gph))
@@ -1219,25 +1001,6 @@ def contact_network(spec, geo, mesh, labels, log):
                 key_ = np.minimum(pr["a"], pr["b"]) * (len(gph) + 1) + np.maximum(pr["a"], pr["b"])
                 keep &= ~np.isin(key_, bk)
         joined = (pr["a"][~keep], pr["b"][~keep], pr["dvec"][~keep])
-        nks = ginfo.get("necks")
-        if nks is not None:
-            # a sintered structure: the necks are its contacts, other pairs stay apart. Cut by the mesh, or - finer than its
-            # cells (as_contacts, _neck_levels) - contact elements of their own radius
-            keep[:] = False
-            if nks.get("as_contacts") and nks.get("x") is not None:
-                a_ = np.repeat(np.arange(len(gph)), np.diff(nks["ptr"]))
-                b_ = np.asarray(nks["idx"], np.int64)[:len(a_)]
-                m_ = a_ < b_
-                kn, xn = (a_ * (len(gph) + 1) + b_)[m_], np.asarray(nks["x"], float)[m_]
-                o_ = np.argsort(kn)
-                kn, xn = kn[o_], xn[o_]
-                kp = np.minimum(pr["a"], pr["b"]) * (len(gph) + 1) + np.maximum(pr["a"], pr["b"])
-                at = np.minimum(np.searchsorted(kn, kp), max(len(kn) - 1, 0))
-                keep = kn[at] == kp if len(kn) else keep
-                # a neck is not a spot between two half-spaces: its own length and the particle's size cost it (NECK_SPOT)
-                sp = xn[at] if len(kn) else np.zeros(len(kp))
-                pr = dict(pr, spot=sp / (1.0 + NECK_SPOT * (sp / np.minimum(pr["ra"], pr["rb"])) ** 2))
-                joined = (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)))
         if not keep.all():
             pr = {k: (v[keep] if isinstance(v, np.ndarray) and len(v) == len(keep) else v) for k, v in pr.items()}
     else:
@@ -1270,17 +1033,12 @@ def contact_network(spec, geo, mesh, labels, log):
     planes_, nfaces_ = ginfo["planes"]
     zmax = CT.z_max(parts["codes"][idx], np.asarray(parts["P"])[idx], planes_, nfaces_) if len(idx) else CT.Z_MAX
     sel, info = CT.choose(pr, rule, t0, phi, phi_m, joined=len(joined[0]), zmax=zmax)
-    if pr.get("spot") is not None:
-        sel = np.arange(len(pr["a"]))                                # every neck
-        info.update(n_contacts=len(sel), Z=2.0 * len(sel) / max(len(idx), 1), short=False)
-    a_spot = (pr["spot"][sel] if pr.get("spot") is not None else CT.spot_radius(pr["ra"][sel], pr["rb"][sel], t0)) if len(sel) else np.zeros(0)
+    a_spot = CT.spot_radius(pr["ra"][sel], pr["rb"][sel], t0) if len(sel) else np.zeros(0)
     info["spot_um"] = float(np.median(a_spot)) if len(a_spot) else None
     if rule == "auto":
         how = (f"Auto: Z = Z_max φ / φ_m = {info['Z_max']:.3g} x {phi:.3f} / {phi_m:.3f} ({phi_m_how}) = "
                f"{info['Z_target']:.2f} contacts per particle (Bueche 1972, Janzen 1975; Z_max 6 for spheres, up to 10 for "
                f"elongated or flat particles, Donev 2004; a network forms at Gurland's 1.5, φ_c = {info['phi_c']:.3f})")
-    elif pr.get("spot") is not None:
-        how = "the necks of the sintered structure, each a contact element of its own radius"
     elif rule == "touching":
         how = "the pairs the structure has touching only (films of at most 1.5 t0)"
     else:
@@ -1301,12 +1059,6 @@ def contact_network(spec, geo, mesh, labels, log):
                           "lab_of_phase": lab_of_phase, "rule": rule, "phi": phi, "phi_m": phi_m, "Lg": Lg,
                           "gper": gper, "set": cset}
     return geo["contact_net"]
-
-
-# a neck of radius x as a contact element: the spot x / (1 + NECK_SPOT (x / R)^2). Against converged meshes that cut the necks
-# (2026-12-25), a spot of x itself read +5.6 / +14 % in random packings (necks 0.29 / 0.44 R) and 0 to +3 % in a cubic
-# lattice (0.15 to 0.4 R): with 0.4 the elements lie within 5 % of both up to 0.35 R, where they are used
-NECK_SPOT, NECK_SPOT_MAX = 0.4, 0.35
 
 
 def _contact_patches(net, mesh, ginfo):
@@ -1869,87 +1621,6 @@ def _moisture_entry(spec, opts, table, realisations, results_first, checks):
                        "note": "Impermeable fillers can only slow the diffusion down (D*/D_matrix <= 1); Maxwell is "
                                "the dilute-sphere value, contacts and shape lower it further"})
     return entry
-
-def _cure_solve(labels, table, spec, h_um, vf_labels, prog, log, event, should_stop, res_r, mesh=None, elinks=None):
-    """The cure of the matrix over the oven's profile (solvers/curing.py): conversion, temperature through the part, Tg and
-    the strain of the resin alone; with fillers, the strain of the compound too. The compound's response is linear in the
-    resin's strain and in the fillers' expansion, so two eigenstrain solves of the RVE per state of the resin (glassy;
-    rubbery where E above Tg is given) carry the whole history."""
-    from .solvers import curing as CU
-    cu = spec["options"]["cure"]
-    pr = dict(table[0]["props"])
-    rho = S.label_values(table, "rho")
-    cp = S.label_values(table, "cp")
-    f = np.asarray(vf_labels, float)
-    rho_c = float((f * rho).sum())
-    cp_c = float((f * rho * cp).sum()) / max(rho_c, 1e-12)
-    w_m = float(f[0] * rho[0]) / max(rho_c, 1e-12)
-    km = float(pr.get("k") or 0.2)
-    phi = 1.0 - float(f[0])
-    k, k_src = km, "the resin's"
-    if res_r.get("thermal") is not None and res_r["thermal"].get("tensor") is not None:
-        k, k_src = float(np.nanmean(np.diag(np.asarray(res_r["thermal"]["tensor"], float)))), "computed in this run"
-    elif phi > 0:
-        kv = S.label_values(table, "k")
-        kf = float((f[1:] * kv[1:]).sum()) / phi
-        k, k_src = km * (kf + 2 * km + 2 * phi * (kf - km)) / (kf + 2 * km - phi * (kf - km)), "Maxwell's estimate"
-    heat = 1e3 * float(pr.get("cure_dH") or 0.0) * w_m
-    prog.stage("Curing", f"{cu['thickness_mm']:g} mm part, {cu['profile'][-1][0]:g} min", units=0.2)
-    out = CU.run([(60.0 * a, b) for a, b in cu["profile"]], pr, cu["thickness_mm"], cu["h_conv"], k, 1e3 * rho_c, cp_c, heat)
-    prog.end()
-    comp = None
-    E, nu, al = (np.asarray(S.label_values(table, q), float) for q in ("E", "nu", "alpha"))
-    solid = [i for i in range(1, len(table)) if f[i] > 0 and E[i] > 0]
-    if cu["composite"] and solid and E[0] > 0 and not spec["rve"].get("film") and not spec.get("matrix_regions"):
-        try:
-            import numba
-            workers = int(numba.get_num_threads())
-        except Exception:                                                # noqa: BLE001
-            workers = -1
-
-        def state(E_, nu_, C, name, bbar):
-            got = []
-            for tag, a in (("the resin's strain", np.where(np.arange(len(table)) == 0, 1000.0, 0.0)),
-                           ("the fillers' expansion", np.where(np.arange(len(table)) == 0, 0.0, al))):
-                note = lambda *q: event("solver", name=f"Cure shrinkage, {name}: {tag}", it=q[-2], res=q[-1], target=1e-6,   # noqa: E731
-                                        progress=None)
-                if mesh is not None:
-                    r = TE.homogenize(mesh, E_, nu_, a, tol=1e-6, should_stop=should_stop, C_known=C,
-                                      loads=["th"] if C is not None else None, progress=note,
-                                      links=elinks(E_, nu_) if elinks is not None else None)
-                else:
-                    r = FA.homogenize(labels, E_, nu_, a, tol=1e-6, workers=workers, should_stop=should_stop, C_known=C,
-                                      films=_el_films(labels, log), progress=note, bbar=bbar)
-                C = r["C"]
-                got.append(np.asarray(r["alpha"], float)[:3])
-            return float(got[0].mean()) / 1000.0, float(got[1].mean()) * 1e-6, (got[0] / 1000.0).tolist()
-        prog.stage("Cure shrinkage of the compound", "the resin glassy" + (" and rubbery" if pr.get("E_r") else ""),
-                   units=5.0 if pr.get("E_r") else 2.0)
-        glass = state(E, nu, (res_r.get("cte") or {}).get("C"), "glassy resin", False)
-        rubber = glass
-        if pr.get("E_r"):
-            E2, nu2 = E.copy(), nu.copy()
-            E2[0], nu2[0] = float(pr["E_r"]), NU_RUBBERY
-            rubber = state(E2, nu2, None, "rubbery resin", True)
-        out["strain_compound"] = CU.compound_strain(out, glass, rubber)
-        S_v = float(pr.get("cure_shrink") or 0.0) / 100.0
-        comp = {"A_glass": glass[0], "B_glass_1_K": glass[1], "A_rubber": rubber[0], "B_rubber_1_K": rubber[1],
-                "A_glass_xyz": glass[2], "A_rubber_xyz": rubber[2], "rubbery": bool(pr.get("E_r")),
-                "strain_end": float(out["strain_compound"][-1]), "method": "tet-fe" if mesh is not None else "fans",
-                "solids_before": phi, "solids_after": phi / (phi + (1 - phi) * (1 - S_v)) if S_v else None}
-        prog.end()
-    out = CU.thin(out, 500)
-    out.update(title="Curing", profile=[list(q) for q in cu["profile"]], thickness_mm=cu["thickness_mm"], h_conv=cu["h_conv"], k=k,
-               k_source=k_src, rho=rho_c, cp=cp_c, heat_J_g=heat / 1e3, resin_weight_share=w_m, composite=comp, resin=table[0]["name"],
-               constants={q: pr.get(q) for q in M.OPTIONAL_META if q.startswith("cure_") or q in ("tg", "alpha2", "alpha2_gel", "gel_alpha")
-                          if pr.get(q) not in (None, "")},
-               has_shrinkage=pr.get("cure_shrink") not in (None, "") or pr.get("cure_shrink_set") not in (None, ""))
-    log(f"    curing: conversion {out['X_end']:.3f} at mid-plane, hottest {out['T_max_C']:.1f} °C ({out['overshoot_K']:+.1f} K above the "
-        f"oven)" + (f", Tg {out['Tg_end_C']:.1f} °C" if out.get("Tg_end_C") is not None else "")
-        + f", strain of the resin {100 * out['strain_end']:+.3f} %"
-        + (f", of the compound {100 * comp['strain_end']:+.3f} %" if comp else ""))
-    return {q: (v.tolist() if isinstance(v, np.ndarray) else v) for q, v in out.items()}
-
 
 def _dem_radii(spec, solid, n_target, seed=11):
     """Sphere radii (m) and phase of each particle for the particle dynamics:
@@ -4074,50 +3745,6 @@ def film_t0(spec, ginfo=None):
     return t0 * 1e-3, why
 
 
-# the memory of a solve on the tetrahedral mesh per tetrahedron, bytes (measured 2026-12-25: 150-250 heat or current;
-# stress about three times it) and the tetrahedra a leaf of the octree becomes in a necked packing
-NECK_TET_BYTES, NECK_TETS_PER_LEAF = (250, 800), 30
-
-
-def _neck_levels(geo, spec, h_um, res, log):
-    """(halvings of the voxel, further levels at the contacts) of the graded mesh of a sintered structure: the cells at
-    the contacts at most 0.4 of the median neck radius x and 1.3 x^2 / R (the gap beside a small neck is thin). A cubic
-    lattice of spheres with necks of 0.138 R: +10 % with cells of 0.05 R, +1 % with 0.025 R, converged with 0.0125 R; 638
-    spheres with necks of 0.76 R: -2.4 % with 2.8 cells across a neck's radius against 5.6. Where that mesh would not fit
-    half the free memory, small necks become contact elements of their radius (Holm's constriction 1 / (2 sigma x), the
-    spreading the mesh carries taken off; contacts.py) on a mesh that resolves the particles, and the log says so."""
-    nk = geo["ginfo"]["necks"]
-    x_n = float(nk["x_med"])
-    want = min(x_n / 2.5, 1.3 * x_n ** 2 / float(np.median(nk["R"])))
-    k = int(np.clip(math.ceil(math.log2(max(h_um / want, 1e-9)) - 1e-9), 0, 3))
-    try:
-        import psutil
-        free = psutil.virtual_memory().available
-    except Exception:                                                    # noqa: BLE001
-        free = 8e9
-    lim = 0.5 * free / NECK_TET_BYTES[1 if {"cte", "mechtest"} & set(spec["analyses"]) else 0] / NECK_TETS_PER_LEAF
-    while True:
-        near = max(0, int(TM.plan(geo["N"], h_um, geo["ginfo"], nz=geo.get("nz"), res=res, refine=k)[3].min()))
-        cell = h_um / 2 ** k
-        while near > 0 and 2 * cell <= want:
-            near, cell = near - 1, 2 * cell
-        n, _ = TM.count_cells(geo["N"], h_um, geo["ginfo"], nz=geo.get("nz"), res=res, refine=k, contact=near)
-        if n <= lim or k == 0:
-            break
-        k -= 1
-    if n > lim and near > 0:
-        near, cell = near - 1, 2 * cell
-    nk["as_contacts"] = bool(cell > 1.35 * want and x_n / float(np.median(nk["R"])) < NECK_SPOT_MAX)
-    if nk["as_contacts"]:
-        k, near = 0, 0
-        log(f"    necks finer than the mesh can cut in this memory (cells of {cell:.3g} µm, {want:.3g} µm needed for the median neck radius "
-            f"of {x_n:.3g} µm): every neck is a contact element of its own radius")
-        return k, near
-    log(f"    mesh at the necks: cells of {cell:.3g} µm, {x_n / cell:.1f} across the median neck radius of {x_n:.3g} µm"
-        + ("" if cell <= 1.01 * want else f" ({want:.3g} µm asked for; more free memory, a smaller box or a finer voxel gives it)"))
-    return k, near
-
-
 def _tet_build(geo, spec, h_um, log, split=None):
     """The body-fitted mesh of the run, made once and kept in geo (options.tet_mesh: on the lattice of the voxel
     corners, or graded by the particles' sizes). split: the phases whose particle-matrix interfaces carry a thermal
@@ -4137,11 +3764,7 @@ def _tet_build(geo, spec, h_um, log, split=None):
         kw = dict(nz=geo.get("nz"), log=log, neck=float(o.get("tet_neck", 0.0)), neck_law=law,
                   neck_keep=o.get("tet_neck_volume", "keep") != "add", overlap=o.get("tet_overlap", "separate"), split_phases=set(split or ()), t0_um=t0_um)
         res = tet_res(spec)
-        mode, ref, near = o.get("tet_mesh", "auto"), o.get("tet_refine", "auto"), int(o.get("tet_contact", 0))
-        x_n = float((geo["ginfo"].get("necks") or {}).get("x_med") or 0.0)
-        if x_n > 0 and mode != "lattice" and ref in (None, "auto") and not near:
-            mode = "graded"
-            ref, near = _neck_levels(geo, spec, h_um, res, log)
+        mode, ref = o.get("tet_mesh", "auto"), o.get("tet_refine", "auto")
         if mode == "auto":
             # the graded octree where it saves; its finest cell the voxel, so that it is never finer than the
             # lattice and its surfaces carry res cells across each particle (at most the voxel's resolution)
@@ -4161,7 +3784,8 @@ def _tet_build(geo, spec, h_um, log, split=None):
                     f"tetrahedra or better), {res:g} cells across a particle's smallest dimension")
         if mode == "graded":
             geo[key] = TM.build_mesh(geo["N"], h_um, geo["ginfo"], geo["gen_phases"], mats,
-                                     res=res, refine=None if ref in (None, "auto") else int(ref), contact=near, **kw)
+                                     res=res, refine=None if ref in (None, "auto") else int(ref),
+                                     contact=int(o.get("tet_contact", 0)), **kw)
         else:
             geo[key] = TF.build_mesh(geo["N"], h_um, geo["ginfo"], geo["gen_phases"], mats, **kw)
     return geo[key]
@@ -4527,8 +4151,7 @@ def _fine_grid(spec, ginfo, gen_phases, N, h, n_max):
     """The same particles drawn on a 1.5x finer grid: {labels, N, h, nz}, or
     the reason it cannot be drawn."""
     if ginfo.get("shape"):
-        return ("the box that shrank along z only is not redrawn on another grid" if ginfo.get("sintered") else
-                "the compressed structure is not redrawn on another grid (its resins and pores flowed there)")
+        return "the compressed structure is not redrawn on another grid (its resins and pores flowed there)"
     Nf = int(round(1.5 * N / 2.0)) * 2
     if n_max and Nf > n_max:
         return f"the finer grid ({Nf}³) would exceed the grid limit {n_max}³"
@@ -5764,8 +5387,6 @@ def _isotropic_structure(spec):
     # sections and matrix regions layer the RVE on purpose
     if spec.get("matrix_regions") or any(ph.get("section") for ph in spec["phases"]):
         return False
-    if (spec.get("rve") or {}).get("arrangement") == "sintered" and spec["rve"].get("sint_constraint") == "film":
-        return False                                                 # it shrank along z alone
     return all(ph["shape"] in ("sphere",) + G.NON_PARTICLE or ph["orientation"]["mode"] == "iso"
                for ph in spec["phases"])
 
@@ -6010,7 +5631,6 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         + (0.5 * len(dirs) if "tortuosity" in need else 0.0) \
         + (0.5 * len(dirs) + 1.0 if "moisture" in need else 0.0) \
         + (3.0 / seeds if "thermomech" in need else 0.0) \
-        + (5.2 / seeds if "cure" in need else 0.0) \
         + ((1.0 + 0.25 * len(opts["joule"]["values"])) / seeds if "joule" in need else 0.0) \
         + (3.0 if ("cte" in need and opts.get("above_tg")) else 0.0)         + (4.0 if "viscosity" in need else 0.0)         + (4.0 if spec["rve"].get("arrangement") == "sheared" else 0.0)
     vdem = opts["viscosity"]["dem"]
@@ -6085,7 +5705,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                        "backend": backend, "analyses": sorted(p_.keys()), "spec": spec, "plan": plan,
                        "versions": live_box.setdefault("versions", backend_versions()),
                        "realisations": realisations + [rinfo], "composition": comp_, "properties": p_,
-                       "checks": chk, "headline": headline_numbers(p_, comp_, realisations + [rinfo]), "figures": dict(live_box["figs"]),
+                       "checks": chk, "headline": headline_numbers(p_, comp_), "figures": dict(live_box["figs"]),
                        "view": True, "preview": bool(spec.get("preview")),
                        "check_counts": {s_: sum(1 for c in chk if c["status"] == s_) for s_ in ("pass", "warn", "fail")}}
             _dump(os.path.join(out_dir, "result.partial.json"), _clean(partial))
@@ -6541,17 +6161,6 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                                "note": "Spanning along " + (", ".join(spans) if spans else "no direction")})
         if "moisture" in need and "moisture" in results_first:
             props["moisture"] = _moisture_entry(spec, opts, table, realisations, results_first, checks)
-        if "cure" in need and "cure" in results_first:
-            cr = results_first["cure"]
-            props["cure"] = cr
-            checks.append({"id": "cure_X", "group": "Curing", "label": "Conversion at the end, mid-plane", "value": cr["X_end"],
-                           "target": 0.95, "unit": "", "status": "pass" if cr["X_end"] >= 0.95 else "warn",
-                           "note": "" if cr["X_end"] >= 0.95 else "the resin is not fully cured: hotter or longer"})
-            if cr["overshoot_K"] > 5:
-                checks.append({"id": "cure_over", "group": "Curing", "label": "Exotherm: mid-plane above the oven",
-                               "value": cr["overshoot_K"], "target": 20.0, "unit": "K",
-                               "status": "pass" if cr["overshoot_K"] <= 20 else "warn",
-                               "note": "the heat of reaction leaves a thick part slowly: a lower ramp, a dwell or a thinner part"})
         if "thermomech" in need and "thermomech" in results_first:
             tmr = results_first["thermomech"]
             props["thermomech"] = {"title": "Thermal stress and warpage", **tmr}
@@ -6657,22 +6266,16 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         seed = spec["rve"]["seed"] + 1000 * r
         sheared = shear_key(spec)
         pressed = press_key(spec)
-        sintered = sinter_key(spec)
-        if sintered and plan.get("N_start"):
-            # every realisation starts from the paste's box (the one before ended in the box it shrank to)
-            N = int(plan["N_start"])
-            plan.update(N=N, L_um=N * h)
-            plan.pop("shape", None)
         prog.stage("Structure generation", f"realisation {r+1}/{seeds} · {_grid(N, Nz)} voxels"
                    + (f" · sheared to a strain of {sheared['strain']}" if sheared else "")
-                   + (f" · pressed by {pressed['compression']:g} %" if pressed else "") + (" · sintered" if sintered else ""),
-                   units=5.0 if (sheared or pressed or sintered) else 1.0)
+                   + (f" · pressed by {pressed['compression']:g} %" if pressed else ""),
+                   units=5.0 if (sheared or pressed) else 1.0)
         # the contact faces are kept whenever a contact resistance is set, not
         # only when this run solves heat: the structure stays the same one for
         # every selection of analyses
         want_cf = wants_contact_faces(spec)
         skey = structure_key(gen_phases, plan, contacts_key(opts), seed, want_cf, sheared=sheared,
-                             dispersion=spec["rve"].get("dispersion"), pressed=pressed, sintered=sintered)
+                             dispersion=spec["rve"].get("dispersion"), pressed=pressed)
         got = (load_structure([out_dir] + list(reuse.get("from") or []), skey)
                if opts.get("reuse_runs", True) and not spec.get("image") and not spec.get("particles_in") else None)
         if got is not None:
@@ -6694,7 +6297,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             if os.path.abspath(src) != os.path.abspath(out_dir):
                 save_structure(out_dir, skey, gen_labels, ginfo, ginfo.get("contact_mask"))
                 # the compression's steps in 3D come with its structure
-                ps = press_steps_ok(src, skey) if ((pressed or sintered) and first) else None
+                ps = press_steps_ok(src, skey) if (pressed and first) else None
                 if ps and not press_steps_ok(out_dir, skey):
                     try:
                         shutil.rmtree(os.path.join(out_dir, PRESS_STEPS), ignore_errors=True)
@@ -6739,12 +6342,9 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             if pressed:
                 gen_labels, ginfo = press_structure(spec, plan, gen_labels, ginfo, log, event, prog, should_stop,
                                                     steps_dir=os.path.join(out_dir, PRESS_STEPS) if first else None)
-            if sintered:
-                gen_labels, ginfo = sinter_structure(spec, plan, gen_labels, ginfo, seed, log, event, prog, should_stop,
-                                                     steps_dir=os.path.join(out_dir, PRESS_STEPS) if first else None)
-            if (pressed or sintered) and first and os.path.isdir(os.path.join(out_dir, PRESS_STEPS)):
-                with open(os.path.join(out_dir, PRESS_STEPS, "key.txt"), "w", encoding="utf-8") as fh:
-                    fh.write(skey)
+                if first and os.path.isdir(os.path.join(out_dir, PRESS_STEPS)):
+                    with open(os.path.join(out_dir, PRESS_STEPS, "key.txt"), "w", encoding="utf-8") as fh:
+                        fh.write(skey)
             try:
                 save_structure(out_dir, skey, gen_labels, ginfo, ginfo.get("contact_mask"))
             except Exception as e:                                   # noqa: BLE001
@@ -6754,14 +6354,6 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             # voxels of the same size: every solve from here takes its shape
             shp = [int(v) for v in ginfo["shape"]]
             plan.update(N=shp[0], shape=shp, L_um=shp[0] * h, box_um=[v * h for v in shp])
-        if sintered:
-            # the box the paste shrank to, on voxels of the same size; every realisation ends in its own
-            shp = [int(v) for v in gen_labels.shape]
-            N = shp[0]
-            plan.setdefault("N_start", int(plan["N"]))
-            plan.update(N=N, L_um=N * h, box_um=[v * h for v in shp])
-            if shp[2] != N:
-                plan["shape"] = shp
         # whatever made the structure: every particle drawn once more and the
         # voxels two particles claim counted (the labels keep one owner per
         # voxel, so an overlap does not show in them)
@@ -6821,7 +6413,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
             el_net = film_keep.get("net")
             del film_keep
         # the resin films of the voxel elasticity (5.17.3): made when a voxel elasticity solve first asks (_el_films)
-        if elastic_films_wanted(spec) and any(k in need for k in ("cte", "mechtest", "moisture", "thermomech", "cure")):
+        if elastic_films_wanted(spec) and any(k in need for k in ("cte", "mechtest", "moisture", "thermomech")):
             _EL_FILMS["ctx"] = {"spec": spec, "ginfo": ginfo, "gen_phases": gen_phases, "N": N, "Nz": Nz, "h": h,
                                 "own": own_r if own_r is not None and tuple(own_r.shape) == tuple(labels.shape) else None,
                                 "net": el_net}
@@ -6845,7 +6437,6 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                  "sheared": ginfo.get("sheared"),
                  "pressed": ({k: v for k, v in ginfo["pressed"].items() if k not in ("frames", "von_mises", "pressure")}
                              if ginfo.get("pressed") else None),
-                 "sintered": ({k: v for k, v in ginfo["sintered"].items() if k != "frames"} if ginfo.get("sintered") else None),
                  "dispersion": ginfo.get("dispersion"),
                  "sections": ginfo.get("sections"),
                  "phases": ginfo["phases"], "vf_labels": vf_labels.tolist(),
@@ -6878,11 +6469,6 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                                      "Compression", diverging=True)
                 except Exception as e:                               # noqa: BLE001
                     log(f"   (the compression could not be written for the viewer: {e})")
-            if (ginfo.get("sintered") or {}).get("frames"):
-                try:
-                    viewer.add_sinter_anim(ginfo["sintered"], table, steps_dir=press_steps_ok(out_dir, skey))
-                except Exception as e:                               # noqa: BLE001
-                    log(f"   (the sintering could not be written for the viewer: {e})")
             # The surfaces are built before any solve, so that every field is
             # read onto them from the solver's grid when it is added (at the
             # end only the browser volume's block means were left).
@@ -6917,8 +6503,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                     psd_ = GR.size_report(spec["phases"], gen_phases, ginfo)
                     rinfo["particle_sizes"] = psd_
                     rinfo["particle_files"] = GR.write_particle_files(out_dir, spec["phases"], gen_phases, ginfo, psd_)
-                    if not ginfo.get("sintered"):                     # sintered spheres are not those entered any more
-                        checks += GR.size_checks(psd_)
+                    checks += GR.size_checks(psd_)
                     for e_ in psd_.values():
                         d_ = next((x for x in e_["dimensions"] if x["key"] == (e_.get("basis") or "d")),
                                   e_["dimensions"][0])
@@ -7051,8 +6636,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                                      aniso=aniso_th)
 
         # ---- conduction-type properties ----------------------------------
-        tet_geo = ({"ginfo": ginfo, "gen_phases": gen_phases, "N": N, "table": table,
-                    "nz": int(ginfo["shape"][2]) if ginfo.get("necks") is not None and ginfo.get("shape") else Nz}
+        tet_geo = ({"ginfo": ginfo, "gen_phases": gen_phases, "N": N, "nz": Nz, "table": table}
                    if uses_tet(spec) else None)
         for key in COND:
             if key not in need:
@@ -7447,17 +7031,6 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
                                                 mesh=mesh_m, elinks=ef_m)
             event("partial", key="moisture", value=_clean([res_r["moisture"]["wt_pct"]]))
             live("moisture")
-
-        # ---- curing (first realisation) --------------------------------------
-        if "cure" in need and first:
-            mesh_c = _moisture_mesh(spec, tet_geo, res_r, h, log) if opts["cure"]["composite"] else None
-            ef_c = None
-            if mesh_c is not None:
-                ef_c = (tet_geo or {}).get("elinks") if "cte" in res_r else elastic_links_for(spec, tet_geo, mesh_c, labels, log)
-            res_r["cure"] = _cure_solve(labels, table, spec, h, vf_labels, prog, log, event, should_stop, res_r, mesh=mesh_c,
-                                        elinks=ef_c)
-            event("partial", key="cure", value=_clean([res_r["cure"]["X_end"]]))
-            live("cure")
 
         # ---- coupled analyses of the film (first realisation) ---------------
         if "thermomech" in need and first:
@@ -7951,7 +7524,7 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
         ids = {c.get("id") for c in checks}
         checks += [c for c in (prev.get("checks") or []) if c.get("id") not in ids]
         wanted = wanted | kept
-    headline = headline_numbers(props, composition, realisations)
+    headline = headline_numbers(props, composition)
     versions = backend_versions()
     if pool_box.get("pool") is not None:
         pool_box.pop("pool").close()
@@ -7982,22 +7555,13 @@ def run(form, out_dir, log=print, event=None, should_stop=None, limits=None):
     return _clean({k: summary[k] for k in ("name", "elapsed_s", "headline", "check_counts", "backend", "loading_short")})
 
 
-def headline_numbers(props, comp, realisations=None):
+def headline_numbers(props, comp):
     out = [{"key": "density", "label": "Density", "value": comp["density"], "unit": "g/cm³"}]
     if comp["porosity"] > 0:
         item = {"key": "porosity", "label": "Porosity", "value": 100 * comp["porosity"], "unit": "%"}
         if "porosity" in props:
             item["sub"] = f"open {100*props['porosity']['open']:.3g} % · closed {100*props['porosity']['closed']:.3g} %"
         out.append(item)
-    sn_ = [r_["sintered"] for r_ in realisations or [] if r_.get("sintered")]
-    if sn_:
-        m_ = lambda q: float(np.mean([q(v) for v in sn_]))                       # noqa: E731
-        out.append({"key": "sint_density", "label": "Relative density after sintering", "value": 100 * m_(lambda v: v["density"]), "unit": "%",
-                    "sub": f"{100 * m_(lambda v: v['green']):.4g} % once dried"})
-        out.append({"key": "sint_neck", "label": "Neck radius / particle radius", "value": m_(lambda v: v["neck_mean"]), "unit": "-",
-                    "sub": f"mean of the contacts, {m_(lambda v: v['contacts_per_particle']):.3g} per particle"})
-        out.append({"key": "sint_neck_um", "label": "Neck radius (mean)", "value": m_(lambda v: v["neck_um"]), "unit": "µm"})
-        out.append({"key": "sint_shrink", "label": "Linear shrinkage along z in sintering", "value": 100 * m_(lambda v: v["shrink"][2]), "unit": "%"})
     if "thermal" in props:
         out.append({"key": "k", "label": "Thermal conductivity", "value": props["thermal"]["iso"], "unit": "W/m·K",
                     "diag": props["thermal"]["diag"], "fv": props["thermal"].get("fv_iso")})
@@ -8055,17 +7619,6 @@ def headline_numbers(props, comp, realisations=None):
         if m.get("swelling") and m["swelling"].get("cme_eff"):
             out.append({"key": "cme", "label": "Moisture expansion CME", "value": float(np.mean(m["swelling"]["cme_eff"])),
                         "unit": "1/mass fr."})
-    if "cure" in props:
-        c_ = props["cure"]
-        out.append({"key": "cure_X", "label": "Conversion at the end of the cure", "value": 100 * c_["X_end"], "unit": "%",
-                    "sub": f"hottest {c_['T_max_C']:.4g} °C, {c_['overshoot_K']:+.3g} K above the oven"})
-        if c_.get("Tg_end_C") is not None:
-            out.append({"key": "cure_Tg", "label": "Glass transition after the cure", "value": c_["Tg_end_C"], "unit": "°C"})
-        cc_ = c_.get("composite")
-        out.append({"key": "cure_strain", "label": f"Strain at the end of the cure ({'compound' if cc_ else 'resin'})",
-                    "value": 100 * (cc_["strain_end"] if cc_ else c_["strain_end"]), "unit": "%",
-                    "sub": (f"resin alone {100 * c_['strain_end']:+.3g} %" if cc_ else
-                            f"chemical {100 * c_['strain_chem_end']:+.3g}, thermal {100 * c_['strain_therm_end']:+.3g}")})
     if "via" in props:
         v_ = props["via"]
         out.append({"key": "via_R", "label": "Through via: DC resistance per via", "value": v_["R_dc_mohm"], "unit": "mΩ",

@@ -26,7 +26,7 @@ button,input,select,textarea{font:inherit}
 .errs{color:var(--red);font-size:12px;white-space:pre-line}
 
 /* ------------------------------------------------------------ workspace */
-.ws{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:46px auto minmax(0,1fr) auto 26px;height:100vh}
+.ws{display:grid;grid-template-rows:46px auto minmax(0,1fr) auto 26px;height:100vh}
 
 /* title bar */
 .titlebar{display:flex;align-items:center;gap:10px;padding:0 12px;border-bottom:1px solid var(--line);background:#fff}
@@ -157,7 +157,6 @@ label.f .u{color:var(--muted);font-weight:400;margin-left:4px}
 .seg button.on{background:var(--accent);color:#fff}
 .seg.seg-wrap{display:flex;width:100%}
 .seg.seg-wrap button{flex:1 1 0;padding:0 6px;white-space:nowrap;font-size:11.5px}
-#arrSeg{display:grid;grid-template-columns:1fr 1fr}
 .switch{position:relative;display:inline-block;width:32px;height:18px;flex:0 0 auto}
 .switch input{opacity:0;width:0;height:0}
 .switch span{position:absolute;inset:0;background:#d0d7de;border-radius:18px;transition:.15s;cursor:pointer}
@@ -439,7 +438,6 @@ canvas.chart{display:block;width:100%}
 .mbody{overflow:auto;padding:10px 14px 16px}
 .toast{position:fixed;right:20px;bottom:40px;background:#1f2328;color:#fff;padding:9px 14px;border-radius:7px;box-shadow:0 6px 24px rgba(0,0,0,.25);z-index:200;max-width:520px;white-space:pre-line;font-size:12.5px}
 
-@media (max-width:1720px){.rbtn{width:70px;font-size:10.9px;padding-left:1px;padding-right:1px}.rgroup{padding:0 3px}}
 @media (max-width:1400px){.body{grid-template-columns:320px minmax(0,1fr) 270px}}
 @media (max-width:1180px){.body{grid-template-columns:300px minmax(0,1fr)}.rpanel{display:none}}
 

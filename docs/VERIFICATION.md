@@ -2,7 +2,7 @@
 
 The [README](../README.md) shows the benchmarks in one chart; this page lists the checks, the numbers and the sources.
 
-`5_SELF_TEST.bat` solves **182 problems with known solutions** (116 in the quick set) and compares the results with the
+`5_SELF_TEST.bat` solves **177 problems with known solutions** (111 in the quick set) and compares the results with the
 reference values. A selection:
 
 | Check | Reference | Result |
@@ -78,11 +78,6 @@ reference values. A selection:
 | Particle list: particles.csv of generated structures of every shape (bulk and film, two phases) drawn again | the generated structure | identical voxel for voxel |
 | One structure three ways: generated, drawn from its particles.csv, read from its structure_labels.tif | the generated voxels and conductivity; the particle dynamics from where the particles are, image against list | 185 spheres: identical voxels and conductivity; 185 found in the image; μr 8.51 (image) against 8.54 (list) |
 | Statistical RVE: realisations until the 95 % interval is within the target | stops at the target or the most allowed; whole-number DOE seeds | passed |
-| Sintering, one neck: copper spheres at 800 °C with published constants | Kuczynski's seven necks (1949) | −17 to +16 %, −4 % on average |
-| Sintering, a packing: dried from 35 to 60 vol%, then free or as a film | the solid's volume; a film shrinks along z only; a rate factor acts as a longer time | kept to 0.1 %; exact; within 1 % |
-| Sintering in one run: periodic array of copper spheres, neck 0.138 of the radius | the converged conductivity of the necked lattice, 0.1212 of copper's | 0.1216 |
-| Necks too small for the mesh, as contact elements of their radius (0.15 and 0.25 R) | gmsh + FEniCSx P2: 0.1249, 0.1967 | 0.1286, 0.1952 |
-| Curing: rate, adiabatic rise, a published cure, the compound's strain | an ODE solver; ΔH/c_p; −0.603 % measured (Jørgensen et al. 2024); the homogenised CTE | 0.6494 vs 0.6496; 247.4 K both; −0.603 %; within 0.1 % |
 | Every step of a compression kept in 3D, also for a reused structure | labels and stress of each step's whole box | passed |
 
 **Benchmarks against the literature.** Every comparison with a published measurement or a published solution is a preset (Home → *Benchmarks against the literature*) with a tutorial in the user guide (chapter 33; the full list with every source is its appendix B.7). Each number is that of the preset run as loaded with this version.
@@ -99,23 +94,12 @@ reference values. A selection:
 
 Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the default friction 0.25 with it; that evaluation kept only μ1 of the contact term of their eq. (8). Against the law as printed no single friction coefficient follows it over the three loadings (guide 13.3); the default is still 0.25 - fit it to a measured viscosity where there is one.
 
-<!-- sintering and curing -->
-| Preset (sintering and curing) | Quantity | Ref. | Measured | MPSim |
-|---|---|---|---|---|
-| Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C | Neck radius of a 45 µm copper sphere, 16.5 h at 800 °C | [S1] | 13.6 µm | 12.4 µm (−9 %); seven necks −17 to +16 % |
-| Benchmark · Wilson & Shewmon: shrinkage of 145 µm copper spheres at 905 °C | Linear shrinkage of 145 µm copper spheres at 905 °C, 1 / 10 / 108 h | [S2] | 0.24 / 0.50 / 1.09 % | 0.19 / 0.54 / 1.58 % (−23 %, +8 %, +44 %) |
-| Benchmark · DOE · Koh & Fortini: conductivity of sintered copper at three porosities | Conductivity of sintered copper, porosity 0.385 / 0.203 / 0.093 | [S3] | 0.234 / 0.548 / 0.828 of the solid | 0.250 / 0.590 / 0.768 (+7 %, +8 %, −7 %) |
-| Benchmark · epoxy cured in an oven: temperature and strain against Jørgensen et al. 2024 | Strain of an epoxy after its cure | [S4] | −0.603 % | −0.603 % (eight cures: 7 % off on average) |
-
 *A parameter fitted to a published measurement* (the measurement fixes an unknown, which then predicts the other properties)
 
 | Preset | Quantity | Ref. | Measured | MPSim |
 |---|---|---|---|---|
 | Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement) | Conductivity of Cu + diamond 50 vol% | [4] | 640 W/m·K | the paper's interface conductance 36–56 MW/m²K gives 767–794 W/m·K (+20 to +24 %); 10.6 MW/m²K reproduces the measurement (640) |
 | FEM · AlSiC, SiC 63 vol%: bonded contacts between the SiC | Expansion of AlSiC with bonded contacts between the SiC | [3] | 8.21 ppm/K | 9.28 / 9.18 / 8.95 / 8.84 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: necks between spheres go part of the way (+7.7 % at 0.6) |
-| Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024 | Resistivity of a 50 nm silver ink, 30 min at 150 / 200 / 250 / 300 / 350 °C; two constants fitted at 150 and 250 °C | [S5] | 30.4 / 15.7 / 7.1 / 2.6 / 2.6 µΩ·cm | 30.6 / 13.3 / 6.8 / 2.6 / 2.3 (+1 %, −16 %, −4 %, −1 %, −13 %) |
-
-[S1] G. C. Kuczynski, JOM 1 (1949) 169, [doi:10.1007/BF03398090](https://doi.org/10.1007/BF03398090); [S2] T. L. Wilson, P. G. Shewmon, Trans. AIME 236 (1966) 48, from [doi:10.2109/jcersj1950.86.991_130](https://doi.org/10.2109/jcersj1950.86.991_130); [S3] J. C. Y. Koh, A. Fortini, Int. J. Heat Mass Transfer 16 (1973) 2013, [doi:10.1016/0017-9310(73)90104-X](https://doi.org/10.1016/0017-9310(73)90104-X); [S4] J. K. Jørgensen et al., Polymers 16 (2024) 2435, [doi:10.3390/polym16172435](https://doi.org/10.3390/polym16172435); [S5] H. Park et al., Materials 17 (2024) 978, [doi:10.3390/ma17050978](https://doi.org/10.3390/ma17050978).
 
 *Published and exact solutions* (the presets with one particle per box are one cell of a periodic array: Domain → Periodic array)
 

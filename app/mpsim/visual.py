@@ -676,44 +676,6 @@ class ViewWriter:
             self.meta["press"]["steps3d"] = steps
             self.meta["press"]["vm_max3d"] = float(max([s["vm_max"] for s in steps] + [0.0]))
 
-    def add_sinter_anim(self, sintered, table, steps_dir=None):
-        """The drying and the sintering step by step, in the files of the compression's player (meta['press'], kind
-        'sintering'): the labels, and in place of the stress the radius of every neck over the smaller particle's."""
-        keys = ("top", "front", "side", "mxz", "mxy", "myz")
-        lab_parts, vm_parts, frames, o_l = [], [], [], 0
-        for f in sintered["frames"]:
-            d = {"shape": f["shape"], "L_um": [float(v) for v in f["L_um"]], "parts": {}}
-            for k in keys:
-                a = np.ascontiguousarray(f[k], np.uint8)
-                d["parts"][k] = [o_l, int(a.shape[0]), int(a.shape[1])]
-                lab_parts.append(a.ravel())
-                vm_parts.append(np.ascontiguousarray(f[k + "_vm"], np.float32).ravel())
-                o_l += a.size
-            frames.append(d)
-        np.concatenate(lab_parts).tofile(os.path.join(self.dir, "press_lab.u8"))
-        np.concatenate(vm_parts).astype(np.float32).tofile(os.path.join(self.dir, "press_vm.f32"))
-        colors = {str(q["value"]): q["color"] for q in self.meta["labels"]}
-        present = sorted({int(v) for p in lab_parts for v in np.unique(p)})
-        fr = sintered["frames"]
-        num = lambda f, k: None if f.get(k) is None else float(f[k])   # noqa: E731
-        self.meta["press"] = {"kind": "sintering", "frames": frames, "lab": "press_lab.u8", "vm": "press_vm.f32", "colors": colors,
-                              "legend": [{"name": table[i]["name"], "color": colors.get(str(i), "#999"),
-                                          "kind": "resin" if table[i]["kind"] == "matrix" else "particle"} for i in present],
-                              "vm_max": 1.0, "box0_um": sintered["box0_um"], "step_h_um": float(sintered.get("step_h_um") or 0) or None,
-                              **{k: [num(f, k) for f in fr] for k in ("density", "neck", "time_s", "T_C")},
-                              "stage": [f["stage"] for f in fr]}
-        vols = [f.get("vol") for f in fr]
-        if steps_dir and vols and all(vols) and os.path.isdir(steps_dir):
-            import shutil
-            dst = os.path.join(self.dir, "press_steps")
-            shutil.rmtree(dst, ignore_errors=True)
-            shutil.copytree(steps_dir, dst)
-            self.meta["press"]["steps3d"] = [
-                {"lab": "press_steps/" + v["lab"], "vm": "press_steps/" + v["vm"], "vm_max": 1.0, "dims": [int(n) for n in f["shape"]],
-                 "L_um": [float(x) for x in f["L_um"]], "stage": f["stage"], "compression": None, "sigma_zz_Pa": None,
-                 **{k: num(f, k) for k in ("density", "neck", "time_s", "T_C")}} for f, v in zip(fr, vols)]
-            self.meta["press"]["vm_max3d"] = 1.0
-
     def add_network(self, view):
         if not view:
             return
