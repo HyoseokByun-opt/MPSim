@@ -104,9 +104,6 @@ def firewall_state():
             "allow_rules": pick("allow"), "block_rules": pick("block")}
 
 
-HOSTS = r"C:\Windows\System32\drivers\etc\hosts"
-
-
 def resolves(name):
     """The address this name resolves to right now, or None."""
     try:
@@ -126,59 +123,6 @@ def computer_name():
         return socket.gethostname()
     except Exception:                                        # noqa: BLE001
         return None
-
-
-def hosts_line(name, ip):
-    return "%-15s %s" % (ip, name)
-
-
-def _add_hosts_script(name, ip):
-    """An elevated one-liner that adds the mapping only if it is missing."""
-    pattern = name.replace(".", "\\.")
-    return ("if (-not (Select-String -Path '{h}' -Pattern '{p}' -Quiet)) "
-            "{{ Add-Content -Path '{h}' -Value '{line}' -Encoding ASCII }}; "
-            "ipconfig /flushdns | Out-Null"
-            ).format(h=HOSTS, p=pattern, line=hosts_line(name, ip))
-
-
-def add_hosts(name, ip, out=print):
-    """Ask Windows for elevation and map `name` to `ip` on this PC.
-
-    Editing the hosts file changes how every program on the machine resolves
-    that name, so it never happens as a side effect of starting the server. It
-    happens only when someone asks for it by name, and Windows puts its own
-    consent prompt in front of it.
-    """
-    if not sys.platform.startswith("win"):
-        out("  this helper is Windows-only; add this line to /etc/hosts:")
-        out("      %s" % hosts_line(name, ip))
-        return False
-    already = resolves(name)
-    if already:
-        out("  %s already resolves to %s -- nothing to do" % (name, already))
-        return True
-    out("  adding to %s" % HOSTS)
-    out("      %s" % hosts_line(name, ip))
-    out("  Windows will now ask for administrator permission ...")
-    inner = _add_hosts_script(name, ip).replace("'", "''")
-    try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden "
-             "-ArgumentList '-NoProfile','-Command','%s'" % inner],
-            capture_output=True, text=True, timeout=180)
-    except Exception as e:                                   # noqa: BLE001
-        out("  could not launch the elevated step: %s" % e)
-        return False
-    got = resolves(name)
-    if got:
-        out("  done -- %s now resolves to %s" % (name, got))
-        return True
-    out("  it still does not resolve: either the prompt was declined, or")
-    out("  something else already owns that name. By hand: open Notepad as")
-    out("  administrator, open %s and add:" % HOSTS)
-    out("      %s" % hosts_line(name, ip))
-    return False
 
 
 def icmp_allowed():

@@ -46,7 +46,7 @@ if not exist "tools\openEMS\openEMS.exe" (
     if not exist "tools\openEMS\openEMS.exe" echo   openEMS could not be installed; EMI runs without the full-wave simulation.
 )
 echo.
-echo Running the self-test (known answers) ...
+echo Running the short self-test (known answers, about 10 minutes) ...
 %MPY% "%~dp0app\selftest.py" --quick
 echo.
 echo Done. Start the program with 2_RUN_LOCAL.bat or 3_RUN_SERVER.bat

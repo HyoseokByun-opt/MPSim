@@ -117,7 +117,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo   Running the short self-test (known answers) ...
+echo   Running the short self-test (known answers, about 10 minutes) ...
 "python\python.exe" "%~dp0app\selftest.py" --quick
 echo.
 echo ==================================================================

@@ -1348,13 +1348,19 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
     let vmax = 0;
     lines.forEach((l) => (l.speed || []).forEach((v) => { if (v > vmax) vmax = v; }));
     const floor = Math.max(vmax * 2e-3, 1e-30);
-    lines.forEach((l) => {
-      const p = l.points_um, sp = l.speed || [];
-      if (!p || p.length < 2) return;
+    // a line that wraps around the periodic box comes in pieces (5.19.0): its dots run on from one to the next
+    const whole = new Map();
+    lines.forEach((l, i) => {
+      if (!l.points_um || l.points_um.length < 2) return;
+      const key = l.line === undefined ? `i${i}` : l.line, w = whole.get(key) || { p: [], sp: [], cut: new Set() };
+      if (w.p.length) w.cut.add(w.p.length);
+      w.p.push(...l.points_um); w.sp.push(...(l.speed || [])); whole.set(key, w);
+    });
+    whole.forEach(({ p, sp, cut }) => {
       const n = p.length, pts = new Float32Array(3 * n), t = new Float64Array(n);
       for (let k = 0; k < n; k++) { pts[3 * k] = p[k][0]; pts[3 * k + 1] = p[k][1]; pts[3 * k + 2] = p[k][2]; }
       for (let k = 1; k < n; k++) {
-        const ds = Math.hypot(p[k][0] - p[k - 1][0], p[k][1] - p[k - 1][1], p[k][2] - p[k - 1][2]);
+        const ds = cut.has(k) ? 0 : Math.hypot(p[k][0] - p[k - 1][0], p[k][1] - p[k - 1][1], p[k][2] - p[k - 1][2]);
         const v = sp.length === n ? Math.max(0.5 * (sp[k] + sp[k - 1]), floor) : 1;
         t[k] = t[k - 1] + ds / v;
       }
@@ -1479,7 +1485,7 @@ ${[0, 1, 2].map((a) => side(a, 1) + "\n" + side(a, -1)).join("\n")}
         particle.getProperty().setSpecularPower(30);
         R.renderer.addActor(particle);
       }
-      const f0 = data.lines[0].points_um;
+      const f0 = data.lines.reduce((a, l) => ((l.points_um || []).length > a.length ? l.points_um : a), data.lines[0].points_um);
       const first = new Float32Array(3 * f0.length);
       f0.forEach((p, k) => { first[3 * k] = p[0]; first[3 * k + 1] = p[1]; first[3 * k + 2] = p[2]; });
       let tracer = null;

@@ -1358,11 +1358,7 @@ def create_app(workspace=None, token=None, concurrency=1, limits=None):
             abort(403, "Runs of other users cannot be deleted")
         if job.state in ("running", "queued"):
             abort(409, "A running or queued run must be stopped first")
-        shutil.rmtree(job.out_dir, ignore_errors=True)
-        with app.queue.lock:
-            app.queue.jobs.pop(jid, None)
-            if jid in app.queue.order:
-                app.queue.order.remove(jid)
+        app.queue.remove(job)
         return jsonify({"ok": True})
 
     @app.get("/api/jobs/<jid>/result")
@@ -1935,11 +1931,7 @@ def create_app(workspace=None, token=None, concurrency=1, limits=None):
             for job in jobs:
                 if job is None or job.state == "running":
                     continue
-                shutil.rmtree(job.out_dir, ignore_errors=True)
-                with app.queue.lock:
-                    app.queue.jobs.pop(job.id, None)
-                    if job.id in app.queue.order:
-                        app.queue.order.remove(job.id)
+                app.queue.remove(job)
         app.doe.delete(sid)
         return jsonify({"ok": True})
 

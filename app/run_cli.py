@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import time
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -47,6 +48,12 @@ def main(argv=None):
         if kind == "stage":
             print(f"[{100*p.get('progress', 0):5.1f}%] {p['name']}  {p.get('detail', '')}", flush=True)
     summary = pipeline.run(form, out, log=lambda *x: print(*x, flush=True), event=event)
+    # its record, so that the browser lists the run (Runs, or Open folder for one written elsewhere; 5.19.0)
+    an = [k for k, v in (form.get("analyses") or {}).items() if v]
+    with open(os.path.join(out, "job.json"), "w", encoding="utf-8") as fh:
+        json.dump({"id": time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6], "owner": None, "case": "",
+                   "meta": {"name": form.get("name") or "Command line", "analyses": an}, "dir": os.path.basename(os.path.abspath(out)),
+                   "created": time.time()}, fh, ensure_ascii=False)
     print(json.dumps(summary, ensure_ascii=False, indent=1))
     print("Output:", os.path.abspath(out))
     return 0

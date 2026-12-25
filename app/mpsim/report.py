@@ -260,7 +260,9 @@ def write(out_dir, r):
         # 5.6.6: every dimension of the particles the structure holds against the input
         P.append("<p>Particle sizes of the first realisation against the input (the input sampled as the generator samples "
                  "it; number statistics unless stated; p: two-sample Kolmogorov-Smirnov test of the number distributions). "
-                 "particles.csv and psa.csv in the run folder hold every particle and both distributions.</p>"
+                 "particles.csv and psa.csv in the run folder hold every particle and both distributions."
+                 + (" After sintering the realised sizes are those of the spheres as drawn: larger than the powder's, because what the "
+                    "approaching particles gave up is part of them and of their necks." if rz.get("sintered") else "") + "</p>"
                  "<table><tr><th>Phase</th><th>Dimension</th><th class='n'>Particles</th><th class='n'>Mean input / realised</th>"
                  "<th class='n'>CV input / realised</th><th class='n'>D50 by volume input / realised</th><th class='n'>p</th></tr>")
         for _i, pe in sorted(psz.items(), key=lambda kv: int(kv[0])):
@@ -317,6 +319,39 @@ def write(out_dir, r):
                                  for n, v in (cu.get("resins") or {}).items())
                      + f"; temperature {_fmt(max(cu['T_C']))} °C at most.")
         P.append(f"<p>{e(ptxt)}</p>")
+    sz_ = rz.get("sintered")
+    if sz_:
+        s_ = sz_["series"]
+        side = {"free": "free to shrink", "film": "shrinking along z only (a film on a substrate)", "fixed": "held at its size"}[sz_["constraint"]]
+        P.append("<p>" + e(
+            f"Arrangement after sintering: {sz_['n']} spheres, apart in the liquid at {_fmt(100 * sz_['phi0'])} vol%, "
+            + ("one cell of a periodic array in contact" if sz_.get("array") else
+               f"brought to {_fmt(100 * sz_['green'])} vol% as the liquid left ({_fmt(sz_.get('z0'))} contacts per particle)")
+            + ", then sintered over " + " → ".join(f"{_fmt(b)} °C at {_fmt(a)} min" for a, b in sz_["profile"][:8])
+            + (" …" if len(sz_["profile"]) > 8 else "") + f", {side}"
+            + (f", rate factor {_fmt(sz_['rate'])}" if sz_["rate"] != 1 else "")
+            + (", stopped at the relative density asked for" if sz_.get("stopped_at_density") else "")
+            + f". Relative density {_fmt(100 * sz_['density'])} %, necks of {_fmt(sz_['neck_mean'])} of the particle radius on average "
+              f"({_fmt(sz_['neck_um'])} µm; {_fmt(sz_['contacts_per_particle'])} contacts per particle), linear shrinkage "
+            + " / ".join(_fmt(100 * v) for v in sz_["shrink"]) + " % (x / y / z), box " + " × ".join(_fmt(v) for v in sz_["box0_um"]) + " → "
+            + " × ".join(_fmt(v) for v in sz_["box_um"]) + " µm."
+            + (f" The particles (one grain each) grew to {_fmt(sz_['grain'])} times their mean size; the box is drawn at the size it started with, since all rates "
+               "are scaled with the growth." if (sz_.get("grain") or 1) > 1.005 else "")
+            + (" " + ", ".join(sz_["inert"]) + (" does not sinter here and holds the particles around it back (an inert inclusion)." if len(sz_["inert"]) == 1
+                                                   else " do not sinter here and hold the particles around them back (inert inclusions).") if sz_.get("inert") else "")) + "</p>")
+        P.append(_svg_lines([("Mean", [v / 60 for v in s_["time_s"]], s_["neck"], "#0b62c4", ""),
+                             ("90 % below", [v / 60 for v in s_["time_s"]], s_["neck_p90"], "#e8590c", "5 4"),
+                             ("10 % below", [v / 60 for v in s_["time_s"]], s_["neck_p10"], "#1a7f37", "5 4")],
+                            "Time (min)", "Neck radius / particle radius", ymin=0))
+        P.append(_svg_lines([("Relative density", [v / 60 for v in s_["time_s"]], [100 * v for v in s_["density"]], "#8250df", "")],
+                            "Time (min)", "Relative density (%)"))
+        P.append(_table(["Sintering constants", "Surface δD₀ (m³/s), Q (kJ/mol)", "Grain boundary δD₀, Q", "Lattice D₀ (m²/s), Q",
+                         "Surface energy (J/m²)", "Atom (10⁻²⁹ m³)", "Dihedral angle (°)", "Particle growth K₀ (m²/s), Q"],
+                        [[e(n_ + " (inert inclusion)")] + ["–"] * 7 if n_ in (sz_.get("inert") or []) else
+                         [e(n_), f"{_fmt(c_['sint_dDs'])}, {_fmt(c_['sint_Qs'])}", f"{_fmt(c_['sint_dDb'])}, {_fmt(c_['sint_Qb'])}",
+                          f"{_fmt(c_['sint_Dv'])}, {_fmt(c_['sint_Qv'])}" if c_.get("sint_Dv") else "–", _fmt(c_["sint_gamma"]), _fmt(c_["sint_omega"]),
+                          _fmt(c_.get("sint_psi")), f"{_fmt(c_['sint_Kg'])}, {_fmt(c_['sint_Qg'])}" if c_.get("sint_Kg") else "–"]
+                         for n_, c_ in sz_["constants"].items()]))
     dtxt = _dispersion_text(r["spec"].get("rve"))
     dz = rz.get("dispersion") or {}
     if dtxt:
@@ -362,7 +397,7 @@ def write(out_dir, r):
         xc_fe = p.get("xc_method") == "fe"
         meth = ((p.get("stats") or [{}])[0] or {}).get("method")
         prim = {"fe": "PuMA FE", "fv": "PuMA FV", "fv-film": "Film FV", "tet-fe": "Body-fitted tetrahedral FE",
-                "tet-fe-plates": "Body-fitted tetrahedral FE"}.get(meth, "Periodic FV")
+                }.get(meth, "Body-fitted tetrahedral FE" if str(meth or "").startswith("tet-fe") else "Periodic FV")
         other = "PuMA periodic FE" if xc_fe else "Independent periodic FV"
         P.append(_table(["Component", prim, "95 % CI", other], rows))
         if p.get("fv_iso"):
@@ -668,6 +703,41 @@ def write(out_dir, r):
         P.append("<p>The water moves by the gradient of its activity c/c<sub>sat</sub>; the solve carries the permeability "
                  "D·c<sub>sat</sub> and D<sub>eff</sub> = P<sub>eff</sub>/⟨c<sub>sat</sub>⟩. The uptake curve is Crank's solution "
                  "for a plate; swelling is the RVE's response to every material straining by CME × its moisture mass fraction.</p>")
+    if "cure" in props:
+        p = props["cure"]
+        c_ = p.get("composite")
+        t_ = [v / 60 for v in p["t_s"]]
+        pct = lambda v: f"{100 * v:+.3g} %"                                      # noqa: E731
+        when = lambda v: "not reached" if v is None else f"{_fmt(v / 60)} min"     # noqa: E731
+        P.append("<h3>Curing</h3>")
+        rows = [["Conversion at the end (mid-plane)", _fmt(p["X_end"])],
+                ["Hottest point", f"{_fmt(p['T_max_C'])} °C ({_fmt(p['overshoot_K'])} K above the oven)"]]
+        if p.get("Tg_end_C") is not None:
+            rows.append(["Glass transition at the end", f"{_fmt(p['Tg_end_C'])} °C"])
+        rows.append([f"The resin carries load (conversion {_fmt(p['X_load'])})", when(p.get("load_s"))])
+        if p.get("Tg_C"):
+            rows.append(["Vitrification", when(p.get("vitrify_s"))])
+        rows.append(["Strain of the resin alone at the end", f"{pct(p['strain_end'])} (chemical {pct(p['strain_chem_end'])}, thermal "
+                                                             f"{pct(p['strain_therm_end'])})"])
+        if c_:
+            rows.append(["Strain of the compound at the end", pct(c_["strain_end"])])
+            rows.append(["The compound's strain / the resin's", f"{_fmt(c_['A_glass'])} with the resin glassy"
+                         + (f", {_fmt(c_['A_rubber'])} rubbery" if c_.get("rubbery") else "")])
+            if c_.get("solids_after"):
+                rows.append(["Solids, before and after the resin's shrinkage", f"{_fmt(100 * c_['solids_before'])} → {_fmt(100 * c_['solids_after'])} vol%"])
+        P.append(_table(["Quantity", "Value"], rows))
+        P.append(_svg_lines([("Oven", t_, p["T_oven_C"], "#8c959f", "5 4"), ("Resin, mid-plane", t_, p["T_mid_C"], "#d1242f", "")]
+                            + ([("Tg", t_, p["Tg_C"], "#0b62c4", "")] if p.get("Tg_C") else []), "Time (min)", "Temperature (°C)"))
+        P.append(_svg_lines([("Mid-plane", t_, p["X_mid"], "#0b62c4", ""), ("Face", t_, p["X_face"], "#1a7f37", "5 4")], "Time (min)", "Conversion", ymin=0))
+        P.append(_svg_lines([("Resin alone", t_, [100 * (a + b) for a, b in zip(p["strain_chem"], p["strain_therm"])], "#d1242f", ""),
+                             ("chemical part", t_, [100 * a for a in p["strain_chem"]], "#8250df", "5 4")]
+                            + ([("Compound", t_, [100 * a for a in p["strain_compound"]], "#0b62c4", "")] if p.get("strain_compound") else []),
+                            "Time (min)", "Linear strain (%)"))
+        P.append("<p>Kamal and Sourour's rate with diffusion control, the heat through the part, DiBenedetto's glass transition; the strain "
+                 "counts from the conversion at which the resin carries load"
+                 + ("" if p.get("has_shrinkage") else " and holds no chemical shrinkage, for which the resin has no constant")
+                 + (". The compound's strain follows from elastic solves of the filled RVE with the resin's strain and the fillers' expansion "
+                    "as eigenstrains" if c_ else "") + ".</p>")
     if "emi" in props:
         p = props["emi"]
         sp = p["spectrum"]
@@ -736,9 +806,12 @@ def write(out_dir, r):
     if "radiation" in props and props["radiation"].get("beta_1pm"):
         p = props["radiation"]
         P.append("<h3>Radiative extinction (ray casting)</h3>" + _table(["Quantity", "Value"], [
-            ["Extinction coefficient β (x / y / z)", _fmt(p["beta_1pm"], "1/m")], ["Mean β", _fmt(p["beta_mean_1pm"], "1/m")],
+            ["Extinction coefficient β (x / y / z)", _fmt(p["beta_1pm"], "1/m")],
+            ["Mean β", _fmt(p["beta_mean_1pm"], "1/m") + (f" ± {_fmt(p['beta_mean_se_1pm'])} (standard error of the ray sources)" if p.get("beta_mean_se_1pm") else "")],
+            *([["Mean free path 1/β", _fmt(p["mean_free_path_um"], "µm")]] if p.get("mean_free_path_um") else []),
             ["Geometric reference S_v/(4φ) (mean chord)", _fmt(p.get("mean_chord_beta_1pm"), "1/m")],
-            [f"Rosseland radiative conductivity at {_fmt(p['temperature_K'])} K (n = {_fmt(p['refractive_index'])})", _fmt(p["k_rad_W_mK"], "W/m·K")]]))
+            [f"Rosseland radiative conductivity at {_fmt(p['temperature_K'])} K (n = {_fmt(p['refractive_index'])})", _fmt(p["k_rad_W_mK"], "W/m·K")],
+            *([["… along x / y / z", _fmt(p["k_rad_axes_W_mK"], "W/m·K")]] if p.get("k_rad_axes_W_mK") else [])]))
     if props.get("morphology"):
         P.append("<h3>Size distributions and structure measures</h3><table><tr><th>Phase</th><th class='n'>Volume fraction</th><th class='n'>D10 / D50 / D90 (µm)</th>"
                  "<th class='n'>Specific surface (1/m)</th><th class='n'>Mean intercept length x/y/z (µm)</th><th class='n'>Clusters</th><th>Connected (x, y, z)</th></tr>")
@@ -777,7 +850,7 @@ def write(out_dir, r):
             ser.append(("Extrusion", p["extrusion"]["pressure_Pa"], p["extrusion"]["saturation"], "#e36209", "6 4"))
         P.append(_svg_lines(ser, "Pressure (Pa)", "Intruded fraction of the pore volume", xlog=True, ymin=0, ymax=1))
         P.append(_table(["Quantity", "Value"], [["Pore-entry diameter at 10 / 50 / 90 % intrusion", _fmt([p.get("d10_um"), p.get("d50_um"), p.get("d90_um")], "µm")],
-                                                ["Threshold (breakthrough) pressure", _fmt(p.get("threshold_pressure_Pa"), "Pa")],
+                                                ["Threshold pressure (1 % of the pore volume filled)", _fmt(p.get("threshold_pressure_Pa"), "Pa")],
                                                 ["Maximum intruded fraction of the pore volume", _fmt(p.get("max_intrusion"))]]))
         tp = p.get("through_pore") or {}
         P.append(_table(["Direction", "Largest through-pore diameter", "Bubble point, water", "Bubble point, isopropanol"],
@@ -889,7 +962,7 @@ def write(out_dir, r):
 _AN_OPTS = {
     "emi": "emi", "acoustics": "acoustics", "radiation": "radiation", "filtration": "filtration",
     "porosimetry": "porosimetry", "moisture": "moisture", "mechtest": "mechtest", "thermomech": "thermomech",
-    "joule": "joule", "via": "via",
+    "joule": "joule", "via": "via", "cure": "cure",
 }
 
 
@@ -937,6 +1010,10 @@ def input_html(spec, plan, meta=None, state="queued", created=None):
                 f"E {_fmt(p.get('E'))} GPa, ν {_fmt(p.get('nu'))}, α {_fmt(p.get('alpha'))} ppm/K")
         extra = [k for k in ("tg", "E_r", "alpha2", "D_w", "c_sat", "cme", "tcr") if p.get(k) not in (None, "")]
         cure = all(p.get(k) not in (None, "") for k in ("cure_E1", "cure_logA1", "gel_alpha"))
+        if all(p.get(k) not in (None, "") for k in ("sint_dDs", "sint_dDb")):
+            main += "; sintering constants"
+        if p.get("cure_shrink") not in (None, ""):
+            main += f"; cure shrinkage {_fmt(p['cure_shrink'])} vol%"
         if extra:
             main += "; also " + ", ".join(f"{k} {_fmt(p[k])}" for k in extra)
         if cure:
@@ -993,6 +1070,13 @@ def input_html(spec, plan, meta=None, state="queued", created=None):
                        else "at the strain rate")
                     + f", part {_fmt(rv.get('press_part_mm'))} mm, at most {_fmt(rv.get('press_time_s'))} s")
         P.append(f"<p>{e(txt)}.</p>")
+    elif arr == "sintered":
+        P.append("<p>" + e("Arrangement after sintering: the liquid leaves to "
+                           + (f"{_fmt(rv.get('sint_green'))} vol% of solids" if rv.get("sint_green") else "97 % of the random close packing")
+                           + "; " + " → ".join(f"{_fmt(b)} °C at {_fmt(a)} min" for a, b in (rv.get("sint_profile") or [])[:8])
+                           + "; " + {"free": "free to shrink", "film": "shrinks along z only", "fixed": "held at its size"}[rv.get("sint_constraint", "free")]
+                           + f"; rate factor {_fmt(rv.get('sint_rate'))}"
+                           + (f"; stops at {_fmt(rv.get('sint_stop'))} % of the solid's density" if rv.get("sint_stop") else "")) + ".</p>")
     else:
         P.append("<p>Random packing.</p>")
     dtxt = _dispersion_text(rv)
@@ -1121,6 +1205,17 @@ def _methods(r):
                    "spheres, the pores a compressible gas, material markers"
                    + ("; cure by Kamal-Sourour kinetics with the Castro-Macosko viscosity and a lumped energy balance"
                       if (spec.get("rve") or {}).get("press_cure") else "") + ".")
+    if (spec.get("rve") or {}).get("arrangement") == "sintered":
+        out.append("Sintering: the liquid between the spheres removed by shrinking the box, the spheres pushing each other apart; then "
+                   "every contact with a neck radius and an approach of its own, growing by surface, grain-boundary and lattice "
+                   "diffusion (law fitted to a front-tracking solution of two spheres, neck radius within 2 % rms), all particles and "
+                   "the box in force balance. The force of a neck after Bouvard and McMeeking (J. Am. Ceram. Soc. 79 (1996) 666). One particle is "
+                   "one grain; the mean grain grows where the material has growth constants, small particles are not taken up by large ones; "
+                   "no rotation, no reactions of oxide or organics.")
+    if "cure" in an:
+        out.append("Curing: Kamal and Sourour's kinetics (Polym. Eng. Sci. 13 (1973) 59) with diffusion control, one-dimensional heat "
+                   "conduction with the heat of reaction, DiBenedetto's glass transition (J. Polym. Sci. B 25 (1987) 1949), chemical and thermal "
+                   "strain after Jørgensen et al. (Polymers 16 (2024) 2435).")
     if "viscosity" in an:
         out.append("Viscosity: lubrication particle dynamics of the fillers in the resin (Taichi); Krieger-Dougherty with "
                    "the maximum packing fraction of the size distribution; the resin flow through the RVE with FANS "
@@ -1133,8 +1228,9 @@ def _methods(r):
     if "acoustics" in an:
         out.append("Acoustic absorption: Johnson-Champoux-Allard model with parameters from the RVE fields.")
     if "radiation" in an:
-        out.append("Radiative extinction: NASA PuMA ray casting in the pore space; Rosseland approximation for the "
-                   "radiative conductivity.")
+        out.append("Radiative extinction: rays cast through the pore space to an opaque solid (NASA PuMA's rays), the "
+                   "extinction coefficient from their mean length; Rosseland approximation for the radiative "
+                   "conductivity, over the pores' share of the section.")
     if an & {"morphology", "porosimetry", "pore_network", "percolation", "grains"}:
         out.append("Structure analyses: PoreSpy (size distributions, chords, porosimetry by morphological drainage, "
                    "SNOW2 pore network), PuMA surface areas and mean intercept lengths.")

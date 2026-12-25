@@ -37,16 +37,6 @@ def _quantiles(v, w=None):
     return {"d10": q(0.1), "d50": q(0.5), "d90": q(0.9), "mean": float(np.average(v, weights=w))}
 
 
-def _aspect(code, a, b):
-    if code == 0:
-        return np.ones_like(a)
-    if code == 1:
-        return b / a
-    if code == 2:
-        return b / a
-    return (b + a) / a
-
-
 def analyse(spec, info, labels, table, h_um, want_structure_tensor=True, log=None):
     from scipy.spatial import cKDTree
     from .solvers.conduction import wrapping_axes

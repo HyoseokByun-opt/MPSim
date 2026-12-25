@@ -195,7 +195,7 @@
   /* histogram: {x (bin centres), y, color, xlabel, ylabel, line:{y, color, label}, labels} */
   C.hist = function (canvas, o) {
     const { g, w, h } = setup(canvas);
-    const box = { L: 58, R: 16, T: 24, B: 38 };
+    const box = { L: 58, R: o.line ? 46 : 16, T: 24, B: 38 };
     const tx = (v) => (o.xlog ? Math.log10(v) : v);
     const idx = (o.x || []).map((x, i) => i).filter((i) => o.x[i] !== null && isFinite(o.x[i]) && (!o.xlog || o.x[i] > 0))
       .sort((a, b) => tx(o.x[a]) - tx(o.x[b]));
@@ -223,8 +223,13 @@
     if (o.line) {
       const lm = Math.max(...o.line.y.map((v) => v || 0), 1e-300);
       g.strokeStyle = o.line.color || "#e36209"; g.lineWidth = 2; g.beginPath();
-      idx.forEach((i, k) => { const py = h - box.B - ((o.line.y[i] || 0) / lm) * (h - box.T - box.B) * 0.92; k ? g.lineTo(X(t[k]), py) : g.moveTo(X(t[k]), py); });
+      const LY = (v) => h - box.B - v * (h - box.T - box.B) * 0.92;
+      idx.forEach((i, k) => { const py = LY((o.line.y[i] || 0) / lm); k ? g.lineTo(X(t[k]), py) : g.moveTo(X(t[k]), py); });
       g.stroke();
+      // the cumulative curve on a scale of its own, on the right
+      g.fillStyle = o.line.color || "#e36209"; g.textAlign = "left"; g.textBaseline = "middle"; g.lineWidth = 1;
+      [0, 0.5, 1].forEach((v) => { g.fillText(`${100 * v} %`, w - box.R + 7, LY(v)); g.beginPath(); g.moveTo(w - box.R, LY(v)); g.lineTo(w - box.R + 4, LY(v)); g.stroke(); });
+      g.textBaseline = "alphabetic";
       legend(g, [{ label: o.label || "Distribution", color: o.color || C.PALETTE[0] }, { label: o.line.label, color: o.line.color || "#e36209" }], box.L, 14);
     } else if (o.label) legend(g, [{ label: o.label, color: o.color || C.PALETTE[0] }], box.L, 14);
   };

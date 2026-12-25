@@ -124,11 +124,6 @@ def gpu_name():
     return _gpu_id().split(",")[0].strip()
 
 
-def gpu_note():
-    """Why the GPU worker is not used in this process ("" when it is, or when there is none)."""
-    return _GPU_FAILED
-
-
 def on_gpu():
     """Whether solves here run on the GPU worker: an NVIDIA GPU, the CUDA executable, and the worker has passed its
     check against the built-in solver (once per installed executable, kept in the temporary folder)."""

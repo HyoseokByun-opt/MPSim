@@ -41,9 +41,21 @@
     ["cure_dH", "Heat of reaction (per gram of resin)", "J/g"], ["gel_alpha", "Conversion at the gel point α_g", "-"],
     ["cm_A", "Castro–Macosko exponent A", "-"], ["cm_B", "Castro–Macosko exponent B", "-"], ["visc_Ea", "Activation energy of the uncured viscosity", "kJ/mol"],
   ];
+  // the cure analysis: diffusion control, Tg over the conversion, shrinkage
+  const CURE2_PROPS = [
+    ["cure_C", "Diffusion control C (0: none)", "-"], ["cure_XcT", "Critical conversion per kelvin", "1/K"], ["cure_Xc0", "Critical conversion at 0 K", "-"],
+    ["cure_tg0", "Tg of the uncured resin", "°C"], ["cure_lambda", "DiBenedetto's parameter λ", "-"], ["cure_shrink", "Volume shrinkage, liquid to cured", "%"],
+    ["cure_X_load", "Conversion at which the resin carries load", "-"], ["cure_shrink_set", "Volume shrinkage after that", "%"], ["alpha2_gel", "CTE above Tg when it first carries load", "ppm/K"],
+  ];
+  // sintering of the particles (the arrangement after sintering): D = D0 exp(-Q / RT), delta the thickness of the layer
+  const SINT_PROPS = [
+    ["sint_dDs", "Surface diffusion δD₀", "m³/s"], ["sint_Qs", "Surface diffusion Q", "kJ/mol"], ["sint_dDb", "Grain-boundary diffusion δD₀", "m³/s"], ["sint_Qb", "Grain-boundary diffusion Q", "kJ/mol"],
+    ["sint_Dv", "Lattice diffusion D₀", "m²/s"], ["sint_Qv", "Lattice diffusion Q", "kJ/mol"], ["sint_gamma", "Surface energy", "J/m²"], ["sint_omega", "Volume of an atom", "10⁻²⁹ m³"], ["sint_psi", "Dihedral angle", "°"],
+    ["sint_Kg", "Particle growth K₀ (R² = R₀² + K t)", "m²/s"], ["sint_Qg", "Particle growth Q", "kJ/mol"],
+  ];
   const CURE_NEEDED = ["cure_E1", "cure_logA1", "cure_E2", "cure_logA2", "cure_m", "cure_n", "gel_alpha", "cm_A", "cm_B"];
   const hasCure = (p) => !!p && CURE_NEEDED.every((k) => p[k] !== undefined && p[k] !== null && p[k] !== "");
-  const OPT_ALL = OPT_PROPS.concat(TCR_PROPS, CURE_PROPS);
+  const OPT_ALL = OPT_PROPS.concat(TCR_PROPS, CURE_PROPS, CURE2_PROPS, SINT_PROPS);
   // anisotropic thermal conductivity: along the particle's own axes (the box axes for the matrix)
   const ANISO_PROPS = [["k_x", "k along x", "W/m·K"], ["k_y", "k along y", "W/m·K"], ["k_z", "k along z", "W/m·K"]];
   const isAniso = (p) => !!p && ANISO_PROPS.some(([k]) => p[k] !== undefined && p[k] !== null && p[k] !== "");
@@ -68,12 +80,13 @@
     magnetic: { title: "Magnetic permeability", icon: "magnetic", color: "var(--c-mag)", solver: "Finite elements on a tetrahedral mesh fitted to the particles, with the contacts between particles (default) · periodic finite volume or NASA PuMA FE on request", out: "μr tensor · field enhancement" },
     emi: { title: "EMI shielding", icon: "emi", color: "var(--c-mag)", solver: "PuMA σ, ε, μ → scikit-rf", out: "SE(f) with reflection, absorption and multiple-reflection terms" },
     cte: { title: "Elasticity and CTE", icon: "cte", color: "var(--c-mech)", solver: "Body-fitted tetrahedral FEM with the contacts between particles (default) · voxel FE with an FFT preconditioner (FANS) on request · 6 strains + ΔT", out: "C and S matrices · E, G, ν · α tensor · thermal stress fields" },
-    mechtest: { title: "Mechanical test", icon: "cte", color: "var(--c-mech)", solver: "Testing-machine load on the effective stiffness · one solve for the stress fields with the elasticity's method (FEM by default)", out: "Force–displacement line · apparent modulus and Poisson's ratio · von Mises, axial stress and strain fields · load at the matrix strength" },
+    mechtest: { title: "Mechanical test", icon: "cte", color: "var(--c-mech)", solver: "Testing-machine load on the effective stiffness · one solve for the stress fields with the elasticity's method (FANS by default)", out: "Force–displacement line · apparent modulus and Poisson's ratio · von Mises, axial stress and strain fields · load at the matrix strength" },
     thermomech: { title: "Thermal stress and warpage", short: "Thermal stress, warpage", icon: "cte", color: "var(--c-thermal)", solver: "Film heat flow (FV with interface resistances) → per-voxel thermal strain, α1/α2 and E by the local temperature (FANS eigenstrain) → laminate release", out: "Temperature field · curvature and warpage · stress profile through the film · von Mises, principal and peeling stress fields · substrate stress", film: true },
     joule: { title: "Joule heating", icon: "electrical", color: "var(--c-electrical)", solver: "Film potential (FV, σ at each voxel's temperature) ⇄ Joule heat ⇄ temperature (FV), repeated to 1 mK at every step", out: "I–V line · peak and sink temperature per step · thermal runaway · temperature, heat, current-density and potential fields", film: true },
     via: { title: "Through via", short: "Through via", icon: "electrical", color: "var(--c-electrical)", solver: "The fill's σ from the electrical solve (z) · Bessel solution of the plated wall around the fill · multipole cross-section · transmission line in slices · optional thermal stress: axisymmetric FEM (9-node quadrilaterals)", out: "DC resistance per via · share through the fill · R(f), L(f) · Z0 · S21, S11 up to 40 GHz · wall-thickness sweep · substrate and wall stress (optional)" },
     permeability: { title: "Permeability", icon: "permeability", color: "var(--c-flow)", solver: "NASA PuMA · Stokes finite elements", out: "K tensor · flow resistivity · Kozeny constant · velocity field", pores: true },
-    moisture: { title: "Moisture uptake and swelling", short: "Moisture and swelling", icon: "tortuosity", color: "var(--c-flow)", solver: "Periodic FV on the activity c/c_sat (permeability D·c_sat) · swelling eigenstrain with the elasticity's method (FEM by default)", out: "Effective moisture diffusivity · saturated uptake · uptake curve of the part · hygroscopic swelling and CME" },
+    moisture: { title: "Moisture uptake and swelling", short: "Moisture and swelling", icon: "tortuosity", color: "var(--c-flow)", solver: "Periodic FV on the activity c/c_sat (permeability D·c_sat) · swelling eigenstrain with the elasticity's method (FANS by default)", out: "Effective moisture diffusivity · saturated uptake · uptake curve of the part · hygroscopic swelling and CME" },
+    cure: { title: "Curing", icon: "thermal", color: "var(--c-thermal)", solver: "Kamal–Sourour kinetics with diffusion control ⇄ heat through the part · DiBenedetto's Tg · chemical and thermal strain · elastic solves of the RVE for the compound", out: "Conversion, temperature and Tg over time · exotherm · gel and vitrification · strain of the resin and of the filled compound" },
     viscosity: { title: "Viscosity and flowability", icon: "permeability", color: "var(--c-flow)", solver: "Voxel FE creeping flow (B-bar, FFT-preconditioned CG) · particle dynamics of the fillers (lubrication, contacts, friction, van der Waals; CPU or CUDA GPU) · Krieger–Dougherty with the jammed packing fraction", out: "Relative viscosity · flow curve of the compound · maximum packing fraction · underfill filling time · settling" },
     filtration: { title: "Filtration efficiency", icon: "pores", color: "var(--c-flow)", solver: "Particle tracking in the PuMA Stokes field", out: "Efficiency per particle size · most penetrating size · pressure drop · quality factor", pores: true },
     tortuosity: { title: "Diffusion", icon: "tortuosity", color: "var(--c-diff)", solver: "NASA PuMA · continuum tortuosity", out: "τ · D_eff/D₀ · formation factor · Knudsen diffusion", pores: true },
@@ -89,13 +102,13 @@
   const SHORT_AN = { thermal: "Thermal", electrical: "Electrical", dielectric: "Dielectric", magnetic: "Magnetic", emi: "EMI",
     cte: "Elastic/CTE", mechtest: "Mech. test", permeability: "Permeability", filtration: "Filtration", tortuosity: "Diffusion", acoustics: "Acoustics",
     radiation: "Radiation", morphology: "Pore sizes", percolation: "Percolation", porosimetry: "Porosimetry",
-    pore_network: "Pore network", grains: "Grains", viscosity: "Viscosity", moisture: "Moisture", thermomech: "Warpage", joule: "Joule", via: "Via" };
+    pore_network: "Pore network", grains: "Grains", viscosity: "Viscosity", moisture: "Moisture", thermomech: "Warpage", joule: "Joule", via: "Via", cure: "Cure" };
   const ST = { pass: "Passed", warn: "Warning", fail: "Failed", info: "Not applicable" };
   const STATE = { queued: "Queued", running: "Running", done: "Completed", failed: "Failed", stopped: "Stopped" };
   const QUALITY_HINT = {
-    fast: "6 voxels across the smallest feature, RVE ≥ 4 × the largest particle, ≥ 20 particles. Suitable for trend screening.",
-    standard: "10 voxels across the smallest feature, RVE ≥ 7 × the largest particle, ≥ 50 particles. Suitable for routine analysis.",
-    accurate: "14 voxels across the smallest feature, RVE ≥ 10 × the largest particle, ≥ 100 particles. Suitable for reporting; add realisations (2–3) for a confidence interval.",
+    fast: "6 voxels across the smallest feature (10 across a particle where particles touch), RVE ≥ 4 × the largest particle, ≥ 20 particles. Suitable for trend screening.",
+    standard: "10 voxels across the smallest feature (20 across a particle where particles touch), RVE ≥ 7 × the largest particle, ≥ 50 particles. Suitable for routine analysis.",
+    accurate: "14 voxels across the smallest feature (30 across a particle where particles touch), RVE ≥ 10 × the largest particle, ≥ 100 particles. Suitable for reporting; add realisations (2–3) for a confidence interval.",
   };
   const BACKEND = { puma: "NASA PuMA FE + periodic FV", puma_fv: "NASA PuMA FV", builtin: "built-in verification solver" };
   // the methods a run actually used, from its own analyses and options (the
@@ -307,17 +320,6 @@
     if (uses.length) { saveForm(); schedulePlan(); }
     return uses.length;
   }
-  function propsEditor(path, props, ref) {
-    const row = ([k, lab, unit]) => {
-      const mod = ref && props && Number(props[k]) !== Number(ref[k]);
-      return `<label class="prop"><span>${lab}<em>${unitTxt(unit)}</em></span><input type="number" step="any" class="${mod ? "mod" : ""}" data-k="${path}.${k}" data-num data-ref="${ref ? (ref[k] ?? "") : ""}"></label>`;
-    };
-    const set = (list) => list.some(([k]) => props && props[k] !== undefined && props[k] !== null && props[k] !== "");
-    return `<div class="props">` + PROPS.map(row).join("") + "</div>" +
-      `<details class="optprops"><summary>Moisture and glass transition <span class="hint">(optional${set(OPT_PROPS) ? ", set" : ""})</span></summary><div class="props">${OPT_PROPS.map(row).join("")}</div></details>` +
-      `<details class="optprops"><summary>Resistance with temperature <span class="hint">(optional, Joule heating${set(TCR_PROPS) ? "; set" : ""})</span></summary><div class="props">${TCR_PROPS.map(row).join("")}</div></details>` +
-      `<details class="optprops"><summary>Cure kinetics and viscosity rise <span class="hint">(optional, compression with cure${set(CURE_PROPS) ? "; set" : ""})</span></summary><div class="props">${CURE_PROPS.map(row).join("")}</div></details>`;
-  }
   function matEntry(id) { const m = mat(id); return { material_id: id, name: m.name, props: clone(m.props) }; }
   function phaseEntry(id, shape) {
     const m = mat(id);
@@ -339,7 +341,7 @@
       name: "New case", defaults: FORM_DEFAULTS, matrix: matEntry("epoxy"), phases: [phaseEntry("al2o3", "sphere")],
       // 5.6.6: "image" takes the structure from a TIFF (form.image) instead of generating particles
       source: "particles", image: null, particles_in: null,
-      rve: { auto: true, quality: "standard", L_um: null, voxel_um: null, auto_enlarge: false, n_seeds: 0, seed: 1, press_contact: true, realisations: { mode: "fixed", target_pct: 2, n_min: 3, n_max: 20 }, film: false, T_um: null, L_unit: "um", h_unit: "um", T_unit: "um", arrangement: "random", shear_strain: 10, press_compression: 30, press_rate: 1, press_lateral: "xy", press_steps: null, press_cure: false, press_mold_C: 175, press_control: "rate", press_stress_Pa: 100, press_part_mm: 1, press_time_s: 600, dispersion: { mode: "uniform" } },
+      rve: { auto: true, quality: "standard", L_um: null, voxel_um: null, auto_enlarge: false, n_seeds: 0, seed: 1, press_contact: true, realisations: { mode: "fixed", target_pct: 2, n_min: 3, n_max: 20 }, film: false, T_um: null, L_unit: "um", h_unit: "um", T_unit: "um", arrangement: "random", shear_strain: 10, press_compression: 30, press_rate: 1, press_lateral: "xy", press_steps: null, press_cure: false, press_mold_C: 175, press_control: "rate", press_stress_Pa: 100, press_part_mm: 1, press_time_s: 600, sint_mode: "steps", sint_start_C: 25, sint_ramp: 10, sint_hold_C: 250, sint_hold_min: 30, sint_table: "", sint_constraint: "free", sint_green: null, sint_contacts: 5, sint_rate: 1, sint_stop: null, sint_pressure_MPa: 0, sint_solver: "fem", dispersion: { mode: "uniform" } },
       analyses: { thermal: true },
       options: {
         directions: "z", tol: 1e-6, delta_T: 100, thermal_bc: "constrained", particle_gap_vox: 0, parallel_solves: "auto", thermal_method: "fv", cond_method: "fv", particle_contacts: "", contact_set: "conductive", elastic_method: "fans", tet_mesh: "auto", tet_overlap: "separate", tet_film_nm: "auto", tet_res: "auto", tet_refine: "auto", tet_contact: 0, tet_neck: 0, tet_neck_volume: "keep", crosscheck: false, resolution_check: false, reuse_runs: true, loading_short: "continue", gen_gpu: "auto", fv_solver: "auto", backend: "puma", contrast_cap: 1e6, thickness_mm: 1, temperature_K: 298.15, knudsen: false,
@@ -347,7 +349,7 @@
         acoustics: { thickness_mm: 20, f_min_hz: 100, f_max_hz: 10000 },
         radiation: { temperature_K: 1000, refractive_index: 1, sources: 200, rays: 500 },
         porosimetry: { fluid: "mercury", surface_tension_N_m: 0.485, contact_angle_deg: 140, steps: 40 },
-        filtration: { face_velocity_m_s: 0.05, n_particles: 200, particle_density_kg_m3: 1000, d_min_um: 0.01, d_max_um: 5, n_sizes: 8 },
+        filtration: { face_velocity_m_s: 0.05, n_particles: 2000, particle_density_kg_m3: 1000, d_min_um: 0.01, d_max_um: 5, n_sizes: 8 },
         viscosity: { model: { type: "newtonian", mu: 1, K: 1, n: 0.7, mu0: 1, mu_inf: 0, lam: 1 }, yield_Pa: 0, gd_min: 0.01, gd_max: 1000, gd_ref: 10,
           phi_m_mode: "auto", friction: "none", phi_m: 0.64, dilute_rve: true, density_resin: 1150, settle_min: 60, rve_with_dem: false,
           underfill: { gap_um: 50, length_mm: 10, gamma_mN_m: 35, theta_deg: 30 },
@@ -357,6 +359,7 @@
         mechtest: { mode: "compression", axis: "z", lateral: "free", control: "force", value: 100, length_mm: null, area_mm2: 10, strength_MPa: null },
         thermomech: { T_ref: 175, T_bottom: 25, T_top: 25, support: "free", substrate: { material_id: "si", E: null, nu: null, alpha: null, thickness_um: 775 }, span_mm: 10, compare_uniform: true },
         joule: { control: "current", values: "1e6, 1e7, 3e7, 1e8", T_amb: 25, R_th: 0.001 },
+        cure: { mode: "steps", start_C: 25, ramp: 5, hold_C: 150, hold_min: 60, cool: 5, table: "", thickness_mm: 1, h_conv: 0, composite: true },
         via: { hole_d_um: 100, length_mm: 1.8, plating_um: 20, throw: 1, sweep_um: "5, 10, 15, 20, 25", fill: "rve", fill_sigma: null, wall_sigma: null, pitch_um: 300, returns: "coax4", eps_r: 3.37, tan_d: 0.002, z_ref: 50, f_min: 1e3, f_max: 4e10, n_f: 121, f_ref: 1e10, stress: { on: false, T_free: 150, T_use: 25, sub_E: 73, sub_nu: 0.22, sub_alpha: 3.8, core: "rve", R_factor: 10, compare: true, mesh: "standard" } },
         gas: { molar_mass_g_mol: 28.97, viscosity_Pa_s: 1.81e-5, diffusivity_m2_s: 2.0e-5, pressure_Pa: 101325, molecule_diameter_nm: 0.37, density_kg_m3: 1.204, sound_speed_m_s: 343.2, gamma: 1.4, prandtl: 0.71 },
       },
@@ -526,6 +529,7 @@
         { group: "Porous media", items: ["permeability", "filtration", "tortuosity", "acoustics"].map(toggle) },
         { group: "Rheology", items: [toggle("viscosity")] },
         { group: "Reliability", items: [toggle("moisture")] },
+        { group: "Process", items: [toggle("cure")] },
         { group: "Multiphysics", items: [toggle("thermomech"), toggle("joule")] },
         { group: "Radiation", items: [toggle("radiation")] },
         execute,
@@ -768,11 +772,6 @@
       <div class="hint">To add it, place the AIMPSim folder inside or beside this MPSim folder (or set MPSIM_AI_PATH) and start MPSim again.</div></div></div>`;
   }
 
-  async function loadSettings() {
-    try { state.settings = await api("GET", "/api/settings"); } catch (e) { return; }
-    if (state.tab === "home") renderLeft();
-    renderRibbon();
-  }
   async function onSetting(e) {
     const el = e.target, body = {};
     // the memory budget: empty returns to 70 % of the RAM, 0 switches it off
@@ -975,7 +974,11 @@
       `<details class="optprops" ${TCR_PROPS.some(([k]) => !unset(m.props[k])) ? "open" : ""}><summary>Resistance with temperature <span class="hint">(optional; empty = constant conductivity)</span></summary><div class="props">${TCR_PROPS.map(lrow).join("")}</div>
         <div class="hint">σ(T) = σ / (1 + TCR (T − 20 °C)), σ the electrical conductivity above (at 20 °C): the Joule heating analysis. Metals about 0.004 1/K.</div></details>` +
       `<details class="optprops" ${CURE_PROPS.some(([k]) => !unset(m.props[k])) ? "open" : ""}><summary>Cure kinetics and viscosity rise <span class="hint">(optional; empty = the resin does not cure)</span></summary><div class="props">${CURE_PROPS.map(lrow).join("")}</div>
-        <div class="hint">For the compression with cure. Kamal–Sourour kinetics dα/dt = (k₁ + k₂ α^m)(1 − α)^n with k_i = A_i exp(−E_i / RT), from isothermal or dynamic DSC; Castro–Macosko viscosity η = η₀(T) (α_g / (α_g − α))^(A + B α), which diverges at the gel point α_g (rheometry). η₀ is the resin's viscosity at the mould temperature (the viscosity analysis' flow model); its activation energy makes it change with the temperature of the cure.</div></details>`;
+        <div class="hint">For the compression with cure. Kamal–Sourour kinetics dα/dt = (k₁ + k₂ α^m)(1 − α)^n with k_i = A_i exp(−E_i / RT), from isothermal or dynamic DSC; Castro–Macosko viscosity η = η₀(T) (α_g / (α_g − α))^(A + B α), which diverges at the gel point α_g (rheometry). η₀ is the resin's viscosity at the mould temperature (the viscosity analysis' flow model); its activation energy makes it change with the temperature of the cure.</div>
+        <div class="props">${CURE2_PROPS.map(lrow).join("")}</div>
+        <div class="hint">For the Curing analysis. Diffusion control divides the rate by 1 + exp(C (α − α<sub>c0</sub> − α<sub>cT</sub> T)), T in kelvin: a resin that turns to glass stops short of full conversion. Tg = Tg₀ + λ α (Tg₁ − Tg₀) / (1 − (1 − λ) α), Tg₁ the Tg above. The shrinkage before the resin carries load is taken up by flow; the part after it strains the part.</div></details>` +
+      `<details class="optprops" ${SINT_PROPS.some(([k]) => !unset(m.props[k])) ? "open" : ""}><summary>Sintering <span class="hint">(optional; empty = the particles do not sinter)</span></summary><div class="props">${SINT_PROPS.map(lrow).join("")}</div>
+        <div class="hint">For Domain → Particle arrangement → After sintering. D = D₀ exp(−Q / RT); δ is the thickness of the layer in which the atoms move along a surface or a grain boundary, so δD₀ carries m³/s. A material without lattice diffusion leaves it empty. The dihedral angle is the one between the two surfaces where a grain boundary meets them (150 if unknown). Published diffusion constants are those of clean dense metal; for a paste fit the rate factor in the Domain tab, or δD₀ and Q, to a measurement.</div></details>`;
     // keep the selected material in view inside the list
     setTimeout(() => {
       const box = $("#lbody .mlist"), on = box && $(".prow.on", box);
@@ -1085,7 +1088,7 @@
           <div><label class="f">R<sub>int</sub> filler–matrix <span class="u">m²K/W</span></label><input type="number" step="any" data-k="phases.${i}.r_int" data-num></div>
           ${!isNet ? `<div><label class="f">R<sub>c</sub> filler–filler <span class="u">m²K/W</span></label><input type="number" step="any" data-k="phases.${i}.r_contact" data-num></div>` : ""}
           ${!isNet ? `<div><label class="f">Electrical contact R<sub>c,e</sub> <span class="u">Ω·m²</span></label><input type="number" step="any" data-k="phases.${i}.rc_elec" data-num title="Resistance per area of the faces where two particles touch, in the electrical solve: the constriction and the film (oxide, binder) between them. Empty or 0: touching particles conduct fully."></div>` : ""}</div>
-        <div class="hint">Kapitza resistance on the interface, applied on the voxel faces where the regions meet (thermal conductivity only). Typical values 1e-9 … 1e-7 m²K/W (boundary conductance 1e9 … 1e7 W/m²K). A filler smaller than the critical radius R<sub>int</sub>·k<sub>matrix</sub>${ph.r_int > 0 ? ` = <b>${fmt(ph.r_int * (+state.form.matrix.props.k || 0) * 1e6)} µm</b>` : ""} no longer raises k. R<sub>c</sub> acts where two particles touch.</div>` : ""}
+        <div class="hint">Kapitza resistance of the particles' surface (thermal conductivity only); it also acts on both sides of the resin film between two touching particles. Typical values 1e-9 … 1e-7 m²K/W (boundary conductance 1e9 … 1e7 W/m²K). A filler smaller than the critical radius R<sub>int</sub>·k<sub>matrix</sub>${ph.r_int > 0 ? ` = <b>${fmt(ph.r_int * (+state.form.matrix.props.k || 0) * 1e6)} µm</b>` : ""} no longer raises k. R<sub>c</sub> is what else lies in the contact of two particles, an oxide or a gap.</div>` : ""}
       ${orientable ? '<div class="hint">A platelet (c/a &lt; 1) aligned with z lies in the xy plane; a fibre randomly oriented in the xy plane lies in plane.</div>' : ""}
       ${!isNet ? `<label class="chk"><input type="checkbox" data-k="phases.${i}.overlap"> Overlap permitted (agglomerates, fibre networks)</label>` : ""}
       ${!isNet ? `<label class="chk"><input type="checkbox" data-k="phases.${i}.shell.enabled"> Coating or hollow shell</label>` : ""}
@@ -1120,8 +1123,8 @@
     const chart = `<canvas class="chart" data-psd="${i}" style="height:170px"></canvas>`;
     const bounds = `<div class="g2"><div><label class="f">Lower bound <span class="u">${t === "table" ? esc(d.unit || "um").replace("um", "µm") : un}</span></label><input type="number" step="any" min="0" data-k="phases.${i}.dist.d_min" data-num placeholder="${t === "table" ? "none" : "−2σ"}"></div>
         <div><label class="f">Upper bound <span class="u">${t === "table" ? esc(d.unit || "um").replace("um", "µm") : un}</span></label><input type="number" step="any" min="0" data-k="phases.${i}.dist.d_max" data-num placeholder="${t === "table" ? "none" : "+2σ"}"></div></div>`;
-    const finesSel = `<div class="g2"><div><label class="f">Sizes below the lower bound</label><select data-k="phases.${i}.dist.fines"><option value="matrix">In the matrix, as fines (two-scale)</option><option value="spread">Drawn as the sizes above it</option></select></div>
-        <div class="hint" style="padding-top:18px">Fines: the particles smaller than the lower bound stay a fine suspension in the resin between the drawn particles - an effective matrix with their own interfacial resistance - and the drawn particles keep their own share of the content. Without a lower bound nothing is cut.</div></div>`;
+    const finesSel = `<label class="f">Sizes below the lower bound</label><select data-k="phases.${i}.dist.fines"><option value="matrix">In the matrix, as fines (two-scale)</option><option value="spread">Drawn as the sizes above it</option></select>
+        <div class="hint">Fines: the particles smaller than the lower bound stay a fine suspension in the resin between the drawn particles - an effective matrix with their own interfacial resistance - and the drawn particles keep their own share of the content. Without a lower bound nothing is cut.</div>`;
     if (t === "lognormal") {
       return `<div class="subh">Log-normal size distribution</div>
         <div class="g2"><div><label class="f">Standard deviation <span class="u">${un}</span></label><input type="number" step="any" min="0" data-k="phases.${i}.dist.std" data-num></div>
@@ -1644,14 +1647,14 @@
         <input type="number" min="0" max="50" step="0.5" data-k="options.particle_gap_vox" data-num placeholder="0">
         <div class="hint" style="margin-top:4px">${+((f.options || {}).particle_gap_vox) > 0
           ? `Particles are moved (never trimmed) so that their surfaces stay ${fmt(+f.options.particle_gap_vox)} voxel${+f.options.particle_gap_vox === 1 ? "" : "s"} apart (from 2 voxels on, no voxel of one is even a corner neighbour of a voxel of another) wherever the loading allows - as with a dispersant or a coating. A loading too dense for the gap lets particles touch only where needed. The gap is measured in voxels, so it shrinks with the voxel size.`
-          : "Particles never overlap but may touch, as they do in a filled compound. The touching voxel faces are counted and can carry a contact resistance R<sub>c</sub>; heat and current cross a contact face, so a dense, conductive filler forms paths. A value above 0 keeps the particles that many voxels apart instead."}</div>
+          : "Particles never overlap but may touch, as they do in a filled compound. Where two touch, the solvers put the thin resin film of a real compound between them, with the interface resistance R<sub>int</sub> and the contact resistance R<sub>c</sub> in series; metals and carbons also form contacts that carry heat and current (Simulation → Solver settings). A value above 0 keeps the particles that many voxels apart instead."}</div>
         <label class="chk" style="margin-top:8px"><span class="switch"><input type="checkbox" data-k="options.overlap_steps.on"><span></span></span> Allow overlap when the loading does not pack</label>
         ${(f.options.overlap_steps || {}).on !== false ? overlapShareHTML(f) : ""}
         <div class="hint" style="margin-top:6px">${(f.options.overlap_steps || {}).on === false
-          ? "Off: a loading that cannot be packed without overlap is reached as far as it goes, and every particle is drawn smaller by the same factor (the RVE checks report the volume fraction short of the target)."
+          ? "Off: no overlap is made. A loading that cannot be packed without it is packed again with less content, the particles at the sizes entered, and solved at the loading it reaches (the results state it)."
           : ["value", "none"].includes((f.options.overlap_steps || {}).share)
           ? `When the particles cannot be packed to the loading without overlapping, the packing is made again with an overlap of 1 voxel allowed, then 2, and so on up to the largest overlap; at each step it is tried the given number of times (the first from where the last one stopped, the others from new random positions) before the next voxel is allowed. The first packing that reaches the loading is kept; a voxel two particles share belongs to one of them, and the RVE checks report the overlap that was needed. A loading that packs without overlap is not affected. Share: at most this percentage of the particle voxels may lie in two particles - a structure above it is built again with one voxel less of overlap, down to none. No limit: as in 5.6.1. An overlap of whole voxels is deeper than real particles overlap (they touch, with roughness and a resin film between them): it is kept for comparison with earlier versions and for structures whose particles do merge (sintered, pressed). Auto (default) does not step by voxels.`
-          : `On, Auto (default since 5.12.0). The rules: (1) a loading that packs without overlap is drawn without any; (2) a packing that stops within 2 % of the particles' size of the loading (they fit at 98 % of their size or more) is finished by drawing every particle at its full size where it stands - touching neighbours then overlap by at most 2 % of their size, the depth of the roughness and of the resin squeezed out between real particles, and the tetrahedral FEM separates them again at a face with a resin film (Overlapping particles, Simulation → Solver settings); (3) a packing that stops further off is not forced: an overlap that deep joins particles by necks that particles in a resin do not have (merged overlaps raised the conductivity of 60 vol% spheres by 55 to 75 %, guide 5.5), so the loading is short and the run stops (A structure that misses its loading, Analyses), with the random close packing of the size distribution entered as the reference: a broader distribution packs denser; (4) a structure for flow or diffusion through its pores takes no overlap, which would close pores; (5) spheres asked above the random close packing of their size distribution (Farr-Groot; equal spheres 64.3 vol%) are not grown either - no arrangement of real particles holds that loading. The line under Overlap says how the rules apply to this structure.`}</div></div></div>
+          : `On, Auto (default since 5.12.0). The rules: (1) a loading that packs without overlap is drawn without any; (2) a packing that stops within 2 % of the particles' size of the loading (they fit at 98 % of their size or more) is finished by drawing every particle at its full size where it stands - touching neighbours then overlap by at most 2 % of their size, the depth of the roughness and of the resin squeezed out between real particles, and the solvers separate them again by a resin film, on the voxels as on the tetrahedral FEM (Touching and overlapping particles, Simulation → Solver settings); (3) a packing that stops further off is not forced: an overlap that deep joins particles by necks that particles in a resin do not have (merged overlaps raised the conductivity of 60 vol% spheres by 55 to 75 %, guide 5.5), so the structure is packed again with less content and solved at the loading it reaches, which the results state (Simulation → Solver settings → A structure that misses its loading can stop the run instead), with the random close packing of the size distribution entered as the reference: a broader distribution packs denser; (4) a structure for flow or diffusion through its pores takes no overlap, which would close pores; (5) spheres asked above the random close packing of their size distribution (Farr-Groot; equal spheres 64.3 vol%) are not grown either - no arrangement of real particles holds that loading. The line under Overlap says how the rules apply to this structure.`}</div></div></div>
       <div class="sec"><div class="sh">${I("morphology")}Composition</div><div class="sb" id="compBody"></div></div>`;
   }
   /* R_c for every pair of fillers. The diagonal is each filler's own R_c
@@ -1672,7 +1675,7 @@
     return `<div class="sec"><div class="sh">${I("grains")}Contact resistance between fillers<small class="u">R<sub>c</sub>, m²K/W</small></div><div class="sb">
       <table class="grid rcgrid"><tr><th></th>${idx.map((j) => `<th>${esc(f.phases[j].name)}</th>`).join("")}</tr>
         ${idx.map((i) => `<tr><th>${esc(f.phases[i].name)}</th>${idx.map((j) => cell(i, j)).join("")}</tr>`).join("")}</table>
-      <div class="hint">Acts on the voxel faces where two particles touch (thermal conductivity). The diagonal is a filler against itself; an empty cell between two fillers takes the mean of their own values. The result lists how many contact faces each pair has.</div></div></div>`;
+      <div class="hint">Acts where two particles touch, in series with the resin film between them (thermal conductivity). The diagonal is a filler against itself; an empty cell between two fillers takes the mean of their own values. The result lists how many contact faces each pair has.</div></div></div>`;
   }
 
   function renderComposition() {
@@ -1741,7 +1744,7 @@
         ${(f.rve.realisations || {}).mode === "settle"
           ? `<div class="g3"><div><label class="f">Interval target <span class="u">%</span></label><input type="number" min="0.05" max="50" step="0.1" data-k="rve.realisations.target_pct" data-num></div><div><label class="f">At least</label><input type="number" min="2" max="200" step="1" data-k="rve.realisations.n_min" data-num></div><div><label class="f">At most</label><input type="number" min="2" max="200" step="1" data-k="rve.realisations.n_max" data-num></div></div>
           <div><label class="f">Random seed <span class="u">of the first; each next one adds 1000</span></label><input type="number" min="0" data-k="rve.seed" data-num></div>
-          <div class="hint">For an RVE too large to solve: a smaller box, solved again with a new random arrangement until the 95 % confidence interval of every mean is within the target. The interval of n realisations is t·s/√n (s the scatter between them, t Student's), so the count follows from the scatter the first ones show: four times more realisations halve the interval. A box of at least six particle diameters is advisable (four biased the mean by 9 % in guide 6.7). The approach and its limit follow Kanit et al. (2003): small volumes give the effective property as the mean of enough realisations, but a volume that is too small biases the mean itself - with every boundary condition, least with periodic ones - so a larger RVE should be run once to confirm it. The RVE checks report the realisations used and how many a ±1 % and a ±2 % interval would need.</div>`
+          <div class="hint">For an RVE too large to solve: a smaller box, solved again with a new random arrangement until the 95 % confidence interval of every mean is within the target. The interval of n realisations is t·s/√n (s the scatter between them, t Student's), so the count follows from the scatter the first ones show: four times more realisations halve the interval. A box of at least six particle diameters is advisable (four biased the mean by 2.5 % in guide 6.7). The approach and its limit follow Kanit et al. (2003): small volumes give the effective property as the mean of enough realisations, but a volume that is too small biases the mean itself - with every boundary condition, least with periodic ones - so a larger RVE should be run once to confirm it. The RVE checks report the realisations used and how many a ±1 % and a ±2 % interval would need.</div>`
           : `<div class="g2"><div><label class="f">Number <span class="u">0 = level default</span></label><input type="number" min="0" max="10" data-k="rve.n_seeds" data-num></div><div><label class="f">Random seed</label><input type="number" min="0" data-k="rve.seed" data-num></div></div>
           <div class="hint">With two or more realisations, results carry a 95 % confidence interval. The random seed is also a DOE variable (Domain), for a study over realisations.</div>`}</div></div>
       <div class="sec"><div class="sh">${I("cube")}Recommended RVE</div><div class="sb" data-live="domrec">${domRecHtml()}</div></div>
@@ -1751,15 +1754,15 @@
   // How the particles are arranged: a random packing, or that packing sheared
   // in the resin by the particle dynamics (spheres in a periodic cube)
   function arrangementSec(f) {
-    const sh = f.rve.arrangement === "sheared", pr = f.rve.arrangement === "pressed";
+    const sh = f.rve.arrangement === "sheared", pr = f.rve.arrangement === "pressed", sn = f.rve.arrangement === "sintered";
     const why = f.rve.film ? "a thin film" : (f.phases || []).some((p) => p.shape !== "sphere" && p.shape !== "network") ? "particles other than spheres" : "";
     // compression: solid fillers must be spheres (pores of any shape flow)
     const whyP = f.rve.film ? "a thin film" : (f.phases || []).some((p) => !isVoid(p) && p.shape !== "sphere" && p.shape !== "network") ? "solid fillers other than spheres" : "";
     const poreVf = (f.phases || []).filter(isVoid).reduce((a, p) => a + (p.fraction && p.fraction.basis === "vol" ? +p.fraction.value || 0 : 0), 0);
     const lat = f.rve.press_lateral || "xy";
     return `<div class="sec"><div class="sh">${I("permeability")}Particle arrangement</div><div class="sb">
-        <div class="seg seg-wrap" id="arrSeg"><button data-arr="random" class="${sh || pr ? "" : "on"}">Random packing</button><button data-arr="sheared" class="${sh ? "on" : ""}">After shear flow</button><button data-arr="pressed" class="${pr ? "on" : ""}">After compression</button></div>
-        ${pr ? `<div class="g2" style="margin-top:6px"><div><label class="f">Compression along z (% of the height)</label><input type="number" min="1" max="80" step="1" data-k="rve.press_compression" data-num></div><div><label class="f">Strain rate (1/s)</label><input type="number" min="0.000001" step="any" data-k="rve.press_rate" data-num></div></div>
+        <div class="seg seg-wrap" id="arrSeg"><button data-arr="random" class="${sh || pr || sn ? "" : "on"}">Random packing</button><button data-arr="sheared" class="${sh ? "on" : ""}">After shear flow</button><button data-arr="pressed" class="${pr ? "on" : ""}">After compression</button><button data-arr="sintered" class="${sn ? "on" : ""}">After sintering</button></div>
+        ${sn ? sinterInputs(f) : pr ? `<div class="g2" style="margin-top:6px"><div><label class="f">Compression along z (% of the height)</label><input type="number" min="1" max="80" step="1" data-k="rve.press_compression" data-num></div><div><label class="f">Strain rate (1/s)</label><input type="number" min="0.000001" step="any" data-k="rve.press_rate" data-num></div></div>
           <div class="g2"><div><label class="f">Sides (x, y)</label><select data-k="rve.press_lateral"><option value="xy" ${lat === "xy" ? "selected" : ""}>x and y free</option><option value="x" ${lat === "x" ? "selected" : ""}>x free, y held</option><option value="none" ${lat === "none" ? "selected" : ""}>x and y held</option></select></div>
             <div>${f.rve.press_cure ? `<label class="f">Longest time (s)</label><input type="number" min="0.001" step="any" data-k="rve.press_time_s" data-num>` : `<label class="f">Steps</label><input type="number" min="2" max="200" step="1" data-k="rve.press_steps" data-num placeholder="auto: one per 5 %">`}</div></div>
           <label class="chk" style="margin-top:6px"><input type="checkbox" data-k="rve.press_cure"> Cure during the compression</label>
@@ -1772,7 +1775,32 @@
         : sh ? `<div class="g2" style="margin-top:6px"><div><label class="f">Sheared strain</label><input type="number" min="1" max="100" step="1" data-k="rve.shear_strain" data-num></div><div></div></div>
           ${why ? `<div class="note warn">The arrangement after shear flow is made for spheres in a periodic cube; this structure has ${why}.</div>` : ""}
           <div class="hint">The random packing is sheared in the resin by the particle dynamics of the viscosity analysis - lubrication, contacts with friction, van der Waals and adhesion as set there - and the particles are drawn where the flow leaves them: the arrangement a dispensed or moulded compound keeps when it cures. Flow along x, its velocity gradient through z (across the gap the compound flows in), vorticity along y. The strain is a whole number, so that the sheared box is periodic again; 10 lets the structure forget its random start. It takes as long as the viscosity at one shear rate (minutes on a GPU).</div>`
-          : `<div class="hint" style="margin-top:6px">Particles packed at random. <b>After shear flow</b> shears this packing in the resin first (spheres): the structure of a cured underfill or mould compound. <b>After compression</b> compresses the periodic RVE while its resins flow: a compound or two resins pressed in a mould or a laminate, with pores that close.</div>`}</div></div>`;
+          : `<div class="hint" style="margin-top:6px">Particles packed at random. <b>After shear flow</b> shears this packing in the resin first (spheres): the structure of a cured underfill or mould compound. <b>After compression</b> compresses the periodic RVE while its resins flow: a compound or two resins pressed in a mould or a laminate, with pores that close. <b>After sintering</b> dries a paste of apart spheres and grows the necks between them over a temperature profile (copper and silver pastes, metal powders).</div>`}</div></div>`;
+  }
+  // the arrangement after sintering (rve.sint_*, solvers/sinter.py): the process, and what the materials need for it
+  const SINT_NEEDED = ["sint_dDs", "sint_Qs", "sint_dDb", "sint_Qb", "sint_gamma", "sint_omega"];
+  const hasSint = (p) => !!p && SINT_NEEDED.every((k) => p[k] !== undefined && p[k] !== null && p[k] !== "");
+  const SINT_DEF = { sint_mode: "steps", sint_start_C: 25, sint_ramp: 10, sint_hold_C: 250, sint_hold_min: 30, sint_constraint: "free", sint_rate: 1, sint_contacts: 5, sint_pressure_MPa: 0, sint_solver: "fem" };
+  function sinterInputs(f) {
+    const rv = f.rve, tab = rv.sint_mode === "table", parts = (f.phases || []).filter((p) => +(p.fraction || {}).value > 0);
+    const why = rv.film ? "a thin film (choose <b>shrinks along z only</b> below instead)" : parts.some((p) => p.shape !== "sphere") ? "particles other than spheres" : parts.some((p) => isVoid(p)) ? "pores as a phase (the pores here are what the liquid leaves)" : "";
+    const miss = parts.filter((p) => !isVoid(p) && !hasSint(p.props)).map((p) => esc(p.name));
+    const c = rv.sint_constraint || "free";
+    return `${why ? `<div class="note warn">The arrangement after sintering starts from spheres in a periodic cube; this structure has ${why}.</div>` : ""}
+      ${!miss.length ? "" : parts.some((p) => !isVoid(p) && hasSint(p.props)) ? `<div class="note">${miss.join(", ")}: no sintering constants, so an <b>inert inclusion</b>: it does not sinter and holds the particles around it back. Constants can be entered in the Material tab → Sintering.</div>`
+        : `<div class="note warn">${miss.join(", ")}: no sintering constants (Material tab → Sintering). Copper and alumina carry published ones, the copper paste and the two silver inks fitted ones.</div>`}
+      ${isVoid(f.matrix) ? "" : `<div class="note">The matrix is the liquid that leaves: for a sintered metal choose <b>Air / pore</b> as the matrix (Structure tab). A resin that stays in the pores is kept as it is here.</div>`}
+      <div class="g2" style="margin-top:6px"><div><label class="f">Temperature</label><select data-k="rve.sint_mode"><option value="steps" ${tab ? "" : "selected"}>heat up and hold</option><option value="table" ${tab ? "selected" : ""}>table of time and temperature</option></select></div>
+        <div><label class="f">Box</label><select data-k="rve.sint_constraint"><option value="free" ${c === "free" ? "selected" : ""}>free to shrink</option><option value="film" ${c === "film" ? "selected" : ""}>shrinks along z only (a film on a substrate)</option><option value="fixed" ${c === "fixed" ? "selected" : ""}>held at its size</option></select></div></div>
+      ${tab ? `<label class="f">Time (min) and temperature (°C), one pair a line</label><textarea rows="5" data-k="rve.sint_table" placeholder="0 25&#10;22.5 250&#10;52.5 250" spellcheck="false"></textarea>`
+        : `<div class="g2"><div><label class="f">Start (°C)</label><input type="number" step="any" data-k="rve.sint_start_C" data-num></div><div><label class="f">Heating rate (°C/min; 0: at once)</label><input type="number" min="0" step="any" data-k="rve.sint_ramp" data-num></div></div>
+        <div class="g2"><div><label class="f">Hold temperature (°C)</label><input type="number" step="any" data-k="rve.sint_hold_C" data-num></div><div><label class="f">Hold time (min)</label><input type="number" min="0" step="any" data-k="rve.sint_hold_min" data-num></div></div>`}
+      <div class="g2"><div><label class="f">Solids once the liquid has left (vol%)</label><input type="number" min="1" max="95" step="any" data-k="rve.sint_green" data-num placeholder="auto: 97 % of random close packing"></div><div><label class="f">Contacts per particle then</label><input type="number" min="0" max="6" step="any" data-k="rve.sint_contacts" data-num></div></div>
+      <div class="g2"><div><label class="f">Rate factor</label><input type="number" min="0" step="any" data-k="rve.sint_rate" data-num></div><div><label class="f">Stop at a relative density (%)</label><input type="number" min="1" max="95" step="any" data-k="rve.sint_stop" data-num placeholder="empty: the whole profile"></div></div>
+      <div class="g2"><div><label class="f">Pressure on the body (MPa)</label><input type="number" min="0" step="any" data-k="rve.sint_pressure_MPa" data-num></div><div><label class="f">Properties of the sintered body</label><select data-k="rve.sint_solver"><option value="fem" ${rv.sint_solver !== "voxel" ? "selected" : ""}>FEM, every neck at its own size</option><option value="voxel" ${rv.sint_solver === "voxel" ? "selected" : ""}>the methods of the Simulation tab</option></select></div></div>
+      <div class="hint">The spheres start apart in the liquid, as the recipe of the Structure tab gives them. The liquid leaves: the box shrinks until the solids reach the content above, and the nearest particles meet. Then every contact grows a neck over the temperature profile - surface, grain-boundary and lattice diffusion with the constants of the particles' material - while the particles approach each other and the body shrinks as far as the box allows. The analyses solve the necked structure.</div>
+      <div class="hint"><b>What is measured and what is not.</b> The shape of the necks and the properties for a given neck agree with exact solutions and published measurements without fitting. The speed does not transfer between powders: oxide, organics and grain size move it by factors of 100 and more. Fit the <b>rate factor</b> to one measured density, neck or resistivity of the real paste (two temperatures give the activation energy too).</div>
+      <div class="hint"><b>Not included.</b> Particles other than spheres, the merging of single small particles into large ones, reactions of oxide or organics, rotation of the particles. The mean size grows where the material has growth constants (Material tab), which slows the sintering down; a phase that cannot sinter at the temperature is an inert inclusion. The FEM is the default because voxels conduct 2.4 times too well at a neck of 1.9 voxels and need five or more.</div>`;
   }
 
   // the cure of the resins while the RVE is compressed (rve.press_*)
@@ -1942,8 +1970,8 @@
         <label class="f">Solvers</label><select data-k="options.backend"><option value="puma">Built-in periodic FV and FANS, NASA PuMA for flow and diffusion (default)</option><option value="puma_fv">Conduction with NASA PuMA's FV (fixed end faces, comparison)</option><option value="builtin">Built-in solvers only (without NASA PuMA)</option></select>
         <label class="f">Thermal conductivity (k)</label><select data-k="options.thermal_method"><option value="fv">Periodic finite volume on the voxels (default)</option><option value="tet">Finite elements on a tetrahedral mesh fitted to the particles (FEM)</option>${o.backend === "puma" || !o.backend ? `<option value="fe">PuMA periodic finite elements on the voxels</option>` : ""}</select>
         <div class="hint">${(o.thermal_method || "fv") === "tet"
-          ? `<b>Body-fitted tetrahedral FEM (the default from 5.12.0 to 5.14.0).</b> The lattice of the voxel corners is cut into tetrahedra and every tetrahedron is cut where it crosses a particle's exact surface, so that the interfaces are the particles' own (no voxel staircase). The resin film between two particles that come closer than the mesh is carried as an interface element of its own width (Thinnest resin film, below), and the interface resistance R<sub>int</sub> and the contact resistance R<sub>c</sub> sit on the true surfaces: R<sub>int</sub> on a particle-matrix interface split in two, R<sub>c</sub> in series with the film between two particles. On voxels a contact is a voxel face whose area is set by the voxel size, so the conductivity of a dense, conductive packing depends on the grid (45 vol% alumina with 5 vol% BN in epoxy: 4.69 → 3.64 W/m·K from 32³ to 128³ on the finite volume, 1.66 → 1.55 on this FEM). Linear elements, AMG-preconditioned conjugate gradients on all cores; on the same mesh FEniCSx gives the same values, and spheres with an R<sub>int</sub> meet the Hasselman–Johnson model to 0.03 %. It takes about 15 times longer per solve than the finite volume (7 s against 0.5 s at 64³) and about 3 GB at 128³. Anisotropic fillers, coated particles, networks, images and compressed structures are solved on the voxels (the run says so).`
-          : `On the voxels a contact between two particles is a voxel face whose area is set by the voxel size: the conductivity of a dense packing of a conductive filler then depends on the grid (guide 7.2). The tetrahedral FEM meshes the particles' own surfaces, at several times the time and memory; the finite volume is the default again since 5.15.0 for its speed.`}</div>
+          ? `<b>Body-fitted tetrahedral FEM (the default from 5.12.0 to 5.14.0).</b> The lattice of the voxel corners is cut into tetrahedra and every tetrahedron is cut where it crosses a particle's exact surface, so that the interfaces are the particles' own (no voxel staircase). The resin film between two particles that come closer than the mesh is carried as an interface element of its own width (Thinnest resin film, below), and the interface resistance R<sub>int</sub> and the contact resistance R<sub>c</sub> sit on the true surfaces: R<sub>int</sub> on a particle-matrix interface split in two, R<sub>c</sub> in series with the film between two particles. The finite volume on the voxels carries the same films, and the two close in on one value from both sides (45 vol% alumina with 5 vol% BN in epoxy, 32³ to 128³: 1.43 → 1.55 W/m·K on the finite volume, 1.72 → 1.65 on this FEM). Linear elements, AMG-preconditioned conjugate gradients on all cores; on the same mesh FEniCSx gives the same values, and spheres with an R<sub>int</sub> meet the Hasselman–Johnson model to 0.03 %. It takes several times as long as the finite volume and about 3 GB at 128³. Anisotropic fillers, coated particles, networks, images and compressed structures are solved on the voxels (the run says so).`
+          : `One value per voxel. Where two particles share voxel faces, the faces carry the thin resin film between them, with R<sub>int</sub> and R<sub>c</sub> in series (guide 5.5). On the Auto grid, 20 voxels across a particle, a dense packing reads about 3 % low for spheres and 9 % for irregular grains against the converged value. The tetrahedral FEM meshes the particles' own surfaces and approaches it from above, at several times the time and memory.`}</div>
         ${o.backend === "puma" || !o.backend ? `<label class="f">Other conduction properties (σ, Dk, μ<sub>r</sub>)</label><select data-k="options.cond_method"><option value="fv">Periodic finite volume on the voxels (default, fastest)</option><option value="tet">Finite elements on a tetrahedral mesh fitted to the particles (FEM)</option><option value="fe">PuMA periodic finite elements on the voxels</option></select>
         ${(o.cond_method || "fv") === "tet" ? `<div class="hint">The electrical conductivity, permittivity and permeability on the tetrahedral FEM of the thermal conductivity (the default from 5.13.0 to 5.14.0). On the voxels two particles in neighbouring voxels share a face, so the contacts of a packing are set by the grid: silver spheres 5 µm at 45 vol% in epoxy, one and the same arrangement, conduct 8.9·10<sup>5</sup> / 1.0·10<sup>5</sup> / 10<sup>-12</sup> S/m on voxels of 0.63 / 0.31 / 0.16 µm. Anisotropic fillers, coated particles, networks, images and compressed structures stay with the finite volume (the run says so).</div>` : ""}` : ""}
         ${o.backend === "puma" || !o.backend || (o.thermal_method || "fv") === "tet" ? `<label class="chk"><span class="switch"><input type="checkbox" data-k="options.crosscheck"><span></span></span> Also solve with the other method and compare</label>
@@ -1993,6 +2021,7 @@
       anCard("permeability", gasDetails()) +
       anCard("viscosity", viscosityOptions()) +
       anCard("thermomech", tmOptions()) + anCard("joule", jhOptions()) + anCard("via", viaOptions()) +
+      anCard("cure", cureOptions()) +
       anCard("moisture", `<div class="g3">${num("options.moisture.thickness_mm", "Thickness", "mm")}${num("options.moisture.hours", "Exposure", "h")}<div><label class="f">Exposed faces</label><select data-k="options.moisture.sides"><option value="both">Both</option><option value="one">One (the other sealed)</option></select></div></div>
         <div class="hint">Uses the optional moisture properties of each material (Material tab): diffusivity D_w and saturated uptake c_sat at the test condition (e.g. 85 °C / 85 % RH) and the swelling coefficient CME. A material without them takes up no water. The uptake curve is Crank's solution for a plate of the given thickness; 168 h is the JEDEC level-1 soak.</div>`) +
       anCard("filtration", `<div class="g3">${num("options.filtration.face_velocity_m_s", "Face velocity", "m/s")}${num("options.filtration.n_particles", "Particles per size", "", "1")}${num("options.filtration.particle_density_kg_m3", "Particle density", "kg/m³")}</div>
@@ -2014,7 +2043,7 @@
     // what the particles hold (5.16.0): the densest packing of the random starts, the spheres' random close packing
     const lim = (ls.densest ? ` The densest packing found holds ${fmt(100 * ls.densest)} vol%${ls.starts ? ` (${ls.starts} random starts)` : ""}.` : "")
       + (ls.rcp ? ` Random close packing of these spheres (Farr-Groot): ${fmt(100 * ls.rcp)} vol%.` : "");
-    return `<div class="note warn"><b>Solved at the loading reached: ${shortTxt(ls)}</b>${ph}.${lim} The structure missed the loading entered, and every value here is that of the loading reached. Progressive overlap with a larger share (Structure - Gap between particles), a broader size distribution or a finer voxel reaches it; <span class="ui">A structure that misses its loading</span> (Simulation - options) can stop such a run instead.</div>`;
+    return `<div class="note warn"><b>Solved at the loading reached: ${shortTxt(ls)}</b>${ph}.${lim} The structure missed the loading entered, and every value here is that of the loading reached. Progressive overlap with a larger share (Structure - Gap between particles), a broader size distribution or a finer voxel reaches it; <span class="ui">A structure that misses its loading</span> (Simulation → Solver settings) can stop such a run instead.</div>`;
   }
   function runRow(j) {
     // what each run did: a structure only, or which analyses (one chip each),
@@ -2105,10 +2134,12 @@
       else if (document.activeElement !== el) {
         if (el.dataset.uk && typeof v === "number") v = parseFloat((v / unitScale(el)).toPrecision(10));
         el.value = v === null || v === undefined ? "" : v;
+        // an entry the form does not state is at its default, the first of the list
+        if (el.tagName === "SELECT" && el.selectedIndex < 0 && (v === null || v === undefined || v === "")) el.selectedIndex = 0;
       }
     });
   }
-  const RERENDER = /(\.shape|\.stack_layers|\.overlap|shell\.enabled|size\.unit|dist\.type|fraction\.basis|orientation\.mode|rve\.auto|rve\.L_unit|rve\.h_unit|rve\.T_unit|rve\.film|rve\.press_cure|rve\.periodic_array|rve\.press_control|rve\.press_lateral|rve\.realisations\.mode|porosimetry\.fluid|\.props\.E|\.name|particle_gap_vox|overlap_steps\.on|overlap_steps\.share|rve\.quality|fraction\.value|size\.d|section\.(?:from|to))$/;
+  const RERENDER = /(\.shape|\.stack_layers|\.overlap|shell\.enabled|size\.unit|dist\.type|fraction\.basis|orientation\.mode|rve\.auto|rve\.L_unit|rve\.h_unit|rve\.T_unit|rve\.film|rve\.press_cure|rve\.sint_mode|options\.cure\.mode|rve\.periodic_array|rve\.press_control|rve\.press_lateral|rve\.realisations\.mode|porosimetry\.fluid|\.props\.E|\.name|particle_gap_vox|overlap_steps\.on|overlap_steps\.share|rve\.quality|fraction\.value|size\.d|section\.(?:from|to))$/;
   function onField(e) {
     const el = e.target;
     if (!el.dataset || !el.dataset.k) return;
@@ -2702,8 +2733,10 @@
     const inflight = running + queued;
     if (inflight !== state._inflight) {
       state._inflight = inflight; renderRibbon();
-      // the header's button too: Run, or Add while runs are under way
+      // the header's button too: Run, or Add while runs are under way; and the study's own
       headerRun();
+      const mk = $('[data-act="doeCreate"]');
+      if (mk) mk.innerHTML = doeCreateLabel();
     }
     $("#btnStop").disabled = !inflight && !["running", "queued"].includes(state.activeState || "");
     // a run going on (started in another tab, a study, or before this page
@@ -2865,6 +2898,7 @@
     if (P.permeability) add("permeability", "Permeability", "permeability", "var(--c-flow)", "Simulation", secPerm(P.permeability));
     if (P.viscosity) add("viscosity", "Viscosity and flowability", "permeability", "var(--c-flow)", "Simulation", secVisc(P.viscosity));
     if (P.moisture) add("moisture", "Moisture uptake and swelling", "tortuosity", "var(--c-flow)", "Simulation", secMoist(P.moisture));
+    if (P.cure) add("cure", "Curing", "thermal", "var(--c-thermal)", "Simulation", secCure(P.cure));
     if (P.thermomech) add("thermomech", "Thermal stress and warpage", "cte", "var(--c-thermal)", "Multiphysics", secTM(P.thermomech));
     if (P.joule) add("joule", "Joule heating", "electrical", "var(--c-electrical)", "Multiphysics", secJoule(P.joule));
     if (P.via) add("via", "Through via", "electrical", "var(--c-electrical)", "Electrical", secVia(P.via));
@@ -2878,7 +2912,7 @@
     if (P.pore_network) add("pore_network", "Pore network", "pore_network", "var(--c-struct)", "Structure analysis", secNetwork(P.pore_network));
     if (P.grains) add("grains", "Grain analysis", "grains", "var(--c-struct)", "Structure analysis", secGrains(P.grains, realSizes(r)));
     // without a grain analysis the sizes realised stand on their own
-    else if (realSizes(r)) add("sizes", "Particle sizes", "grains", "var(--c-struct)", "Structure analysis", secSizes(realSizes(r)));
+    else if (realSizes(r)) add("sizes", "Particle sizes", "grains", "var(--c-struct)", "Structure analysis", (((r.realisations || [])[0] || {}).sintered ? `<div class="note">After sintering the realised sizes are those of the spheres as drawn: larger than the powder's, because what the approaching particles gave up is part of them and of their necks.</div>` : "") + secSizes(realSizes(r)));
     // each realisation's own values under the section of its property
     secs_.forEach((s) => { const p = P[s.id]; if (p && (p.by_realisation || []).length) s.html += realTables(p.by_realisation); });
     add("checks", `Verification (${r.check_counts.fail ? r.check_counts.fail + " failed" : r.check_counts.warn ? `${r.check_counts.warn} warning${r.check_counts.warn > 1 ? "s" : ""}` : r.check_counts.pass + " passed"})`, "checks", "var(--c-diff)", "Verification", `<div class="box">${`<div class="tablewrap"><table class="grid">${checksRows(r.checks)}</table></div>`}</div>`);
@@ -2945,8 +2979,8 @@
       `<div class="rgrid"><div class="box"><div class="bt">Verification</div><p>${pill("pass")} ${cc.pass} passed · ${pill("warn")} ${cc.warn} warnings · ${pill("fail")} ${cc.fail} failed</p>
         <div class="row wrap"><a class="btn sm" href="${jobUrl("download/layer_card")}">${I("layers")}Layer card</a><a class="btn sm" href="${jobUrl("download/result")}">${I("json")}Result JSON</a>${r.dem_direct ? "" : `<a class="btn sm" href="${jobUrl("download/structure")}">${I("image")}Structure TIFF</a>`}<button class="btn sm" data-editspec>${I("open")}Edit this input</button></div>
         ${r.dem_direct ? `<p class="hint">No voxel RVE: viscosity alone of particles above 35 vol% — the particle dynamics packed and sheared its own particles (Viscosity section). The option <span class="ui">Also solve the resin flow on the RVE</span> builds an RVE for the 3D resin flow.</p>`
-          : `<p class="hint">Grid ${gridTxt(r.plan)} · voxel ${fmt(r.plan.h_um)} µm · ${((r.realisations[0] || {}).pressed || {}).box_um ? `box ${r.realisations[0].pressed.box_um.map(fmt).join(" × ")} µm after the compression` : r.plan.film ? `film ${fmt(r.plan.L_um)} × ${fmt(r.plan.L_um)} µm × ${fmt(r.plan.T_um)} µm thick` : `edge ${fmt(r.plan.L_um)} µm`} · ${r.plan.seeds} realisation(s) · ${esc(r.realisations[0].route || "")}</p>`}${r.plan.notes.map((n) => `<div class="note warn">${esc(n)}</div>`).join("")}</div>
-      <div class="box"><div class="bt">Realised composition (voxels)</div>${tbl(["Region", "Kind", "vol %", "wt %"], comp)}<p class="hint">Density ${fmt(r.composition.density)} g/cm³ · specific heat ${fmt(r.composition.cp)} J/kg·K · porosity ${fmt(100 * r.composition.porosity)} %</p>${overlapLine(r)}</div>${dispersionBox(r)}${pressBox(r)}</div>
+          : `<p class="hint">Grid ${gridTxt(r.plan)} · voxel ${fmt(r.plan.h_um)} µm · ${((r.realisations[0] || {}).pressed || {}).box_um ? `box ${r.realisations[0].pressed.box_um.map(fmt).join(" × ")} µm after the compression` : ((r.realisations[0] || {}).sintered || {}).box_um ? `box ${r.realisations[0].sintered.box_um.map(fmt).join(" × ")} µm after sintering` : r.plan.film ? `film ${fmt(r.plan.L_um)} × ${fmt(r.plan.L_um)} µm × ${fmt(r.plan.T_um)} µm thick` : `edge ${fmt(r.plan.L_um)} µm`} · ${r.plan.seeds} realisation(s) · ${esc(r.realisations[0].route || "")}</p>`}${r.plan.notes.map((n) => `<div class="note warn">${esc(n)}</div>`).join("")}</div>
+      <div class="box"><div class="bt">Realised composition (voxels)</div>${tbl(["Region", "Kind", "vol %", "wt %"], comp)}<p class="hint">Density ${fmt(r.composition.density)} g/cm³ · specific heat ${fmt(r.composition.cp)} J/kg·K · porosity ${fmt(100 * r.composition.porosity)} %</p>${overlapLine(r)}</div>${dispersionBox(r)}${pressBox(r)}${sinterBox(r)}</div>
       ${figs ? `<div class="box" style="margin-top:12px"><div class="bt">Figures (PyVista · matplotlib)</div><div class="figs">${figs}</div></div>` : ""}`;
   }
   // the arrangement after compression: the stresses over the compression,
@@ -3003,6 +3037,91 @@
       ${cure}
       <div class="bt" style="margin-top:10px">The compression in 3D <span class="hint" id="pressPlayerHint">the box at every step: its three outer faces, or the three middle sections; materials or von Mises stress</span></div><div id="pressPlayer"></div></div>`;
   }
+  // the arrangement after sintering: how density, necks, shrinkage and conduction went over the profile, and the steps in 3D
+  function sinterBox(r) {
+    const p = !r.dem_direct && r.realisations && r.realisations[0] && r.realisations[0].sintered;
+    if (!p || !p.series) return "";
+    const s = p.series, t = s.time_s.map((v) => v / 60), mk = t.length < 40;
+    const n = (r.realisations || []).length;
+    draws.push(() => CH.line($("#sintT"), { xlabel: "Time (min)", ylabel: "Temperature (°C)", xmin: 0, series: [{ x: p.profile.map((q) => q[0]), y: p.profile.map((q) => q[1]), color: "#d1242f", width: 2.4, label: "Temperature" }] }));
+    draws.push(() => CH.line($("#sintX"), { xlabel: "Time (min)", ylabel: "Neck radius / particle radius", xmin: 0, ymin: 0, series: [
+      { x: t, y: s.neck, color: "#0b62c4", width: 2.4, marker: mk, label: "Mean of the contacts" }, { x: t, y: s.neck_p90, color: "#e8590c", dash: [5, 4], width: 1.6, label: "90 % of them below" }, { x: t, y: s.neck_p10, color: "#1a7f37", dash: [5, 4], width: 1.6, label: "10 % of them below" }] }));
+    draws.push(() => CH.line($("#sintD"), { xlabel: "Time (min)", ylabel: "Relative density (%)", xmin: 0, series: [{ x: t, y: s.density.map((v) => 100 * v), color: "#8250df", width: 2.4, marker: mk, label: "Relative density" }] }));
+    const ok = s.sigma_rel_z.map((v) => v > 1e-6);
+    draws.push(() => CH.line($("#sintR"), { xlabel: "Time (min)", ylabel: "Resistivity / that of the solid", xmin: 0, ylog: true, series: [
+      { x: t.filter((_, i) => ok[i]), y: s.sigma_rel_z.filter((_, i) => ok[i]).map((v) => 1 / v), color: "#0b62c4", width: 2.4, marker: mk, label: "Along z" },
+      ...(p.constraint === "film" ? [{ x: t.filter((_, i) => ok[i]), y: s.sigma_rel_x.filter((_, i) => ok[i]).map((v) => 1 / v), color: "#e8590c", width: 1.8, dash: [5, 4], label: "In the film (x)" }] : [])] }));
+    const nh = (p.neck_hist || []).reduce((a, b) => a + b, 0);
+    if (nh) draws.push(() => CH.hist($("#sintH"), { x: p.neck_hist.map((_, i) => 0.04 * i + 0.02), y: p.neck_hist.map((v) => v / nh), xlabel: "Neck radius / radius of the smaller particle", ylabel: "Share of the contacts", color: "#0b62c4", label: "Contacts at the end" }));
+    draws.push(async () => {
+      const host = $("#sintPlayer");
+      if (!host || !window.Press3D || !state.resultJob) return;
+      if (state.pressPlayer) { state.pressPlayer.stop(); state.pressPlayer = null; }
+      try {
+        const m = await (await fetch(`/api/jobs/${state.resultJob}/view/meta.json`, { cache: "no-store" })).json();
+        if (m.press && m.press.steps3d) state.pressPlayer = await window.Press3D(host, state.resultJob, m, { name: state.result && state.result.name });
+      } catch (e) { host.innerHTML = `<div class="hint">The steps could not be shown: ${esc(String(e))}</div>`; }
+    });
+    const box = (b) => b.map((v) => fmt(v)).join(" × "), pc = (v) => `${(100 * v).toFixed(2)} %`;
+    const idle = p.inert || [], mats = Object.entries(p.constants || {}).filter(([n_]) => !idle.includes(n_)), dq = (a, b) => (a ? `${fmt(a)}, ${fmt(b)}` : "—");
+    const cst = [["Surface diffusion δD₀ (m³/s), Q (kJ/mol)", (c) => dq(c.sint_dDs, c.sint_Qs)], ["Grain-boundary diffusion δD₀ (m³/s), Q", (c) => dq(c.sint_dDb, c.sint_Qb)], ["Lattice diffusion D₀ (m²/s), Q", (c) => dq(c.sint_Dv, c.sint_Qv)],
+      ["Surface energy (J/m²)", (c) => fmt(c.sint_gamma)], ["Volume of an atom (10⁻²⁹ m³)", (c) => fmt(c.sint_omega)], ["Dihedral angle (°)", (c) => (c.sint_psi ? fmt(c.sint_psi) : fmt(p.dihedral))],
+      ...(mats.some(([, c]) => c.sint_Kg) ? [["Particle growth K₀ (m²/s), Q (kJ/mol)", (c) => dq(c.sint_Kg, c.sint_Qg)]] : [])].map(([n_, f_]) => [n_, ...mats.map(([, c]) => f_(c))]);
+    return `<div class="box" style="grid-column:1/-1"><div class="bt">Sintering <span class="hint">${p.n} spheres · ${{ free: "free to shrink", film: "shrinks along z only", fixed: "held at its size" }[p.constraint]} · ${p.steps} steps, ${secs(p.seconds)}${n > 1 ? ` · the first of ${n} realisations` : ""}</span></div>
+      <div class="g2"><div>${canvas("sintT", 210)}</div><div>${canvas("sintX", 210)}</div></div>
+      <div class="g2"><div>${canvas("sintD", 210)}</div><div>${canvas("sintR", 210)}</div></div>
+      <div class="g2"><div>${nh ? canvas("sintH", 210) : ""}</div><div>${kv([
+        ["Solids: paste → dried → sintered", `${pc(p.phi0)} → ${pc(p.green)} → <b class="mono">${pc(p.density)}</b>`],
+        ...(p.grain > 1.005 ? [["Mean particle size / at the start", `<b class="mono">${fmt(p.grain)}</b>`]] : []),
+        ...(idle.length ? [["Inert inclusions", esc(idle.join(", ")) + " (no sintering here)"]] : []),
+        ["Neck radius, mean", `<b class="mono">${fmt(p.neck_mean)}</b> of the particle radius (${fmt(p.neck_um)} µm)`],
+        ["Contacts per particle", `${p.z0 ? fmt(p.z0) + " → " : ""}${fmt(p.contacts_per_particle)}`],
+        ["Linear shrinkage in sintering (x / y / z)", p.shrink.map((v) => pc(v)).join(" / ")],
+        ["Box", `${box(p.box0_um)} → ${box(p.box_um)} µm`],
+        ["Rate factor", fmt(p.rate)], p.stopped_at_density ? ["Stopped", "at the relative density asked for"] : null])}</div></div>
+      ${mats.length ? tbl(["Constant", ...mats.map(([m]) => esc(m))], cst) : ""}
+      <p class="hint">The resistivity curve is a network of the necks (within 6 % of the FEM of the same necks); the analyses below solve the last state itself. The time axis rests on the diffusion constants above: they are the material's, not this powder's, unless fitted to it. A neck joins two particles over the area where a grain boundary would lie; the box ends on the solver's grid, which rounds its edges by less than half a voxel (${p.neck_voxels ? `the necks' radius spans ${fmt(p.neck_voxels)} voxels` : "no necks"}).</p>
+      ${p.array ? "" : `<div class="bt" style="margin-top:10px">Drying and sintering in 3D <span class="hint">every step kept, the whole box: play, step or scrub; coloured by material or by the size of the necks</span></div>`}<div id="sintPlayer"></div></div>`;
+  }
+  // the cure of the matrix over the oven's profile (solvers/curing.py)
+  function secCure(p) {
+    const t = p.t_s.map((v) => v / 60), c = p.composite;
+    draws.push(() => CH.line($("#cuT"), { xlabel: "Time (min)", ylabel: "Temperature (°C)", xmin: 0, series: [
+      { x: t, y: p.T_oven_C, color: "#8c959f", width: 1.8, dash: [5, 4], label: "Oven" }, { x: t, y: p.T_mid_C, color: "#d1242f", width: 2.4, label: "Resin, mid-plane" },
+      { x: t, y: p.T_face_C, color: "#e8590c", width: 1.6, label: "Resin, face" }, ...(p.Tg_C ? [{ x: t, y: p.Tg_C, color: "#0b62c4", width: 2, label: "Glass transition Tg" }] : [])] }));
+    draws.push(() => CH.line($("#cuX"), { xlabel: "Time (min)", ylabel: "Conversion", xmin: 0, ymin: 0, series: [
+      { x: t, y: p.X_mid, color: "#0b62c4", width: 2.4, label: "Mid-plane" }, { x: t, y: p.X_face, color: "#1a7f37", width: 1.6, dash: [5, 4], label: "Face" },
+      { x: [t[0], t[t.length - 1]], y: [p.X_load, p.X_load], color: "#8c959f", dash: [3, 4], width: 1.2, label: "carries load from here" }] }));
+    const pct = (a) => a.map((v) => 100 * v);
+    draws.push(() => CH.line($("#cuS"), { xlabel: "Time (min)", ylabel: "Linear strain (%)", xmin: 0, series: [
+      { x: t, y: pct(p.strain_chem.map((v, i) => v + p.strain_therm[i])), color: "#d1242f", width: 2.4, label: "Resin alone" }, { x: t, y: pct(p.strain_chem), color: "#8250df", width: 1.6, dash: [5, 4], label: "of it chemical" },
+      ...(p.strain_compound ? [{ x: t, y: pct(p.strain_compound), color: "#0b62c4", width: 2.4, label: "Compound" }] : [])] }));
+    if (p.eta_rel) draws.push(() => CH.line($("#cuE"), { xlabel: "Time (min)", ylabel: "Resin viscosity / that at the start", xmin: 0, ylog: true, series: [{ x: t, y: p.eta_rel.map((v) => (v === null || !isFinite(v) || v > 1e8 ? null : v)), color: "#e8590c", width: 2.4, label: "Castro–Macosko" }] }));
+    const min = (v) => (v === null || v === undefined ? "not reached" : `${fmt(v / 60)} min`), sp = (v) => `${v >= 0 ? "+" : ""}${fmt(100 * v)} %`;
+    return `<div class="g2"><div class="box">${canvas("cuT", 250)}</div><div class="box">${canvas("cuX", 250)}</div></div>
+      <div class="g2" style="align-items:start"><div class="box">${canvas("cuS", 250)}</div><div class="box">${p.eta_rel ? canvas("cuE", 250) : ""}${kv([
+        ["Conversion at the end (mid-plane)", `<b class="mono">${fmt(p.X_end)}</b>`], ["Hottest point", `${fmt(p.T_max_C)} °C, ${fmt(p.overshoot_K)} K above the oven`],
+        p.Tg_end_C !== null && p.Tg_end_C !== undefined ? ["Glass transition at the end", `<b class="mono">${fmt(p.Tg_end_C)}</b> °C`] : null,
+        p.gel_s !== undefined && p.constants.gel_alpha ? ["Gel point", min(p.gel_s)] : null, [`Carries load (conversion ${fmt(p.X_load)})`, min(p.load_s)],
+        p.Tg_C ? ["Vitrifies (Tg passes the resin's temperature)", min(p.vitrify_s)] : null,
+        ["Strain of the resin alone at the end", `${sp(p.strain_end)} (chemical ${sp(p.strain_chem_end)}, thermal ${sp(p.strain_therm_end)})`],
+        c ? ["Strain of the compound at the end", `<b class="mono">${sp(c.strain_end)}</b>`] : null,
+        c && c.solids_after ? ["Solids, before → after the resin's shrinkage", `${fmt(100 * c.solids_before)} → ${fmt(100 * c.solids_after)} vol%`] : null])}</div></div>
+      <div class="box" style="margin-top:12px"><p class="hint">Conversion by Kamal and Sourour's rate with diffusion control, together with the heat through a ${fmt(p.thickness_mm)} mm part heated from both faces (${p.h_conv ? `${fmt(p.h_conv)} W/m²K from the oven's air` : "faces at the oven's temperature"}; k ${fmt(p.k)} W/m·K, ${esc(p.k_source)}; heat of reaction ${fmt(p.heat_J_g)} J per gram${p.resin_weight_share < 0.999 ? ` of compound, ${fmt(100 * p.resin_weight_share)} wt% resin` : ""}). Tg over the conversion by DiBenedetto. The strain counts from the conversion at which the resin carries load: before it the resin flows and the shrinkage changes the thickness, not the stress.
+        ${p.has_shrinkage ? "" : " <b>No shrinkage constant</b> (Material tab, Cure): the strain here is the thermal one alone."}${p.Tg_C ? "" : " No Tg of the uncured resin is given: Tg over the conversion is left out and the cured Tg separates the glass from the rubber."}</p>
+        ${c ? `<p class="hint">The compound: the filled RVE solved with the resin glassy${c.rubbery ? " and rubbery" : ""} (${c.method === "tet-fe" ? "tetrahedral FEM" : "FANS on the voxels"}). It strains by ${fmt(c.A_glass)} (glassy)${c.rubbery ? ` and ${fmt(c.A_rubber)} (rubbery)` : ""} of what the resin alone would, the stiff fillers holding it back.${c.rubbery ? "" : " E above Tg is not given: the glassy response is used throughout."}</p>` : ""}</div>`;
+  }
+  function cureOptions() {
+    const o = (state.form.options || {}).cure || {}, tab = o.mode === "table", p = (state.form.matrix || {}).props || {};
+    const need = ["cure_E2", "cure_logA2", "cure_m", "cure_n"].filter((k) => p[k] === undefined || p[k] === null || p[k] === "");
+    return `${need.length ? `<div class="note warn">${esc((state.form.matrix || {}).name || "The matrix")} has no cure kinetics (Material tab → Cure). Epoxy and Epoxy (infusion resin) carry published sets.</div>` : ""}
+      <label class="f">Oven</label><select data-k="options.cure.mode"><option value="steps" ${tab ? "" : "selected"}>heat up, hold, cool</option><option value="table" ${tab ? "selected" : ""}>table of time and temperature</option></select>
+      ${tab ? `<label class="f">Time (min) and temperature (°C), one pair a line</label><textarea rows="5" data-k="options.cure.table" placeholder="0 25&#10;10 60&#10;130 60" spellcheck="false"></textarea>`
+        : `<div class="g3">${num("options.cure.start_C", "Start", "°C")}${num("options.cure.ramp", "Heating rate (0: at once)", "°C/min")}${num("options.cure.hold_C", "Hold", "°C")}</div><div class="g3">${num("options.cure.hold_min", "Hold time", "min")}${num("options.cure.cool", "Cooling to 25 °C (0: none)", "°C/min")}</div>`}
+      <div class="g3">${num("options.cure.thickness_mm", "Part thickness", "mm")}${num("options.cure.h_conv", "Heat transfer from the air (0: ideal)", "W/m²K")}</div>
+      <label class="chk"><span class="switch"><input type="checkbox" data-k="options.cure.composite"><span></span></span> Strain of the filled compound too (elastic solves of the RVE)</label>
+      <div class="hint">How the matrix cures over the oven's temperature: conversion, the heat it releases and the temperature it reaches, the glass transition, and the chemical and thermal strain it leaves. Material tab → Cure holds the constants: kinetics from DSC, Tg before and after, the volume shrinkage, the conversion at which the resin carries load, CTE below and above Tg.</div>`;
+  }
   // The voxel overlap check of every realisation (pipeline: overlap_check):
   // every particle drawn again after the structure was made, and the voxels
   // two particles claim - always shown, whatever made the structure
@@ -3027,7 +3146,7 @@
   }
   function overlapLine(r) {
     const ocs = (r.realisations || []).map((x) => x.overlap_check).filter((o) => o && o.particles && !o.error);
-    if (!ocs.length) return "";
+    if (!ocs.length || ((r.realisations || [])[0] || {}).sintered) return "";
     const worst = ocs.reduce((a, o) => (o.of_particles > a.of_particles ? o : a), ocs[0]);
     const allowed = Math.max(0, ...(r.realisations || []).map((x) => +x.overlap_vox || 0));
     const lims = (r.realisations || []).map((x) => x.overlap_limit).filter((o) => o && o.max_pct != null);
@@ -3128,8 +3247,11 @@
   }
   function viewBtn(prefix, label = "Show field") { return state.result.view ? `<button class="btn sm" data-goviewer="${prefix}">${I("view3d")}${label}</button>` : ""; }
   function linesBtn(prefix, label = "Show the field lines") { return state.result.view ? `<button class="btn sm" data-goviewer="lines:${prefix}">${I("tortuosity")}${label}</button>` : ""; }
-  function lineRows(fl) {
+  function lineRows(fl, byContacts) {
     if (!fl) return [];
+    // a connected conductive filler: the current passes from particle to particle through the contact spots, which are
+    // links of the solve and not voxels a line could follow (guide 8.10)
+    if (byContacts && !fl.n_through) return [["Field lines", "not traced (the current crosses the contacts between particles)"]];
     // with no line crossing, a mean length would read as a tortuosity below
     // one, so only the count is reported
     const rows = [["Field lines that cross the sample", `${fl.n_through} of ${fl.n_lines}`]];
@@ -3151,7 +3273,7 @@
     if (key === "dielectric") drows.unshift(["Dissipation factor Df (energy-weighted)", fmt(p.tan_d_iso)]);
     if (p.percolation) drows.push(["Connected high-value phase (x / y / z)", p.percolation.map((v) => (v ? "●" : "○")).join(" ")]);
     const fs = p.field_stats || {}, stats = fs.enhancement || fs.flux;
-    drows.push(...lineRows(fs.field_lines));
+    drows.push(...lineRows(fs.field_lines, key === "electrical" && (p.percolation || []).some(Boolean)));
     const statsTbl = stats ? tbl(["Region", key === "dielectric" || key === "magnetic" ? "Mean enhancement" : "Mean", "99th percentile", "Maximum"], stats.map((s) => [esc(s.label), fmt(s.mean), fmt(s.p99), fmt(s.max)])) : "";
     const labels = r.spec.labels.map((l) => l.name);
     const d0 = Object.keys(p.energy_frac || {})[0];
@@ -3289,7 +3411,7 @@
       <div class="box" style="grid-column:1/-1"><div class="bt">Steps <span class="hint">driven by the ${cur ? "current density" : "voltage"}</span><div class="grow"></div>${viewBtn("jh_", "Temperature and current fields")}</div>
         ${tbl(["J (A/m²)", "V (V)", "R (Ω·mm²)", "Heat (W/m²)", "Faces / peak (°C)", "Rise (K)", "Passes", "State"], rows, "tight")}
         ${p.lumped ? `<p class="hint">As one resistor R(T) = R₂₀ (1 + a (T − 20 °C)) from the first and last settled steps: a = ${fmt(p.lumped.tcr_eff)} 1/K, R₂₀ = ${Rmm(p.lumped.R20_ohm_m2)} Ω·mm²${p.lumped.J_crit_A_m2 ? `; a set current runs away above J ≈ 1/√(a R₂₀ R<sub>th</sub>) = <b>${fmt(p.lumped.J_crit_A_m2)} A/m²</b>, where the heating R<sub>th</sub>J²R grows faster with temperature than the temperature itself` : ""}.</p>` : ""}
-        <p class="hint">Each step solves the potential with every voxel's conductivity at its temperature, the heat of the current, and the temperature, in turn, until the temperature changes by less than 1 mK. The fields of the last step that settled are in the 3D and 2D views: temperature, heat per volume (log), current density (log) and potential. Direct current, steady state; the thermal conductivities are taken constant and touching particles conduct across a whole voxel face (no electrical contact resistance).</p></div></div>`;
+        <p class="hint">Each step solves the potential with every voxel's conductivity at its temperature, the heat of the current, and the temperature, in turn, until the temperature changes by less than 1 mK. The fields of the last step that settled are in the 3D and 2D views: temperature, heat per volume (log), current density (log) and potential. Direct current, steady state; the thermal conductivities are taken constant. Conductive particles that touch conduct through a spot of its own size, with the electrical contact resistance R<sub>c,e</sub> where one is entered (guide 8.10).</p></div></div>`;
   }
   function secVia(p) {
     const tile = (v, l, d) => `<div class="tile"><div class="v">${v}</div><div class="l">${l}</div><div class="d">${esc(d || "")}</div></div>`;
@@ -3373,7 +3495,7 @@
       <div class="box"><div class="bt">Directional Young's modulus E(n)</div>${canvas("cteP", 320)}</div>
       <div class="box" style="grid-column:1/-1"><div class="bt">α compared with analytical models</div>${CH.refs({ bands, points, unit: "ppm/K" })}</div>
       <div class="box"><div class="bt">Stiffness matrix C* <span class="hint">GPa</span></div>${mat6(p.C)}<div class="bt" style="margin-top:8px">Compliance matrix S* <span class="hint">1/TPa</span></div>${mat6(p.S)}</div>
-      ${(ss.von_mises || []).length ? `<div class="box"><div class="bt">Thermal stresses by region <span class="hint">ΔT = ${fmt(p.delta_T)} K, ${ss.bc === "free expansion" ? "free expansion (zero mean stress)" : "zero macroscopic strain"}, MPa</span></div>${tbl(["Region", "Mean von Mises", "99th percentile", "Maximum", "Mean hydrostatic"], ss.von_mises.map((s) => [esc(s.label), fmt(s.mean), fmt(s.p99), fmt(s.max), fmt((hyd[s.label] || {}).mean)]))}
+      ${(ss.von_mises || []).length ? `<div class="box" style="grid-column:1/-1"><div class="bt">Thermal stresses by region <span class="hint">ΔT = ${fmt(p.delta_T)} K, ${ss.bc === "free expansion" ? "free expansion (zero mean stress)" : "zero macroscopic strain"}, MPa</span></div>${tbl(["Region", "Mean von Mises", "99th percentile", "Maximum", "Mean hydrostatic"], ss.von_mises.map((s) => [esc(s.label), fmt(s.mean), fmt(s.p99), fmt(s.max), fmt((hyd[s.label] || {}).mean)]))}
         ${p.void_ratio ? `<p class="hint">The stiffness of pores is the smallest solid E × ${p.void_ratio}.</p>` : ""}</div>` : ""}
       ${p.above_tg ? (() => { const a = p.above_tg, ca = a.constants;
         return `<div class="box" style="grid-column:1/-1"><div class="bt">Above Tg <span class="hint">rubbery: ${esc(a.rubbery.join(", "))}</span></div>
@@ -3645,20 +3767,23 @@
     const hasQ = rows.some((r) => r.quality_factor_1_Pa);
     draws.push(() => CH.line($("#filtE"), { xlog: true, xlabel: "Particle diameter (µm)", ylabel: "Single-pass efficiency (%)", ymin: 0, ymax: 100,
       series: [{ x: rows.map((r) => r.diameter_um), y: rows.map((r) => 100 * r.efficiency), color: "#0a8fa8", width: 2.8, marker: true, label: "Efficiency" }] }));
+    const qr = rows.filter((r) => r.quality_factor_1_Pa);
     if (hasQ) draws.push(() => CH.line($("#filtQ"), { xlog: true, xlabel: "Particle diameter (µm)", ylabel: "Quality factor (1/Pa)", ymin: 0,
-      series: [{ x: rows.map((r) => r.diameter_um), y: rows.map((r) => r.quality_factor_1_Pa), color: "#8250df", width: 2.4, marker: true, label: "−ln(P) / Δp" }] }));
+      series: [{ x: qr.map((r) => r.diameter_um), y: qr.map((r) => r.quality_factor_1_Pa), color: "#8250df", width: 2.4, marker: true, label: "−ln(P) / Δp" }] }));
     const tiles = [["Most penetrating size", p.mpps_um, "µm"], ["Efficiency at that size", 100 * (p.mpps_efficiency || 0), "%"],
       ["Pressure drop", p.pressure_drop_Pa, "Pa"], ["Face velocity", p.face_velocity_m_s, "m/s"]];
-    return `<div class="big">${tiles.map(([l, v, un]) => `<div class="tile"><div class="l">${l}</div><div class="v">${fmt(v)} <span style="font-size:12px;color:var(--muted)">${un}</span></div></div>`).join("")}</div>
+    const old = rows.length && !rows.some((r) => "efficiency_se" in r)
+      ? `<div class="note warn">This run was solved before MPSim 5.19.0. The air velocity was read half a voxel beside each particle, and particles too small to touch the solid were caught by it: the efficiencies are too high. Run it again.</div>` : "";
+    return `${old}<div class="big">${tiles.map(([l, v, un]) => `<div class="tile"><div class="l">${l}</div><div class="v">${fmt(v)} <span style="font-size:12px;color:var(--muted)">${un}</span></div></div>`).join("")}</div>
       <div class="rgrid"><div class="box"><div class="bt">Efficiency against particle size<div class="grow"></div>${viewBtn(p.mpps_path_key || "path_filt_", "Show the particle tracks")}</div>${canvas("filtE", 300)}
         <p class="hint">The smallest particles are caught by Brownian motion and the largest by interception and impaction, so the efficiency passes through a minimum — the most penetrating particle size, which is what a filter is specified by.</p></div>
-      ${hasQ ? `<div class="box"><div class="bt">Quality factor</div>${canvas("filtQ", 300)}<p class="hint">−ln(penetration) divided by the pressure drop: the efficiency weighed against the energy it costs. The pressure drop follows from the computed permeability.</p></div>` : ""}
+      ${hasQ ? `<div class="box"><div class="bt">Quality factor</div>${canvas("filtQ", 300)}<p class="hint">−ln(penetration) divided by the pressure drop: the efficiency weighed against the energy it costs. The pressure drop follows from the computed permeability. Where none of the particles passed, only a lower bound is known (≥ in the table).</p></div>` : ""}
       <div class="box" style="grid-column:1/-1"><div class="bt">Per particle size <span class="hint">${p.n_particles} particles per size · ${fmt(p.thickness_um)} µm thick · ${esc(p.direction)} direction · mean free path ${fmt(p.mean_free_path_nm)} nm</span></div>
-        ${tbl(["Diameter", "Efficiency", "Penetration", "Captured", "Passed through", "Returned to the inlet", "Stokes number", "Péclet number", "Quality factor"],
-          rows.map((r) => [withUnit(r.diameter_um, "µm"), fmt(100 * r.efficiency) + " %", fmt(100 * r.penetration) + " %",
-            `${r.captured} of ${r.captured + r.passed}`, String(r.passed), String(r.returned_to_inlet ?? 0),
-            fmt(r.stokes_number), fmt(r.peclet), withUnit(r.quality_factor_1_Pa, "1/Pa")]))}
-        <p class="hint">The efficiency counts the particles that were resolved: captured, or carried out of the far face. A particle that diffuses back out of the inlet never entered the filter and is excluded rather than counted as having passed through it, which is why the captured count can be smaller than the number started at the smallest sizes.</p>
+        ${tbl(["Diameter (µm)", "Efficiency", "Penetration", "Captured", "Back out", "Stokes no.", "Péclet no.", "Quality (1/Pa)"],
+          rows.map((r) => [String(Number(r.diameter_um.toPrecision(3))), fmt(100 * r.efficiency) + (r.efficiency_se ? ` ± ${(100 * r.efficiency_se).toFixed(1)}` : "") + " %", fmt(100 * r.penetration) + " %",
+            `${r.captured} of ${r.captured + r.passed}`, String(r.returned_to_inlet ?? 0),
+            fmt(r.stokes_number), fmt(r.peclet), r.quality_factor_min_1_Pa ? "≥ " + fmt(r.quality_factor_min_1_Pa) : fmt(r.quality_factor_1_Pa)]))}
+        <p class="hint">The efficiency is the share of the particles that were captured, with the standard error of that count (four times as many particles halve it). A particle that diffuses back to the inlet face is brought in again by the stream; one that the flow itself carries back out of the inlet has not passed the filter and is excluded.</p>
         <p class="hint">A Stokes number well below one means the particle follows the streamlines; a Péclet number well below one means Brownian motion dominates over convection. Electrostatic capture, rebound and loading as particles deposit are not modelled.</p></div></div>`;
   }
   function secTort(p) {
@@ -3684,13 +3809,16 @@
     if (p.error) return `<div class="box"><div class="errs">${esc(p.error)}</div></div>`;
     draws.push(() => CH.line($("#radK"), { xlabel: "Temperature (K)", ylabel: "k_rad (W/m·K)", ymin: 0, series: [{ x: p.k_rad_curve.T_K, y: p.k_rad_curve.k_W_mK, color: "#d15704", width: 2.6, label: "Rosseland radiative conductivity" }] }));
     if (p.free_path) draws.push(() => CH.hist($("#radF"), { x: p.free_path.length_um, y: p.free_path.probability, color: "#d4a72c", color2: "#ffe8a3", xlabel: "Ray free path (µm)", ylabel: "Probability", label: "Ray free-path distribution" }));
-    return `<div class="rgrid"><div class="box"><div class="bt">Extinction coefficient</div>${kv([["β along x / y / z", withUnit(null) === "—" ? p.beta_1pm.map(fmt).join(" / ") + " 1/m" : ""], ["Mean β", withUnit(p.beta_mean_1pm, "1/m")], ["Standard deviation x / y / z", p.beta_std_1pm.map(fmt).join(" / ") + " 1/m"],
+    return `<div class="rgrid"><div class="box"><div class="bt">Extinction coefficient</div>${kv([["β along x / y / z", p.beta_1pm.map(fmt).join(" / ") + " 1/m"], ["Mean β", withUnit(p.beta_mean_1pm, "1/m") + (p.beta_mean_se_1pm ? ` ± ${fmt(p.beta_mean_se_1pm)}` : "")],
+        ...(p.mean_free_path_um ? [["Mean free path 1/β", withUnit(p.mean_free_path_um, "µm")], ["Standard error x / y / z (ray sources)", p.beta_se_1pm.map(fmt).join(" / ") + " 1/m"]] : []),
         ["Geometric reference S_v/(4φ)", withUnit(p.mean_chord_beta_1pm, "1/m")], [`Radiative conductivity at ${fmt(p.temperature_K)} K`, withUnit(p.k_rad_W_mK, "W/m·K")],
+        ...(p.k_rad_axes_W_mK ? [["… along x / y / z", p.k_rad_axes_W_mK.map(fmt).join(" / ") + " W/m·K"]] : []),
         ...(p.k_total_W_mK ? [["Conduction alone (solved)", withUnit(p.k_conduction_W_mK, "W/m·K")],
                               ["Conduction + radiation", withUnit(p.k_total_W_mK, "W/m·K")],
                               ["Radiative share of the total", fmt(100 * p.radiation_share) + " %"]] : []),
         ["Rays", `${p.sources} sources × ${p.rays} rays`]])}
-        <p class="hint">Ray casting in the pore space with an opaque solid (PuMA). The Rosseland conductivity is 16 n² σ_SB T³ / (3β).</p></div>
+        ${p.mean_free_path_um ? `<p class="hint">Rays cast through the pore space to an opaque solid (PuMA's rays); β is the inverse of their mean length, along an axis 1 / (3⟨s·cos²⟩). The Rosseland conductivity is 16 n² σ_SB φ T³ / (3β): only the pores' share φ of a section lets radiation through.</p>`
+          : `<div class="note warn">This run was solved before MPSim 5.19.0. Its β was fitted to the rays' lengths along each axis, which are projections, and is 2.3 to 2.6 times too large; the radiative conductivity is too small in a porous insulation. Run it again.</div>`}</div>
       <div class="box"><div class="bt">Radiative conductivity</div>${canvas("radK", 260)}</div>${p.free_path ? `<div class="box"><div class="bt">Free path of the rays</div>${canvas("radF", 260)}</div>` : ""}</div>`;
   }
   function secMorph(P) {
@@ -3726,7 +3854,7 @@
       if (g.error) return `<div class="box"><div class="bt">${esc(g.name)}</div><div class="errs">${esc(g.error)}</div></div>`;
       const rows = Object.entries(g.by_direction).map(([d, v]) => [d, v.percolates ? "● spanning" : "○ blocked", fmt(v.geodesic_tortuosity),
         v.spanning_fraction ? fmt(100 * v.spanning_fraction) : "—", fmt(100 * v.dead_end_fraction), fmt(100 * v.isolated_fraction)]);
-      const box = `<div class="box"><div class="bt">${esc(g.name)} <span class="hint">${g.connectivity}-connectivity</span><div class="grow"></div>
+      const box = `<div class="box" style="grid-column:1/-1"><div class="bt">${esc(g.name)} <span class="hint">${g.connectivity}-connectivity</span><div class="grow"></div>
           ${viewBtn("perc_" + gkey, "Path classes")}${viewBtn("geo_" + gkey, "Geodesic length")}</div>
         ${tbl(["Direction", "Percolation", "Geodesic tortuosity", "Spanning %", "Dead end %", "Isolated %"], rows)}
         <p class="hint">The geodesic tortuosity is the mean shortest path through the spanning cluster divided by the straight distance, a lower bound for the diffusive tortuosity factor. The path field shows 3 = spanning, 2 = dead end, 1 = isolated.</p></div>`;
@@ -3965,13 +4093,12 @@
       const rcOn = ln || c.unknowns.some((x) => x.path === rc);
       return `<div class="hint">The particles touch (gap 0) and meet across resin films (overlap treatment Separated): heat crosses each film through the resin interfaces of both particles, so R<sub>int</sub> acts on the films as on every other particle–resin surface, in the run and in this calibration alike. No contact resistance is needed.${rcOn ? " R<sub>c</sub> adds in series to the films, on the FEM and on the voxel solvers alike; one measurement fixes a combination of the two." : ""}</div>`;
     }
-    // the tetrahedral FEM (the default for k from 5.12.0 to 5.14.0) meets touching particles across resin films; the voxel
-    // solvers across shared voxel faces with no resin, which is why the contacts weigh so differently there
+    // here a contact bypasses R_int: the spots of a conductive filler beside the films, or particles joined into one (Merged)
     if ((state.form.options.thermal_method || "fv") === "tet") {
-      if (ln) return `<div class="hint">The particles touch (gap 0): on the FEM they meet across resin films (at least the thinnest film, Solver settings), and the films take R<sub>c</sub> = ${esc(ln.expr)} in series - with 2·x, the two filler–resin interfaces of each film, which R<sub>int</sub> alone does not cover. One unknown, so one measurement gives a value, but the factor is an assumption. <button class="btn xs" data-curcsep="${i}">Calibrate R<sub>c</sub> separately</button></div>`;
-      if (c.unknowns.some((x) => x.path === rc)) return `<div class="hint">The particles touch (gap 0): R<sub>c</sub>, in series with the resin films between them, is calibrated alongside. On the FEM R<sub>int</sub> acts on every particle–resin surface and R<sub>c</sub> only on the films, so one measurement fixes a combination of the two and leaves each open; a sample in which the contacts weigh differently — a lower content or another particle size — separates them. <button class="btn xs" data-curclink="${i}">Link R<sub>c</sub> = 2·R<sub>int</sub> instead</button></div>`;
+      if (ln) return `<div class="hint">The particles touch (gap 0): heat also crosses the contact spots of a conductive filler, or the joined faces of merged particles, which R<sub>int</sub> does not cover; they take R<sub>c</sub> = ${esc(ln.expr)}. One unknown, so one measurement gives a value, but the factor is an assumption. <button class="btn xs" data-curcsep="${i}">Calibrate R<sub>c</sub> separately</button></div>`;
+      if (c.unknowns.some((x) => x.path === rc)) return `<div class="hint">The particles touch (gap 0): R<sub>c</sub> of their contacts is calibrated alongside. R<sub>int</sub> acts on every particle–resin surface and R<sub>c</sub> on the contact spots of a conductive filler, or the joined faces of merged particles, so one measurement fixes a combination of the two and leaves each open; a sample in which the contacts weigh differently — a lower content or another particle size — separates them. <button class="btn xs" data-curclink="${i}">Link R<sub>c</sub> = 2·R<sub>int</sub> instead</button></div>`;
       if (!calContactFree(u.path, u)) return "";
-      return `<div class="hint">The particles touch (gap 0): on the FEM they meet across resin films, which conduct as resin of their width; R<sub>int</sub> acts on the particle–resin surfaces but not across these films. <button class="btn xs" data-curcadd="${i}">${I("plus")}R<sub>c</sub> as an unknown</button> <button class="btn xs" data-curclink="${i}">${I("plus")}Link R<sub>c</sub> = 2·R<sub>int</sub></button></div>`;
+      return `<div class="hint">The particles touch (gap 0): heat also crosses the contact spots of a conductive filler, or the joined faces of merged particles, which R<sub>int</sub> does not cover. <button class="btn xs" data-curcadd="${i}">${I("plus")}R<sub>c</sub> as an unknown</button> <button class="btn xs" data-curclink="${i}">${I("plus")}Link R<sub>c</sub> = 2·R<sub>int</sub></button></div>`;
     }
     if (ln) return `<div class="hint">The particles touch (gap 0): their contact faces take R<sub>c</sub> = ${esc(ln.expr)} — with 2·x, the two filler–resin interfaces of the resin film between two particles, thinner than a voxel. One unknown, so one measurement gives a value, but the factor is an assumption. <button class="btn xs" data-curcsep="${i}">Calibrate R<sub>c</sub> separately</button></div>`;
     if (c.unknowns.some((x) => x.path === rc)) return `<div class="hint">The particles touch (gap 0): R<sub>c</sub> on their contact faces is calibrated alongside. In a dense filling the contacts carry most of the heat, so one measurement fixes R<sub>c</sub> (or a combination of the two) and leaves R<sub>int</sub> open; a sample with fewer contacts — a lower content or another particle size — separates them. <button class="btn xs" data-curclink="${i}">Link R<sub>c</sub> = 2·R<sub>int</sub> instead</button></div>`;
@@ -4646,7 +4773,7 @@
               ${lVar ? "The edge is a parameter of the study and takes its values." : ["adaptive", "own"].includes(d.edge) ? "Each case's edge is planned for its own particles (a larger filler, a larger RVE)." : "So the cases differ only in the parameters varied."}</div>`;
         })()}
         <div class="note ${n > 64 ? "bad" : ""}">${n} case${n === 1 ? "" : "s"}${n > 64 ? " — at most 64 are accepted" : " will be queued"}. Each case is a complete run with its own result, figures and report.</div>
-        <button class="btn primary" data-act="doeCreate" ${n < 1 || n > 64 ? "disabled" : ""}>${anyLive() ? `${I("plus")}Add the study to the queue` : `${I("play")}Create study and queue runs`}</button>
+        <button class="btn primary" data-act="doeCreate" ${n < 1 || n > 64 ? "disabled" : ""}>${doeCreateLabel()}</button>
       </div></div>
       <div class="sec"><div class="sh">${I("runs")}Studies</div><div class="sb">${studies}</div></div>`;
   }
@@ -4675,6 +4802,7 @@
       pollRuns();
     } catch (err) { toast("The study could not be created:\n" + err.message, 8000); }
   }
+  const doeCreateLabel = () => (anyLive() ? `${I("plus")}Add the study to the queue` : `${I("play")}Create study and queue runs`);
   async function loadDoeList() {
     try { state.doeList = await api("GET", "/api/doe"); } catch (e) { return; }
     if (!state.doeId && state.doeList.length) state.doeId = state.doeList[0].id;
@@ -4687,6 +4815,9 @@
     if (id !== state.doeId) { state.sa.data = null; state.sa.overview = null; state.sa.inputs = null; }
     try { state.doeData = await api("GET", "/api/doe/" + id); state.doeId = id; }
     catch (err) { toast("The study could not be loaded: " + err.message); return; }
+    // the list beside it: its counts are those of the cases just read (it kept those of the moment the study was made)
+    const li = (state.doeList || []).find((s) => s.id === id);
+    if (li) li.counts = state.doeData.rows.reduce((c, r) => { if (r.state) c[r.state] = (c[r.state] || 0) + 1; return c; }, {});
     if (state.center === "doe") renderDoe();
     if (state.center === "opt") renderOpt();
     if (state.center === "sa") renderSA();
@@ -5601,9 +5732,10 @@
         meta.fields.forEach((f) => { (groups[f.group] = groups[f.group] || []).push(f); });
         $("#vField").innerHTML = `<option value="">Structure (phases)</option>` + Object.entries(groups).map(([g, fs]) => `<optgroup label="${esc(g)}">${fs.map((f) => `<option value="${f.key}">${esc(f.label)}</option>`).join("")}</optgroup>`).join("")
           + (meta.dem ? `<optgroup label="Particle dynamics"><option value="@dem">Sheared particles (the particle-dynamics box)</option></optgroup>` : "")
-          + (meta.press && meta.press.steps3d ? `<optgroup label="Compression"><option value="@press">The compression step by step (the whole box)</option></optgroup>` : "");
+          + (meta.press && meta.press.steps3d ? `<optgroup label="${meta.press.kind === "sintering" ? "Sintering" : "Compression"}"><option value="@press">The ${meta.press.kind === "sintering" ? "drying and sintering" : "compression"} step by step (the whole box)</option></optgroup>` : "");
         $("#vDemSec").style.display = meta.dem ? "" : "none";
         $("#vPressSec").style.display = meta.press && meta.press.steps3d ? "" : "none";
+        if (meta.press) $("#vPressLab").textContent = meta.press.kind === "sintering" ? "Show the drying and sintering step by step" : "Show the compression step by step";
         renderPhaseRows();
         $("#vNetworkRow").style.display = meta.network ? "" : "none";
         $("#vVolumeRow").style.display = V.can.volume() ? "" : "none";
@@ -5910,7 +6042,12 @@
       if (img) window.open(img.src, "_blank");
     });
     $("#vRender").addEventListener("click", hiresRender);
-    window.addEventListener("resize", () => { if (state.center === "vis") V.refresh(false); });
+    let redraw = null;
+    window.addEventListener("resize", () => {
+      if (state.center === "vis") V.refresh(false);
+      // the charts of the results are drawn for the width they had: draw them again, or the browser stretches them
+      clearTimeout(redraw); redraw = setTimeout(() => { if (state.center === "res") draws.forEach((d) => { try { d(); } catch (e) { console.warn(e); } }); }, 200);
+    });
   }
 
   /* ================================================================ report and database */
@@ -6001,7 +6138,7 @@
       await showDemInView(e.target.checked);
       $("#vField").value = state.demShown ? "@dem" : V.state.field;
     });
-    $("#hPress").innerHTML = `${I("view3d")}Compression steps`;
+    $("#hPress").innerHTML = `${I("view3d")}Process steps`;
     $("#vPressOn").addEventListener("change", async (e) => {
       await showPressInView(e.target.checked);
       $("#vField").value = state.pressShown ? "@press" : V.state.field;
@@ -6206,6 +6343,7 @@
         if (rv.press_stress_Pa === undefined || rv.press_stress_Pa === null) rv.press_stress_Pa = 100;
         if (rv.press_part_mm === undefined || rv.press_part_mm === null) rv.press_part_mm = 1;
         if (!rv.press_time_s) rv.press_time_s = 600;
+        if (rv.arrangement === "sintered") Object.entries(SINT_DEF).forEach(([k, v]) => { if (rv[k] === undefined || rv[k] === null || rv[k] === "") rv[k] = v; });
         saveForm(); renderLeft(); schedulePlan(0);
         return;
       }

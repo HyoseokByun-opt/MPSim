@@ -8,12 +8,12 @@
 <h3 align="center">From a recipe to a data sheet: the effective properties of filled, sintered<br>and porous materials, computed from their microstructure</h3>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.18.2-0b62c4" alt="version 5.18.2">
+  <img src="https://img.shields.io/badge/version-5.19.0-0b62c4" alt="version 5.19.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
   <a href="https://doi.org/10.5281/zenodo.23120194"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.23120194.svg" alt="DOI 10.5281/zenodo.23120194"></a>
-  <img src="https://img.shields.io/badge/self--test-177%20checks-2da44e" alt="177 self-test checks">
+  <img src="https://img.shields.io/badge/self--test-187%20checks-2da44e" alt="187 self-test checks">
   <a href="#documentation"><img src="https://img.shields.io/badge/user%20guide-EN%20%7C%20KO-8250df" alt="user guide in English and Korean"></a>
 </p>
 
@@ -45,7 +45,7 @@ materials, conductive adhesives, sintered metals, low-k and high-k dielectrics, 
 - **One workspace in the browser,** from the recipe to the report. It runs on one PC or on a server for the local network,
   without internet access. No data leave the machine.
 - **Every result can be checked.** Each run tests its own box size, resolution and convergence, and compares the value with
-  the rigorous bounds. 177 problems with known solutions come with the program.
+  the rigorous bounds. 187 problems with known solutions come with the program.
 - **Fast on the computer you have.** It uses every core of the CPU, and an NVIDIA GPU where there is one, with the same
   values.
 
@@ -60,6 +60,7 @@ materials, conductive adhesives, sintered metals, low-k and high-k dielectrics, 
 | **Heat and current** | Thermal and electrical conductivity with interface and contact resistances, percolation, Joule heating up to thermal runaway |
 | **Electromagnetics** | Permittivity and loss, magnetic permeability, EMI shielding over frequency with a full-wave check |
 | **Mechanics** | Stiffness, thermal expansion below and above T<sub>g</sub>, thermal stress and warpage of a film, tension and compression tests |
+| **Process** | Sintering of a paste or a powder over a temperature profile, curing of a resin in the oven: exotherm, T<sub>g</sub>, shrinkage |
 | **Rheology** | Viscosity and flow curve from particle dynamics, underfill filling time, settling, compression while the resin flows and cures |
 | **Reliability** | Moisture diffusion, uptake and swelling |
 | **Porous media** | Permeability, diffusion and tortuosity, filtration, acoustic absorption, radiation, porosimetry, pore network |
@@ -69,6 +70,24 @@ materials, conductive adhesives, sintered metals, low-k and high-k dielectrics, 
 The structure is generated, read from a CT or FIB-SEM stack (TIFF), or drawn from a list of particles. The generator packs
 spheres up to random close packing, and platelets, fibres, cubes and irregular grains with their exact shapes, without
 overlap. [All features in detail →](docs/FEATURES.md)
+
+### Sintering and curing
+
+A sintered metal conducts through the necks between its particles, and their size follows from the heat it has seen. MPSim
+dries a paste until its particles touch, grows the necks over the temperature profile and solves every property on the
+structure that results. For a resin it follows the conversion, the heat of reaction and the glass transition through the
+oven, and returns the strain of the filled compound.
+
+<p align="center">
+  <img src="docs/images/sintering.png" alt="A silver ink before, during and after sintering with the necks coloured by their size; its resistivity over the sintering temperature and the strain of an epoxy during a cure, computed and measured" width="100%">
+</p>
+<p align="center"><sub>Top: the preset <i>Sintering · silver ink film</i>. Bottom: two of the benchmark presets. Measured: <a href="https://doi.org/10.3390/ma17050978">Park et al. 2024</a>,
+<a href="https://doi.org/10.3390/polym16172435">Jørgensen et al. 2024</a>.</sub></p>
+
+How a neck of a given size conducts needs no fitting. How fast necks grow differs from powder to powder by a factor of 100
+and more, so a paste of your own needs one measurement to set the rate. With that one number fitted to the density of a
+copper powder, the necks and the neighbours that a synchrotron saw inside it follow within 1 % and 15 %
+(<a href="https://doi.org/10.1016/j.actamat.2007.11.008">Vagnon et al. 2008</a>). Particles can grow meanwhile, and a phase that does not sinter holds the others back. [Both examples →](docs/EXAMPLES.md#a-silver-ink-from-the-liquid-to-the-sintered-film)
 
 ## The solvers
 
@@ -93,7 +112,7 @@ the result: finite elements that follow every surface exactly. On the same parti
 both sides, 6 % apart here. Without the films, up to version 5.15, the voxels read two to three times too much.
 
 Which one to take: the default for most compounds. The finite elements for stiff particles that touch in a soft resin, above
-T<sub>g</sub>, and for sintered contacts.
+T<sub>g</sub>, and for sintered contacts. A run with sintered particles uses them by default.
 
 <p align="center">
   <img src="docs/images/two_solvers.png" alt="Heat flux of one alumina and boron nitride compound: finite volume on the voxels and finite elements on the fitted mesh, and both conductivities against the grid" width="100%">
@@ -114,7 +133,7 @@ A conduction solve needs 38 bytes per voxel and an elastic one 70: a box of 656�
 | 5.12 – 5.14 | finite elements on the fitted mesh | finite elements on the fitted mesh (from 5.13) |
 | 5.15 | finite volume; on an NVIDIA GPU through AMReX | FANS; on an NVIDIA GPU through AMReX |
 | 5.16 – 5.17 | finite volume with resin films and contact spots between particles | FANS with resin films (from 5.17.3) |
-| 5.18 | the same, every remaining analysis on all cores and on the GPU | the same |
+| 5.18 – 5.19 | the same, every remaining analysis on all cores and on the GPU | the same |
 
 Values of touching particles computed on the voxels up to 5.15 are too high; the later versions replace them.
 </details>
@@ -125,12 +144,13 @@ Every comparison with a published measurement or solution is a preset that runs 
 the literature*).
 
 <p align="center">
-  <img src="docs/images/accuracy.png" alt="Deviation of MPSim from published solutions and measurements for 19 benchmarks" width="96%">
+  <img src="docs/images/accuracy.png" alt="Deviation of MPSim from published solutions and measurements for 27 benchmarks" width="96%">
 </p>
 
 Published solutions are met within 0.5 %, except where voxels draw a curved wall (3 to 4 %) or random particles carry the
-result (viscosity, up to 20 %). Measured composites lie within 30 %, most of them within 20 %: that includes what the
-publications leave open, such as the interfaces, the particle shapes and the real size distribution. [All 177 checks, every benchmark and its source →](docs/VERIFICATION.md)
+result (viscosity, up to 20 %). Measured values lie within 30 %, most of them within 20 %: that includes what the
+publications leave open, such as the interfaces, the particle shapes and the real size distribution. The shrinkage of
+sintering copper spheres is met within 25 % up to 10 hours and overestimated by 44 % after 108. [All 187 checks, every benchmark and its source →](docs/VERIFICATION.md)
 
 ## Examples
 
@@ -147,8 +167,8 @@ publications leave open, such as the interfaces, the particle shapes and the rea
 </tr>
 </table>
 
-63 presets are ready to run, from an underfill to a sintered silver die attach, a noise-suppression sheet or a filter
-membrane. The user guide has a tutorial for 59 of them.
+75 presets are ready to run, from an underfill to a sintered silver die attach, a noise-suppression sheet or a filter
+membrane. The user guide has a tutorial for 71 of them.
 
 ## The workspace
 
@@ -230,7 +250,7 @@ The planner estimates the memory of a run before it starts and warns instead of 
 installed beside PuMA 3.2.2. `constraints-offline.txt` and `environment.yml` pin versions that work together. PuMA is the
 conda-forge package `puma`; the PyPI project `pumapy` is another one.
 
-**A run stops with a memory warning.** The estimate exceeds the free memory: take a larger voxel or a smaller box, fewer
+**A memory warning before a run.** The estimate exceeds what the PC has: take a larger voxel or a smaller box, fewer
 analyses at once, or a lower `--concurrency`.
 
 **The page looks outdated after an update.** Reload it with Ctrl+F5.
@@ -264,7 +284,8 @@ app/
     solvers/             conduction.py, fv.py and fvcg.py (periodic FV), fans.py, fanscg.py and elastic.py (FANS mechanics),
                          viscosity.py (creeping flow), suspension.py (particle dynamics),
                          compress.py (compression of the RVE while its resin flows),
-                         puma_backend.py (NASA PuMA), complex_cond.py and emi.py (EMI), fdtd.py and fullwave.py (full wave),
+                         sinter.py (drying and sintering of the particles), curing.py (cure of a resin through a part),
+                         puma_backend.py (NASA PuMA), faceflow.py (the flow through the voxel faces), complex_cond.py and emi.py (EMI), fdtd.py and fullwave.py (full wave),
                          amr_fv.py (the AMReX worker: finite volume and FANS on the GPU, its checks and GPU sharing)
     morphology.py, poro.py, percolation.py, grains.py, filtration.py, acoustics.py, streamlines.py
     analytical.py        rigorous bounds and mean-field models
@@ -272,7 +293,7 @@ app/
     sensitivity.py       sensitivity analysis of a study: 25 measures, interactions, consensus
     visual.py, tetview.py, report.py   viewer data (voxels, surfaces, finite elements), figures, HTML report
     pipeline.py          one run end to end
-    data/                materials.json (68 materials), presets.json (63 presets)
+    data/                materials.json (73 materials), presets.json (75 presets)
   bin/                   the AMReX workers (GPU and CPU) and the runtime libraries they load (offline package only)
   web/                   Flask server, job queue, workspace UI (vtk.js)
   run_web.py, run_cli.py, selftest.py
@@ -291,8 +312,8 @@ read the numbers and the pictures, and what is assumed.
 
 | | |
 |---|---|
-| English, 252 pages | [MPSim-User-Guide-EN.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf) |
-| Korean, 246 pages | [MPSim-User-Guide-KO.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-KO.pdf) |
+| English, 384 pages | [MPSim-User-Guide-EN.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf) |
+| Korean, 360 pages | [MPSim-User-Guide-KO.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-KO.pdf) |
 | Details on GitHub | [Features](docs/FEATURES.md) · [Examples](docs/EXAMPLES.md) · [Verification](docs/VERIFICATION.md) · [Release notes](https://github.com/HyoseokByun-opt/MPSim/releases) |
 
 ## Citing
@@ -300,7 +321,7 @@ read the numbers and the pictures, and what is assumed.
 Published work that uses MPSim should cite the software (GitHub shows the citation under **Cite this repository**,
 from [CITATION.cff](CITATION.cff)):
 
-> H. Byun, *MPSim: Material Property Simulation*, version 5.18.2, Zenodo (2026). https://doi.org/10.5281/zenodo.23120194
+> H. Byun, *MPSim: Material Property Simulation*, version 5.19.0, Zenodo (2026). https://doi.org/10.5281/zenodo.23120194
 
 The DOI 10.5281/zenodo.23120194 always resolves to the latest version; each release also has its own DOI on Zenodo.
 

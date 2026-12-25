@@ -5,7 +5,8 @@ voxels in directions spread evenly over the sphere, walks each from voxel face t
 (or has travelled twice the box's diagonal), and fits exp(-beta s) to the lengths' distribution along each axis. It
 moves all the rays of a source together with NumPy masks, on one core: 170 s for 200 sources of 500 rays in the fibre
 insulation example, most of the run beside it. Here each ray is a loop of its own with the same operations in the same
-order, the sources side by side on every core; the lengths are PuMA's to the last bit, and PuMA's own fit reads them.
+order, the sources side by side on every core; the lengths are PuMA's to the last bit. The extinction coefficients are
+formed from them by puma_backend.extinction (5.19.0; PuMA's fit before, on lengths that are projections).
 
 Kept from PuMA: a ray that has just crossed the box's face is not tested against the voxel it enters there, only from
 its next face on.
@@ -90,10 +91,15 @@ def directions(n):
     return np.ascontiguousarray(np.stack([np.cos(theta) * np.sin(phi), np.sin(theta) * np.sin(phi), np.cos(phi)], axis=1))
 
 
+def reach(shape):
+    """The length in voxels at which a ray is given up: PuMA's, twice the box's diagonal."""
+    return 2.0 * float(np.sqrt(shape[0] ** 2 + shape[1] ** 2 + shape[2] ** 2))
+
+
 def lengths(solid, sources, rays):
     """(sources x rays, 3) path lengths along x, y, z in voxels. solid: 0 in the pores; sources (n, 3) pore voxels."""
     solid = np.ascontiguousarray(solid, np.uint8)
-    far = 2.0 * np.sqrt(solid.shape[0] ** 2 + solid.shape[1] ** 2 + solid.shape[2] ** 2)
+    far = reach(solid.shape)
     out = np.zeros((len(sources) * int(rays), 3))
     _cast(solid, np.ascontiguousarray(sources, np.int64), directions(int(rays)), float(far), out)
     return out

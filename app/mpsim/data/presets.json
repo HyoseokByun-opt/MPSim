@@ -317,6 +317,115 @@
    }
   },
   {
+   "id": "sinter_ag_film",
+   "name": "Sintering · silver ink film: 50 nm particles from apart in the ink to 300 °C, resistivity",
+   "description": "How a dispersed silver paste becomes a conductor. Silver particles of 50 nm (CV 0.2) lie apart in the liquid at 35 vol%; the liquid leaves until they fill 55 vol% and touch; then the film is heated at 10 °C/min to 300 °C and held for 30 min, shrinking along z only, as on a substrate. Result (638 particles, about 4 min): the necks grow to 0.85 of the particle radius, the film shrinks by 36 % in thickness to a relative density of 86 %, and its resistivity in the plane is 2.47 µΩ·cm against 1.6 for dense silver. The Result Viewer plays the whole process in 3D, coloured by the size of the necks. The diffusion constants are those fitted to the 50 nm ink of Park et al., Materials 17 (2024) 978, doi:10.3390/ma17050978 (the benchmark preset below shows the fit); the ink itself holds only 31 wt% (4 vol%) of silver, so the run starts when most of its solvent has gone.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "ag_ink_ht",
+      "name": "Ag 50 nm",
+      "shape": "sphere",
+      "size": {
+       "d": 50,
+       "unit": "nm"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.2
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 0.5,
+     "voxel_um": 0.00625,
+     "auto_enlarge": false,
+     "quality": "fast",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_start_C": 25,
+     "sint_ramp": 10,
+     "sint_hold_C": 300,
+     "sint_hold_min": 30,
+     "sint_constraint": "film",
+     "sint_green": 55,
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem"
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "xyz"
+    },
+    "name": "Sintering · silver ink film: 50 nm particles from apart in the ink to 300 °C, resistivity"
+   }
+  },
+  {
+   "id": "cure_epoxy_silica",
+   "name": "Curing · epoxy + silica 50 vol%: conversion, exotherm, Tg and the shrinkage of the compound",
+   "description": "What happens in the oven to a filled epoxy. An infusion epoxy with 50 vol% of 10 µm silica spheres, a part of 4 mm: 2 °C/min to 80 °C, 4 h, cooled at 2 °C/min, 15 W/m²K from the oven's air. Result (about 5 min, most of it the two elastic states of the RVE): conversion 0.96; the heat of reaction lifts the part to 109 °C, 29 K above the oven; the glass transition climbs to 79 °C, where it meets the oven's temperature and stops the reaction. The resin alone would strain by -1.02 %, the compound by -0.37 %: the silica holds back all but 0.37 of it. The resin's kinetics, Tg, shrinkage and expansion are those of Jørgensen et al., Polymers 16 (2024) 2435, doi:10.3390/polym16172435; no measurement of this filled compound is claimed.",
+   "form": {
+    "matrix": {
+     "material_id": "epoxy_infusion"
+    },
+    "phases": [
+     {
+      "material_id": "sio2",
+      "name": "Silica",
+      "shape": "sphere",
+      "size": {
+       "d": 10,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.3
+      },
+      "fraction": {
+       "value": 50,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": true,
+     "quality": "fast",
+     "seed": 1
+    },
+    "analyses": {
+     "cure": true,
+     "cte": true
+    },
+    "options": {
+     "directions": "z",
+     "cure": {
+      "mode": "steps",
+      "start_C": 25,
+      "ramp": 2,
+      "hold_C": 80,
+      "hold_min": 240,
+      "cool": 2,
+      "thickness_mm": 4,
+      "h_conv": 15,
+      "composite": true
+     }
+    },
+    "name": "Curing · epoxy + silica 50 vol%: conversion, exotherm, Tg and the shrinkage of the compound"
+   }
+  },
+  {
    "id": "eca_ag_flake",
    "name": "Conductive adhesive · epoxy + Ag flakes 20 vol%",
    "description": "Oblate spheroids (thickness/diameter 0.15) aligned in plane; in-plane and through-plane percolation are compared.",
@@ -1048,7 +1157,7 @@
   {
    "id": "cal_muf_al2o3",
    "name": "Calibration · MUF Al₂O₃ 250 nm 55 vol%: interface and contact resistance from k = 0.54 W/m·K",
-   "description": "A calibration, ready in the Calibration tab: a moulded underfill of 250 nm alumina spheres at 55 vol% in the MUF epoxy. The measurement, 0.54 W/m·K (± 5 %), is reproducible: it is this RVE's own result on the FEM (0.537) for R_int = 1e-7 m²K/W - the phonon-mismatch (DMM) value of a perfect epoxy-alumina interface, 9.6e-8 - and R_c = 2e-7, so the answer can be checked. The unknowns are the filler-resin interfacial resistance R_int and the contact resistance R_c, in series with the resin film where two touching particles meet, each searched from 1e-10 to 1e-6 m²K/W. Computed on the tetrahedral FEM (70³ lattice of 25 nm, 4.8 million tetrahedra built once; 14 parameter sets, about 7 min on 18 threads): without resistance the compound conducts 1.23 W/m·K; R_int acts on every particle-resin surface and R_c only on the films, so this one measurement narrows R_int to 5.4e-8 - 3.6e-7 (estimate 1.4e-7) and leaves R_c open - it fixes the combination ln R_int + 0.26 ln R_c, on which the true pair lies. A second sample in which the contacts weigh differently, a lower content or another particle size, separates the two. Linking R_c = 2·R_int instead (one unknown) gives R_int = 9.9e-8 (95 % 7.6e-8 - 1.24e-7), with the factor 2 as an assumption; R_int alone, with contacts free of resistance, gives 2.4e-7, standing for the contacts as well (guide 30.9).",
+   "description": "A calibration, ready in the Calibration tab: a moulded underfill of 250 nm alumina spheres at 55 vol% in the MUF epoxy. The measurement, 0.54 W/m·K (± 5 %), is reproducible: it is this RVE's own result on the FEM (0.538) for R_int = 1e-7 m²K/W - the phonon-mismatch (DMM) value of a perfect epoxy-alumina interface is 9.6e-8 - with no further resistance in the contacts, so the answer can be checked. The unknowns are the filler-resin interfacial resistance R_int and the contact resistance R_c, what else lies in the contact of two touching particles (an oxide, a gap), each searched from 1e-10 to 1e-6 m²K/W. Computed on the tetrahedral FEM (70³ lattice of 25 nm, 4.8 million tetrahedra built once; 17 parameter sets, about 6 min on 18 threads): without resistance the compound conducts 1.23 W/m·K; R_int acts on every particle-resin surface, also on both sides of the film between two touching particles, so this one measurement gives R_int = 1.0e-7 (95 % 7.2e-8 - 1.19e-7), and it leaves R_c open. R_int alone gives the same (9.9e-8) from 6 parameter sets in about 2 min. A second sample in which the contacts weigh differently, a lower content or another particle size, is needed where the contacts are expected to carry a resistance of their own (guide 30.9).",
    "form": {
     "name": "MUF · Al₂O₃ 250 nm 55 vol%",
     "matrix": {
@@ -1134,7 +1243,7 @@
   {
    "id": "emc_reliability",
    "name": "EMC reliability · epoxy + silica 40 vol% (moisture, swelling, above Tg)",
-   "description": "Moisture diffusivity, saturated uptake, the uptake curve of a 0.5 mm part at 85 °C / 85 % RH and the hygroscopic swelling (CME), together with the CTE and modulus below and above the glass transition (α1 / α2) of a moulding compound (guide chapter 14). Computed on the tetrahedral FEM with touching particles (the defaults; about 33 min on 18 threads, 10 GB of memory): 1.125 wt% at saturation, α1 30.0 / α2 98.0 ppm/K, E 7.61 / 0.111 GPa. The FEM meets two touching particles across a film of resin that softens with the resin above Tg, so no skeleton forms. FANS on the voxels (Simulation → Solver settings) carries the same films in the elements beside a contact (5.17.3): α2 90 ppm/K and 0.16 GPa, the voxel laminate stiffer than the FEM with the resin rubbery; with a gap of 2 voxels between particles (Structure tab) 95.5 ppm/K and 0.126 GPa (guide 14.5). Up to 5.17.2 FANS bonded touching particles over whole voxel faces: 61 ppm/K and 0.33 GPa.",
+   "description": "Moisture diffusivity, saturated uptake, the uptake curve of a 0.5 mm part at 85 °C / 85 % RH and the hygroscopic swelling (CME), together with the CTE and modulus below and above the glass transition (α1 / α2) of a moulding compound (guide chapter 14). Computed on the tetrahedral FEM, which this preset chooses, with touching particles (about 19 min on 18 threads, 10 GB of memory): 1.125 wt% at saturation, α1 30.0 / α2 98.0 ppm/K, E 7.61 / 0.111 GPa. The FEM meets two touching particles across a film of resin that softens with the resin above Tg, so no skeleton forms. FANS on the voxels (Simulation → Solver settings) carries the same films in the elements beside a contact (5.17.3): α2 90 ppm/K and 0.16 GPa, the voxel laminate stiffer than the FEM with the resin rubbery; with a gap of 2 voxels between particles (Structure tab) 95.5 ppm/K and 0.126 GPa (guide 14.5). Up to 5.17.2 FANS bonded touching particles over whole voxel faces: 61 ppm/K and 0.33 GPa.",
    "form": {
     "name": "EMC · epoxy + silica 40 vol% (reliability)",
     "matrix": {
@@ -1186,7 +1295,7 @@
   {
    "id": "dense_overlap",
    "name": "Highly filled · epoxy + silica 64 vol%, one size (at random close packing: grown in place)",
-   "description": "64 vol% of equal silica spheres, at the random close packing of equal spheres (64.3 %, Farr-Groot). The jamming protocol packs them to 0.998 of their full size (5.14.0; the growth of 5.13.0 stopped at 0.983); the overlap Auto (Structure → Gap between particles) draws the spheres at their full size where they stand, because the rest is within 2 % of their size: touching neighbours then overlap by at most that much - the depth of roughness and squeezed-out resin between real particles - and the tetrahedral FEM separates them again at a face with a resin film. The RVE checks report the growth. Set 66 vol% to see a loading beyond the rule: no arrangement of equal spheres holds it without overlaps deeper than real particles have, so the structure is packed with less content and the run stops before the solves; a broader size distribution packs denser. Overlap → Voxel steps reaches 66 vol% with whole voxels of overlap, for comparison with versions up to 5.11.",
+   "description": "64 vol% of equal silica spheres, at the random close packing of equal spheres (64.3 %, Farr-Groot). The jamming protocol packs them to 0.998 of their full size (5.14.0; the growth of 5.13.0 stopped at 0.983); the overlap Auto (Structure → Gap between particles) draws the spheres at their full size where they stand, because the rest is within 2 % of their size: touching neighbours then overlap by at most that much - the depth of roughness and squeezed-out resin between real particles - and the tetrahedral FEM separates them again at a face with a resin film. The RVE checks report the growth. Set 66 vol% to see a loading beyond the rule: no arrangement of equal spheres holds it without overlaps deeper than real particles have, so the structure is packed with less content and solved at the loading it reaches, about 63 vol%, which the results state; a broader size distribution packs denser. Overlap → Voxel steps reaches 66 vol% with whole voxels of overlap, for comparison with versions up to 5.11.",
    "form": {
     "name": "Epoxy + silica 64 vol% (grown in place)",
     "matrix": {
@@ -1232,7 +1341,7 @@
   {
    "id": "film_pi_bn",
    "name": "Thin film · polyimide + h-BN platelets 25 vol%, 15 µm",
-   "description": "A 15 µm film: x and y periodic, z the real thickness, every platelet inside the film. The platelets lie in the plane, so the in-plane thermal conductivity is about 2.9 times the through-plane value that a heat-spreading film is judged by (0.89 against 0.30 W/m·K on the tetrahedral FEM, 24 µm wide on voxels of 0.2 µm, about 2 min; guide 6.5). The finite volume on the voxels joins touching platelets across whole voxel faces and depends on the grid: 1.84 / 0.43 on these voxels, 0.69 / 0.29 on voxels of 0.15 µm.",
+   "description": "A 15 µm film: x and y periodic, z the real thickness, every platelet inside the film. The platelets lie in the plane, so the in-plane thermal conductivity is about 2.9 times the through-plane value that a heat-spreading film is judged by (0.89 against 0.30 W/m·K on the tetrahedral FEM, 24 µm wide on voxels of 0.2 µm, about 1 min; guide 6.5). The finite volume on the same voxels, with resin films between touching platelets, gives 0.85 / 0.30: a tilted platelet 7 voxels thick is a staircase there.",
    "form": {
     "name": "Film · polyimide + h-BN 25 vol%, 15 µm",
     "matrix": {
@@ -1285,7 +1394,7 @@
   {
    "id": "nss_sendust",
    "name": "Noise-suppression sheet · epoxy + Sendust flakes 25 vol% (permeability)",
-   "description": "Flat magnetic flakes lying in the plane of the sheet: the in-plane permeability is nearly five times the through-plane value (μr 23.2 against 4.82 on the FEM, the metal flakes in contact as in a cured sheet - 4.9 contacts per flake; guide 8.10), because the flux crosses fewer resin gaps (guide chapter 10). With the arrangement as drawn (Solver settings → Contacts between particles → Only the pairs drawn touching) every gap is a resin film: 5.70 against 1.67. Compare with spheres of the same content.",
+   "description": "Flat magnetic flakes lying in the plane of the sheet: the in-plane permeability is nearly five times the through-plane value (μr 25.8 against 5.51 on the FEM, the metal flakes in contact as in a cured sheet - 4.9 contacts per flake; guide 8.10), because the flux crosses fewer resin gaps (guide chapter 10). With the arrangement as drawn (Solver settings → Contacts between particles → Only the pairs drawn touching) every gap is a resin film: 5.72 against 1.67. Compare with spheres of the same content.",
    "form": {
     "name": "Sheet · epoxy + Sendust flakes 25 vol%",
     "matrix": {
@@ -1404,7 +1513,7 @@
   {
    "id": "stat_rve_tim",
    "name": "Statistical RVE · TIM silicone + Al₂O₃ 50 vol%: small boxes until the mean settles",
-   "description": "An RVE too large to solve, replaced by small boxes: the gap filler is solved on a 60 µm box of 10 µm alumina (six diameters, below the Standard level's seven), again and again with a new random arrangement, until the 95 % confidence interval of the mean conductivity is within 2 % (at least 3, at most 40 realisations; Domain → Realisations → Until the mean settles). Kanit et al. (Int. J. Solids Struct. 40 (2003) 3647, doi:10.1016/S0020-7683(03)00143-4) showed that the mean over enough small volumes gives the effective property, provided the volume is not so small that it biases the mean. It settles within 2 % after 5 realisations (74 s on 18 threads, the thermal conductivity on the tetrahedral FEM). The RVE checks report the realisations used, their scatter and how many a ±1 % interval would need. A box of four diameters would scatter by 7.2 % and, worse, its mean lies 9 % low - biased; from six diameters on the means agree (guide 6.7). Run the compound once at a larger RVE to confirm.",
+   "description": "An RVE too large to solve, replaced by small boxes: the gap filler is solved on a 60 µm box of 10 µm alumina (six diameters, below the Standard level's seven), again and again with a new random arrangement, until the 95 % confidence interval of the mean conductivity is within 2 % (at least 3, at most 40 realisations; Domain → Realisations → Until the mean settles). Kanit et al. (Int. J. Solids Struct. 40 (2003) 3647, doi:10.1016/S0020-7683(03)00143-4) showed that the mean over enough small volumes gives the effective property, provided the volume is not so small that it biases the mean. It settles within 2 % after 5 realisations (33 s on 18 threads, the thermal conductivity on the tetrahedral FEM). The RVE checks report the realisations used, their scatter and how many a ±1 % interval would need. A box of four diameters gives a mean 2.5 % low, however many realisations it has; from six diameters on the means agree within 1 % (guide 6.7). Run the compound once at a larger RVE to confirm.",
    "form": {
     "name": "Statistical RVE · TIM silicone + Al₂O₃ 50 vol%",
     "matrix": {
@@ -1458,7 +1567,7 @@
   {
    "id": "cu_diamond",
    "name": "Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement)",
-   "description": "Cu/diamond for high-power, GaN and SiC devices. Wang et al. (Materials 18 (2025) 3882, doi:10.3390/ma18163882) hot-pressed 400 µm diamond (1717 W/m·K) at 50 vol% in Cu (385 W/m·K) with a 200 nm W coating and measured 640 W/m·K. On the tetrahedral FEM the RVE (2.25 mm, 90³ voxels of 25 µm on the Fast level; about 5 min, 9 GB) gives 641 W/m·K with an interface conductance of 10.6 MW/m²K (R_int 9.4e-8 m²K/W; touching diamonds 1.88e-7) - what the measurement says about the bonded interface. The 36-56 MW/m²K the paper estimates from effective-medium models give 767-794 W/m·K here, and a differential effective medium with the same inputs 775: the difference lies in the model's assumptions, not in the solve. The Calibration tab finds R_int from a measurement of your own.",
+   "description": "Cu/diamond for high-power, GaN and SiC devices. Wang et al. (Materials 18 (2025) 3882, doi:10.3390/ma18163882) hot-pressed 400 µm diamond (1717 W/m·K) at 50 vol% in Cu (385 W/m·K) with a 200 nm W coating and measured 640 W/m·K. On the tetrahedral FEM the RVE (2.25 mm, 90³ voxels of 25 µm on the Fast level; about 1 min, 9 GB) gives 629 W/m·K with an interface conductance of 10.6 MW/m²K (R_int 9.4e-8 m²K/W; touching diamonds 1.88e-7) - what the measurement says about the bonded interface. The 36-56 MW/m²K the paper estimates from effective-medium models give 758-786 W/m·K here, and a differential effective medium with the same inputs 775: the difference lies in the model's assumptions, not in the solve. The Calibration tab finds R_int from a measurement of your own.",
    "form": {
     "name": "Cu/diamond · 50 vol% 400 µm",
     "matrix": {
@@ -1528,7 +1637,7 @@
   {
    "id": "alsic_baseplate",
    "name": "Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC)",
-   "description": "AlSiC for IGBT and SiC module baseplates and lids: a CTE near the ceramic substrate with the conductivity of aluminium. Guo et al. (J. Univ. Sci. Technol. Beijing 36 (2014) 489-495, doi:10.13374/j.issn1001-053x.2014.04.011; tabulated in Lai et al., Micromachines 14 (2023) 1491, Table 2) measured pseudo-semi-solid thixoformed SiCp/Al at 63 vol%: 178 W/m·K and 8.21 ppm/K (56 vol%: 176 W/m·K, 9.25 ppm/K); this case gives 195 W/m·K and 9.28 ppm/K on the tetrahedral FEM (+10 %, +13 %; the interface resistance on the true surfaces); the voxel elements of 5.12 gave 8.85 ppm/K, stiffened where touching grains share voxel faces, and the finite volume 189 W/m·K. Bonded contacts between the SiC grains bring the expansion down to the measurement (the preset 'FEM · AlSiC, SiC 63 vol%: bonded contacts'; guide 12.2). Bimodal SiC grit (60 + 20 µm, 3:1) as needed for such loadings, Al/SiC interface 1e-8 m²K/W, one fixed grid of 90³ voxels of 3 µm on the Fast level (270 µm, 4.5 times the largest grain; about 6 min, 10 GB); the 140³ grid of 420 µm used before gave the same 195 W/m·K and needs some 27 GB with the expansion on the FEM.",
+   "description": "AlSiC for IGBT and SiC module baseplates and lids: a CTE near the ceramic substrate with the conductivity of aluminium. Guo et al. (J. Univ. Sci. Technol. Beijing 36 (2014) 489-495, doi:10.13374/j.issn1001-053x.2014.04.011; tabulated in Lai et al., Micromachines 14 (2023) 1491, Table 2) measured pseudo-semi-solid thixoformed SiCp/Al at 63 vol%: 178 W/m·K and 8.21 ppm/K (56 vol%: 176 W/m·K, 9.25 ppm/K); this case gives 194 W/m·K and 9.28 ppm/K on the tetrahedral FEM (+9 %, +13 %; the interface resistance on the true surfaces); the finite volume on the voxels gives 187 W/m·K. Bonded contacts between the SiC grains bring the expansion down to the measurement (the preset 'FEM · AlSiC, SiC 63 vol%: bonded contacts'; guide 12.2). Bimodal SiC grit (60 + 20 µm, 3:1) as needed for such loadings, Al/SiC interface 1e-8 m²K/W, one fixed grid of 90³ voxels of 3 µm on the Fast level (270 µm, 4.5 times the largest grain; about 3 min, 10 GB); the 140³ grid of 420 µm used before gave the same conductivity and needs some 27 GB with the expansion on the FEM.",
    "form": {
     "name": "AlSiC · SiC 63 vol%",
     "matrix": {
@@ -1603,7 +1712,7 @@
   {
    "id": "ptfe_silica_5g",
    "name": "mmWave substrate · PTFE + fused silica 60 wt%",
-   "description": "PTFE-silica laminate for 5G/6G antennas and RF front ends: silica brings the CTE of PTFE towards copper and keeps Dk near 3. Murali et al. (Composites Part A 40 (2009) 1179-1185, doi:10.1016/j.compositesa.2009.05.007) report Dk 2.9 and tan δ 0.0024 at X band for PTFE with 60 wt% micron silica; this case gives Dk 3.02 (+4 %; 90³ voxels of 1 µm on the Fast level, about 10 min and 11 GB with the CTE on the tetrahedral FEM). The loss of a real laminate comes from interfaces, moisture and voids that a mixture of perfect PTFE and silica does not have (here tan δ 0.00014): read the computed tan δ as the lower limit.",
+   "description": "PTFE-silica laminate for 5G/6G antennas and RF front ends: silica brings the CTE of PTFE towards copper and keeps Dk near 3. Murali et al. (Composites Part A 40 (2009) 1179-1185, doi:10.1016/j.compositesa.2009.05.007) report Dk 2.9 and tan δ 0.0024 at X band for PTFE with 60 wt% micron silica; this case gives Dk 3.02 (+4 %; 90³ voxels of 1 µm on the Fast level, about 7 min and 11 GB with the CTE on the tetrahedral FEM). The loss of a real laminate comes from interfaces, moisture and voids that a mixture of perfect PTFE and silica does not have (here tan δ 0.00014): read the computed tan δ as the lower limit.",
    "form": {
     "name": "PTFE + SiO₂ 60 wt%",
     "matrix": {
@@ -1717,7 +1826,7 @@
   {
    "id": "solder_voids",
    "name": "Die-attach solder · SAC305 with 15 % voids",
-   "description": "X-ray inspection limits voiding in solder die attach to a few to 25 %. The voids are insulating spheres: this case (240 µm, 120³ voxels of 2 µm, the tetrahedral FEM, about 3 min) gives 79.1 % of the dense conductivity at 15 %, on Maxwell's 2(1 - φ)/(2 + φ) = 79.1 %, the upper bound for insulating spheres, to 0.03 % - separate spheres at this content sit at it (a consistency check, not a measurement; a real joint adds the shape and place of its voids; the finite volume on the voxels of 5.11 gave 76.9 %); the thermal resistance of the joint rises by the inverse. Vary the void content in the DOE tab for the resistance-voiding curve.",
+   "description": "X-ray inspection limits voiding in solder die attach to a few to 25 %. The voids are insulating spheres: this case (240 µm, 120³ voxels of 2 µm, the tetrahedral FEM, about half a minute) gives 79.1 % of the dense conductivity at 15 %, on Maxwell's 2(1 - φ)/(2 + φ) = 79.1 %, the upper bound for insulating spheres, to 0.03 % - separate spheres at this content sit at it (a consistency check, not a measurement; a real joint adds the shape and place of its voids; the finite volume on the voxels of 5.11 gave 76.9 %); the thermal resistance of the joint rises by the inverse. Vary the void content in the DOE tab for the resistance-voiding curve.",
    "form": {
     "name": "SAC305 + 15 % voids",
     "matrix": {
@@ -1771,7 +1880,7 @@
   {
    "id": "inductor_cip",
    "name": "Package-level power inductor · epoxy + carbonyl iron 54 vol%",
-   "description": "Magnetic core of a planar inductor for package-level power delivery. Sugawa et al. (IEEE Trans. Magn. 49 (2013) 4172-4175, doi:10.1109/TMAG.2013.2250925) report μr 7.5 for a screen-printed 54 vol% carbonyl-iron/epoxy core; spheres of iron (μr 50) in this case give 8.65 on the FEM with the contacts of a cured composite between the iron particles (Solver settings → Contacts between particles → Auto, 4.8 per particle; guide 8.10), +15 % against the measurement, and 5.21 (−31 %) with the arrangement as drawn, every gap a resin film (Only the pairs drawn touching; 5.97 on the voxels of 5.12). The resin gaps between the particles, not the iron, set the permeability. The thermal conductivity, 4.85 W/m·K, is that of clean metallic contacts (R_c 0); an oxide or insulating coating on the powder enters as a contact resistance.",
+   "description": "Magnetic core of a planar inductor for package-level power delivery. Sugawa et al. (IEEE Trans. Magn. 49 (2013) 4172-4175, doi:10.1109/TMAG.2013.2250925) report μr 7.5 for a screen-printed 54 vol% carbonyl-iron/epoxy core; spheres of iron (μr 50) in this case give 8.74 on the FEM with the contacts of a cured composite between the iron particles (Solver settings → Contacts between particles → Auto, 4.8 per particle; guide 8.10), +17 % against the measurement, and 5.30 (−29 %) with the arrangement as drawn, every gap a resin film (Only the pairs drawn touching). The resin gaps between the particles, not the iron, set the permeability. The thermal conductivity, 4.88 W/m·K, is that of clean metallic contacts (R_c 0); an oxide or insulating coating on the powder enters as a contact resistance.",
    "form": {
     "name": "Epoxy + carbonyl iron 54 vol%",
     "matrix": {
@@ -1881,7 +1990,7 @@
   {
    "id": "press_closed_mould",
    "name": "Compression · closed mould: epoxy + silica 30 vol% with 10 % voids, sides held",
-   "description": "A compound with trapped voids pressed in a closed mould: the RVE is shortened by 8 % along z with x and y held, so the volume lost must come from the voids. They close while the resin (1 Pa·s) flows around the rigid silica - three-dimensional creeping flow on the voxels, the voids a compressible gas, material markers for the resin (guide 5.5). Computed on 70³ voxels of 0.5 µm (206 s): voids 10.0 → 2.25 vol% (2.15 from the volume lost alone), the resin 60.0 → 65.0 % of the box, axial stress 70 Pa at 1 1/s, and k_z of the pressed part 0.369 W/m·K. Result Viewer → Compression replays the voids shrinking step by step in 3D.",
+   "description": "A compound with trapped voids pressed in a closed mould: the RVE is shortened by 8 % along z with x and y held, so the volume lost must come from the voids. They close while the resin (1 Pa·s) flows around the rigid silica - three-dimensional creeping flow on the voxels, the voids a compressible gas, material markers for the resin (guide 5.5). Computed on 70³ voxels of 0.5 µm (71 s): voids 10.0 → 2.25 vol% (2.15 from the volume lost alone), the resin 60.0 → 65.0 % of the box, axial stress 70 Pa at 1 1/s, and k_z of the pressed part 0.365 W/m·K. Result Viewer → Compression replays the voids shrinking step by step in 3D.",
    "form": {
     "name": "Compression · closed mould: epoxy + silica 30 vol% with 10 % voids, sides held",
     "matrix": {
@@ -1949,7 +2058,7 @@
   {
    "id": "press_two_resins",
    "name": "Compression · two resins side by side, sides free (resin + silica 40 vol% beside a neat resin)",
-   "description": "A neat resin beside a resin filled with 40 vol% silica, each in one half of the box along x, compressed by 30 % along z with the sides free. Both resins flow at 1 Pa·s; the rigid particles stiffen the filled half, so the neat half spreads more (guide 5.5). Computed on 70³ voxels of 0.5 µm (109 s): the box goes from 35³ µm to 43.5 × 40.5 × 24.5 µm, the neat half strains +0.237 along x and the filled half +0.188, and the resin between the particles takes -0.564 along z where its half as a whole takes -0.354. Axial stress 58 Pa at 1 1/s; k_z after the compression 0.333 W/m·K. Each resin keeps its volume share (0.500 → 0.502, 0.300 → 0.299).",
+   "description": "A neat resin beside a resin filled with 40 vol% silica, each in one half of the box along x, compressed by 30 % along z with the sides free. Both resins flow at 1 Pa·s; the rigid particles stiffen the filled half, so the neat half spreads more (guide 5.5). Computed on 70³ voxels of 0.5 µm (42 s): the box goes from 35³ µm to 43.5 × 40.5 × 24.5 µm, the neat half strains +0.237 along x and the filled half +0.188, and the resin between the particles takes -0.564 along z where its half as a whole takes -0.354. Axial stress 58 Pa at 1 1/s; k_z after the compression 0.327 W/m·K. Each resin keeps its volume share (0.500 → 0.502, 0.300 → 0.299).",
    "form": {
     "name": "Compression · two resins side by side, sides free (resin + silica 40 vol% beside a neat resin)",
     "matrix": {
@@ -2017,7 +2126,7 @@
   {
    "id": "muf_cure_press",
    "name": "Cure–flow · MUF pressed at 175 °C while it cures (silica 40 vol%, 1 %/s closing)",
-   "description": "A moulded underfill pressed at 1 %/s (a strain rate of 0.01 1/s) in a mould at 175 °C while its epoxy cures: Kamal-Sourour kinetics of an EMC from DSC (E1 67.91 / E2 67.34 kJ/mol, log A1 5.65 / A2 6.48, m 1.09, n 1.06; Franieck et al., Polymers 13 (2021) 1734, doi:10.3390/polym13111734) and the Castro-Macosko viscosity rising to the gel point (α_g 0.71, A -0.18, B 4.22; measured on a neat epoxy, not an EMC: Romberg et al., ACS Appl. Polym. Mater. 6 (2024), doi:10.1021/acsapm.4c00607). The mould asks for 55 %. Computed on 70³ voxels of 0.5 µm (239 s, 20 steps): the axial stress rises from 0.94 Pa (α 0) to 12.9 Pa at 38 % (α 0.47, 48 s), 107 Pa at 44 % (α 0.59, 58 s) and 2595 Pa at 47.8 % (α 0.67, 65 s); the compound gels at 69.2 s with the mould closed by 49.9 %. The RVE stays within 0.66 K of the mould (heat of reaction 177 J/g of resin, exchange time 0.32 s for a 1 mm part). A faster closing or a cooler mould lets it close before the gel point (guide 5.5).",
+   "description": "A moulded underfill pressed at 1 %/s (a strain rate of 0.01 1/s) in a mould at 175 °C while its epoxy cures: Kamal-Sourour kinetics of an EMC from DSC (E1 67.91 / E2 67.34 kJ/mol, log A1 5.65 / A2 6.48, m 1.09, n 1.06; Franieck et al., Polymers 13 (2021) 1734, doi:10.3390/polym13111734) and the Castro-Macosko viscosity rising to the gel point (α_g 0.71, A -0.18, B 4.22; measured on a neat epoxy, not an EMC: Romberg et al., ACS Appl. Polym. Mater. 6 (2024), doi:10.1021/acsapm.4c00607). The mould asks for 55 %. Computed on 70³ voxels of 0.5 µm (76 s, 20 steps): the axial stress rises from 0.94 Pa (α 0) to 12.9 Pa at 38 % (α 0.47, 48 s), 107 Pa at 44 % (α 0.59, 58 s) and 2595 Pa at 47.8 % (α 0.67, 65 s); the compound gels at 69.2 s with the mould closed by 49.9 %. The RVE stays within 0.66 K of the mould (heat of reaction 177 J/g of resin, exchange time 0.32 s for a 1 mm part). A faster closing or a cooler mould lets it close before the gel point (guide 5.5).",
    "form": {
     "name": "Cure–flow · MUF pressed at 175 °C while it cures (silica 40 vol%, 1 %/s closing)",
     "matrix": {
@@ -2078,7 +2187,7 @@
   {
    "id": "warpage_muf_die",
    "name": "Thermal stress and warpage · MUF 300 µm on a Si die in operation (die 125 °C, top 95 °C)",
-   "description": "A 300 µm moulded underfill (silica 8 µm, 50 vol%) on a 300 µm Si die in operation: the die side at 125 °C, the top at 95 °C, stress-free at the cure temperature of 175 °C (guide 12.9). Heat flows through the film with the conductivities of the thermal analysis; every voxel takes the thermal strain of its own temperature; classical laminate theory releases the film bonded to the die. Computed on 70 × 70 × 375 voxels of 0.8 µm (78 s): 50.3 kW/m² through the film (k_z 0.503 W/m·K), κ -1.23 1/m, warpage -15.38 µm over 10 mm (edges up; -14.31 µm at the uniform mean temperature, so the gradient adds -1.07 µm), the die at -43.9 MPa on its top face and +31.8 MPa at its bottom; in the epoxy the largest principal stress reaches 25.7 MPa and the peeling stress 23.9 MPa (99.9th percentiles), in the silica the von Mises stress 87 MPa. The voxel elasticity carries the resin films between touching particles (5.17.3); joined through the faces they share, as up to 5.17.2, the compound expanded less and warped -12.89 µm. Elastic: no relaxation, no cure shrinkage.",
+   "description": "A 300 µm moulded underfill (silica 8 µm, 50 vol%) on a 300 µm Si die in operation: the die side at 125 °C, the top at 95 °C, stress-free at the cure temperature of 175 °C (guide 12.9). Heat flows through the film with the conductivities of the thermal analysis; every voxel takes the thermal strain of its own temperature; classical laminate theory releases the film bonded to the die. Computed on 70 × 70 × 375 voxels of 0.8 µm (65 s): 50.3 kW/m² through the film (k_z 0.503 W/m·K), κ -1.23 1/m, warpage -15.38 µm over 10 mm (edges up; -14.31 µm at the uniform mean temperature, so the gradient adds -1.07 µm), the die at -43.9 MPa on its top face and +31.8 MPa at its bottom; in the epoxy the largest principal stress reaches 25.7 MPa and the peeling stress 23.9 MPa (99.9th percentiles), in the silica the von Mises stress 87 MPa. The voxel elasticity carries the resin films between touching particles (5.17.3); joined through the faces they share, as up to 5.17.2, the compound expanded less and warped -12.89 µm. Elastic: no relaxation; the shrinkage of the cure is not included (the Curing analysis gives it, guide 14A).",
    "form": {
     "name": "Thermal stress and warpage · MUF 300 µm on a Si die in operation (die 125 °C, top 95 °C)",
     "matrix": {
@@ -2137,7 +2246,7 @@
   {
    "id": "joule_eca_joint",
    "name": "Joule heating · Ag-filled adhesive joint 25 µm, current up to thermal runaway",
-   "description": "A silver-filled conductive adhesive joint 25 µm thick (5 µm Ag spheres, 45 vol%, touching the electrodes: no matrix skin) carrying a rising current density. The silver's resistance rises with temperature (TCR 0.0038 1/K, from the resistivity of Ag at 293 and 400 K in Matula, J. Phys. Chem. Ref. Data 8 (1979) 1147, doi:10.1063/1.555614), and the joint's path to ambient is a thermal resistance of 1e-4 K·m²/W (guide 8.8). Computed on 70 × 70 × 50 voxels of 0.5 µm (92 s): 0.93 MS/m through the joint at 5e7 A/m² (31.7 °C); 2.5e8 A/m² settles at 450 °C with the conductivity fallen to 0.37 MS/m, the film itself only 1.8 K above its faces - the path to ambient sets the temperature; at 3e8 A/m² the steady state lies above 1000 °C (2009 °C extrapolated) and the sweep stops. As one resistor the joint has a TCR of 0.0038 1/K and 26 µΩ·mm² at 20 °C, so a set current runs away above J ≈ 1/√(TCR·R20·R_th) = 3.2e8 A/m². Touching particles conduct across whole voxel faces (no electrical contact resistance): the conductivity is that of ideal contacts.",
+   "description": "A silver-filled conductive adhesive joint 25 µm thick (5 µm Ag spheres, 45 vol%, touching the electrodes: no matrix skin) carrying a rising current density. The silver's resistance rises with temperature (TCR 0.0038 1/K, from the resistivity of Ag at 293 and 400 K in Matula, J. Phys. Chem. Ref. Data 8 (1979) 1147, doi:10.1063/1.555614), and the joint's path to ambient is a thermal resistance of 1e-4 K·m²/W (guide 8.8). Computed on 70 × 70 × 50 voxels of 0.5 µm (66 s): 1.33 MS/m through the joint at 5e7 A/m² (29.7 °C); 3e8 A/m² settles at 467 °C with the conductivity fallen to 0.51 MS/m, the film itself only 1.4 K above its faces - the path to ambient sets the temperature; at 3.5e8 A/m² the steady state lies above 1000 °C (1512 °C extrapolated) and the sweep stops. As one resistor the joint has a TCR of 0.0038 1/K and 18 µΩ·mm² at 20 °C, so a set current runs away above J ≈ 1/√(TCR·R20·R_th) = 3.8e8 A/m². The silver spheres touch at the contact spots of a cured composite (guide 8.10), without an electrical contact resistance: the conductivity is that of clean contacts.",
    "form": {
     "name": "Joule heating · Ag-filled adhesive joint 25 µm, current up to thermal runaway",
     "matrix": {
@@ -2515,7 +2624,7 @@
   {
    "id": "fem_tim_alumina_bn",
    "name": "FEM · alumina + BN compound on a tetrahedral mesh fitted to the particles",
-   "description": "The conduction solved by finite elements on a tetrahedral mesh fitted to the particles (Simulation → Solver settings → Thermal conductivity, the default since 5.12.0, and Other conduction properties for the permittivity), with the finite volume on the voxels beside it ('Also solve with the other method'). Alumina spheres (4 µm, log-normal) 45 vol% with BN platelets (3 × 3 × 0.6 µm) 5 vol% in epoxy, 16 µm RVE, 64³ voxels of 0.25 µm; thermal conductivity and permittivity along z (k 30 / 60 / 0.2 W/m·K, library values). Result (about 1 min): the mesh holds 2.89 million tetrahedra; 8,770 lattice edges run from one particle straight into another through a film of resin thinner than a voxel (median 0.12 µm), carried as interface elements, and 137 pairs that the packing left overlapping by less than a voxel are met as touching particles (Overlapping particles → Separated, the default since 5.12.0). k_z 1.57 W/m·K by the FEM against 4.13 W/m·K by the finite volume; ε_r 6.02 against 6.00. With the overlaps merged into necks, as up to 5.11, k_z is 2.49. The two differ where the contrast is high and the particles are close: on the voxels two particles conduct into each other wherever two of their voxels touch, on the fitted mesh they are the exact shapes with the resin films between them. The same particles drawn on finer and finer grids (guide 7.2): the finite volume 4.69 → 3.64 W/m·K from 32³ to 128³ and still falling, the FEM 1.66 → 1.55. The permittivity, of low contrast, agrees within 1 %. Which value fits a material depends on its contacts: fillers wetted by the resin are nearer the FEM, fillers pressed or sintered into each other nearer the finite volume (or the finite volume with a contact resistance calibrated on a measurement). Method: conformal decomposition finite elements (D. R. Noble, E. P. Newren, J. B. Lechman, Int. J. Numer. Meth. Fluids 63 (2010) 725, doi:10.1002/fld.2095); films as thin-gap conduction (G. K. Batchelor, R. W. O'Brien, Proc. R. Soc. Lond. A 355 (1977) 313, doi:10.1098/rspa.1977.0100); the same values as FEniCSx on the same mesh (self-test).",
+   "description": "The conduction solved by finite elements on a tetrahedral mesh fitted to the particles (Simulation → Solver settings → Thermal conductivity, and Other conduction properties for the permittivity), with the finite volume on the voxels beside it ('Also solve with the other method'). Alumina spheres (4 µm, log-normal) 45 vol% with BN platelets (3 × 3 × 0.6 µm) 5 vol% in epoxy, 16 µm RVE, 64³ voxels of 0.25 µm; thermal conductivity and permittivity along z (k 30 / 60 / 0.2 W/m·K, library values). Result (about half a minute): the mesh holds 2.93 million tetrahedra; 11,002 lattice edges run from one particle straight into another through a film of resin thinner than a voxel (median 0.11 µm), carried as interface elements, and 135 pairs that the packing left overlapping by less than a voxel are met as touching particles. k_z 1.68 W/m·K by the FEM against 1.52 W/m·K by the finite volume, which carries the same resin films on the faces two particles share; ε_r 6.05 against 6.00. The same particles drawn on finer and finer grids (guide 7.2): the finite volume rises 1.43 → 1.55 W/m·K from 32³ to 128³, the FEM falls 1.72 → 1.65, and the value lies between them. Joined into one body where they touch (Touching and overlapping particles → Merged), the particles give 4.45 W/m·K on these voxels and 4.95 → 3.87 over the grids, still falling: the contact is then a voxel face. Which treatment fits a material depends on its contacts: fillers wetted by the resin keep the film; fillers sintered or pressed into each other have necks (Bonded contacts, guide 12.2). Method: conformal decomposition finite elements (D. R. Noble, E. P. Newren, J. B. Lechman, Int. J. Numer. Meth. Fluids 63 (2010) 725, doi:10.1002/fld.2095); films as thin-gap conduction (G. K. Batchelor, R. W. O'Brien, Proc. R. Soc. Lond. A 355 (1977) 313, doi:10.1098/rspa.1977.0100); the same values as FEniCSx on the same mesh (self-test).",
    "form": {
     "name": "TIM · alumina + BN on a tetrahedral mesh (FEM)",
     "matrix": {
@@ -2578,7 +2687,7 @@
   {
    "id": "fem_emc_elastic",
    "name": "FEM · EMC stiffness and CTE on a tetrahedral mesh fitted to the particles",
-   "description": "Elasticity and thermal expansion solved by finite elements on a tetrahedral mesh fitted to the particles (Simulation → Solver settings → Elasticity and CTE → Finite elements on a tetrahedral mesh fitted to the particles), with the voxel finite elements (FANS) beside it ('Also solve with the other method'). Fused silica spheres (4 µm, log-normal) 60 vol% in epoxy, 16 µm RVE, 48³ voxels of 0.33 µm. Result (about 1 min): 1.63 million tetrahedra; 6,041 edges cross a film of resin between two spheres thinner than the mesh (median 0.19 µm), carried as interface elements. E 14.8 GPa and α 16.8 ppm/K by the FEM against E 16.2 GPa and α 16.5 ppm/K by the voxel elements on the same structure, which carry the resin films between touching spheres in the elements beside a contact (5.17.3); the rest is the staircase of those elements along a slanted film. Up to 5.17.2 two spheres were bonded wherever two of their voxels touched: 21.7 GPa and 11.8 ppm/K here, 24.8 → 21.8 → 20.1 → 18.2 → 17.2 → 16.2 GPa from 32³ to 192³ and still falling, against the FEM's 15.4 → 15.0 → 14.8 GPa from 32³ to 64³ (guide 12.2); extrapolated to an infinitely fine grid the two met at 14.1-14.2 GPa. Against a measurement the FEM is the nearer one: glass spheres in epoxy at 23 to 50 vol% (Smith 1976; preset 'Measured benchmark') within −7 to +5 %, the voxel elements of the same grid 6 to 20 % high (15 to 35 % up to 5.17.2). Particles bonded over an area take a neck (Bonded contacts, guide 12.2). The Result Viewer shows the thermal stress in 3D on the mesh itself beside the voxel field. Interfaces are bonded (a cured compound at small strain). On the same mesh FEniCSx gives the same stiffness and thermal stress to twelve digits (self-test).",
+   "description": "Elasticity and thermal expansion solved by finite elements on a tetrahedral mesh fitted to the particles (Simulation → Solver settings → Elasticity and CTE → Finite elements on a tetrahedral mesh fitted to the particles), with the voxel finite elements (FANS) beside it ('Also solve with the other method'). Fused silica spheres (4 µm, log-normal) 60 vol% in epoxy, 16 µm RVE, 48³ voxels of 0.33 µm. Result (about half a minute): 1.63 million tetrahedra; 6,041 edges cross a film of resin between two spheres thinner than the mesh (median 0.19 µm), carried as interface elements. E 14.8 GPa and α 16.8 ppm/K by the FEM against E 16.2 GPa and α 16.5 ppm/K by the voxel elements on the same structure, which carry the resin films between touching spheres in the elements beside a contact (5.17.3); the rest is the staircase of those elements along a slanted film. Up to 5.17.2 two spheres were bonded wherever two of their voxels touched: 21.7 GPa and 11.8 ppm/K here, 24.8 → 21.8 → 20.1 → 18.2 → 17.2 → 16.2 GPa from 32³ to 192³ and still falling, against the FEM's 15.4 → 15.0 → 14.8 GPa from 32³ to 64³ (guide 12.2); extrapolated to an infinitely fine grid the two met at 14.1-14.2 GPa. Against a measurement the FEM is the nearer one: glass spheres in epoxy at 23 to 50 vol% (Smith 1976; preset 'Measured benchmark') within −7 to +5 %, the voxel elements of the same grid 6 to 20 % high (15 to 35 % up to 5.17.2). Particles bonded over an area take a neck (Bonded contacts, guide 12.2). The Result Viewer shows the thermal stress in 3D on the mesh itself beside the voxel field. Interfaces are bonded (a cured compound at small strain). On the same mesh FEniCSx gives the same stiffness and thermal stress to twelve digits (self-test).",
    "form": {
     "name": "EMC · E and CTE on a tetrahedral mesh (FEM)",
     "matrix": {
@@ -2623,7 +2732,7 @@
   {
    "id": "fem_graded_fibres",
    "name": "FEM · grains with thin fibres on a graded tetrahedral mesh",
-   "description": "A blend of very different sizes on the graded mesh (Simulation → Solver settings → Tetrahedral mesh → Graded): irregular alumina grains (3 µm) 50 vol% with copper fibres 0.3 µm thick and 3 µm long, 1 vol%, in epoxy; 9 µm RVE, 60³ voxels of 0.15 µm - a fibre is two voxels thick. The graded mesh halves its cells where a particle's surface runs through them until they are a quarter of that particle's smallest dimension: 0.075 µm at the fibres (finer than the voxel), up to 0.6 µm inside the grains and in open resin; 3.68 million tetrahedra (about 1 min with the finite volume beside it). k_z 1.82 W/m·K by the FEM against 4.59 W/m·K by the finite volume on the voxels, which sees a fibre as a two-voxel staircase and conducts wherever two voxels touch. The 303 pairs that the packing left overlapping by less than a voxel are met as touching particles (Overlapping particles → Separated, the default since 5.12.0); merged into necks, as up to 5.11, they give 3.10. What the graded mesh saves depends on where the fine particles are (guide 7.2): grains with 0.6 vol% fibres 20 times thinner needed 3.6 times fewer tetrahedra than the lattice mesh of the same finest cell and 14 times fewer one level finer - a resolution the lattice mesh did not reach on a 16 GB computer; a dense blend whose fines fill the gaps between the coarse particles everywhere saved 15 to 30 %, since there the surfaces are everywhere.",
+   "description": "A blend of very different sizes on the graded mesh (Simulation → Solver settings → Tetrahedral mesh → Graded): irregular alumina grains (3 µm) 50 vol% with copper fibres 0.3 µm thick and 3 µm long, 1 vol%, in epoxy; 9 µm RVE, 60³ voxels of 0.15 µm - a fibre is two voxels thick. The graded mesh halves its cells where a particle's surface runs through them until they are a quarter of that particle's smallest dimension: 0.075 µm at the fibres (finer than the voxel), up to 0.6 µm inside the grains and in open resin; 3.70 million tetrahedra (about half a minute with the finite volume beside it). k_z 1.88 W/m·K by the FEM against 1.65 W/m·K by the finite volume on the voxels with their resin films, which sees a fibre as a two-voxel staircase. The 269 pairs that the packing left overlapping by less than a voxel are met as touching particles. What the graded mesh saves depends on where the fine particles are (guide 7.2): grains with 0.6 vol% fibres 20 times thinner needed 3.6 times fewer tetrahedra than the lattice mesh of the same finest cell and 14 times fewer one level finer - a resolution the lattice mesh did not reach on a 16 GB computer; a dense blend whose fines fill the gaps between the coarse particles everywhere saved 15 to 30 %, since there the surfaces are everywhere.",
    "form": {
     "name": "Grains with thin fibres on a graded tetrahedral mesh (FEM)",
     "matrix": {
@@ -2851,7 +2960,7 @@
   {
    "id": "fem_contacts_silver",
    "name": "FEM · contacts between particles · Ag 35 vol% in epoxy (heat, current, stiffness)",
-   "description": "One network of contacts for every property (Solver settings → Contacts between particles, guide 8.10). Silver spheres 5 µm at 35 vol% in epoxy, 22.5 µm RVE, 36³; the thermal and electrical conductivity and the elasticity on the tetrahedral FEM. Auto takes the closest pairs as the contacts of a cured composite, Z = 6 φ / φ_m = 3.3 per particle (silver flocculates in the resin and the cure presses it together): k 6.29 W/m·K, σ 7.7·10⁵ S/m, E 9.07 GPa, α 37.5 ppm/K (about 50 s). The silver network carries heat as it carries current - Wiedemann–Franz, L₀σT = 5.6 W/m·K, the resin the rest - and load through its bonded spots. With the arrangement as drawn (Only the pairs drawn touching: 0.03 contacts per particle, every pair a resin gap apart) the same structure gives k 0.62 W/m·K, an insulator (3·10⁻¹³ S/m), E 6.99 GPa and α 41.0 ppm/K. A contact resistance R_c,e or R_c (Structure tab) carries an oxide or a lubricant on the flakes of a real paste.",
+   "description": "One network of contacts for every property (Solver settings → Contacts between particles, guide 8.10). Silver spheres 5 µm at 35 vol% in epoxy, 22.5 µm RVE, 36³; the thermal and electrical conductivity and the elasticity on the tetrahedral FEM. Auto takes the closest pairs as the contacts of a cured composite, Z = 6 φ / φ_m = 3.3 per particle (silver flocculates in the resin and the cure presses it together): k 6.32 W/m·K, σ 7.7·10⁵ S/m, E 9.07 GPa, α 37.5 ppm/K (about 50 s). The silver network carries heat as it carries current - Wiedemann–Franz, L₀σT = 5.6 W/m·K, the resin the rest - and load through its bonded spots. With the arrangement as drawn (Only the pairs drawn touching: 0.03 contacts per particle, every pair a resin gap apart) the same structure gives k 0.62 W/m·K, an insulator (3·10⁻¹³ S/m), E 6.99 GPa and α 41.0 ppm/K. A contact resistance R_c,e or R_c (Structure tab) carries an oxide or a lubricant on the flakes of a real paste.",
    "form": {
     "name": "FEM · contacts between particles · Ag 35 vol% in epoxy",
     "matrix": {
@@ -3137,7 +3246,7 @@
      }
     ]
    },
-   "description": "A literature solution reproduced. Spheres of 4 µm, 20 times as conducting as the matrix, at 5 vol% (one sphere per periodic cell), with an interfacial thermal resistance R on their surface. D. P. H. Hasselman and L. F. Johnson (J. Compos. Mater. 21 (1987) 508, doi:10.1177/002199838702100602) give the conductivity of dilute spheres with an interface of conductance 1/R through α = R k_m / a (a the radius). The preset is a DOE over R = 0, 1e-6 and 2e-6 m²K/W (α 0, 0.5, 1); it opens in the DOE tab. Result (seconds per case, 70³): α 0: 1.1357 against 1.1355 (+0.02 %); α 0.5: 1.0326 against 1.0325 (+0.01 %); α 1: 0.9977 against 0.9976 (+0.01 %). At α = 1 the sphere is nearly invisible, k ≈ k_m. The resistance sits on the sphere's own surface on the tetrahedral mesh (the thermal conductivity's default since 5.12.0; on the voxel faces with the finite volume, scaled by the ratio of the sphere's area to that of its staircase: 1.1363 / 1.0311 / 0.9960). Domain → Periodic array is on."
+   "description": "A literature solution reproduced. Spheres of 4 µm, 20 times as conducting as the matrix, at 5 vol% (one sphere per periodic cell), with an interfacial thermal resistance R on their surface. D. P. H. Hasselman and L. F. Johnson (J. Compos. Mater. 21 (1987) 508, doi:10.1177/002199838702100602) give the conductivity of dilute spheres with an interface of conductance 1/R through α = R k_m / a (a the radius). The preset is a DOE over R = 0, 1e-6 and 2e-6 m²K/W (α 0, 0.5, 1); it opens in the DOE tab. Result (seconds per case, 70³): α 0: 1.1357 against 1.1355 (+0.02 %); α 0.5: 1.0326 against 1.0325 (+0.01 %); α 1: 0.9977 against 0.9976 (+0.01 %). At α = 1 the sphere is nearly invisible, k ≈ k_m. The resistance sits on the sphere's own surface on the tetrahedral mesh (on the voxel faces with the finite volume, scaled by the ratio of the sphere's area to that of its staircase: 1.1363 / 1.0311 / 0.9960). Domain → Periodic array is on."
   },
   {
    "id": "bench_maxwell_garnett",
@@ -3743,7 +3852,7 @@
      }
     ]
    },
-   "description": "The example of the Sensitivity Analysis tab. Four inputs of an alumina-filled epoxy are varied together over a 24-case Latin hypercube - the alumina content (20-50 vol%), the particle diameter (6-14 µm), the filler's and the matrix's conductivity - and the thermal conductivity of every case is computed (60 µm RVE, 48³ voxels; the thermal conductivity on the tetrahedral FEM, about 20 s per case, 8 min for the study one case after another). Create the study on the DOE tab, then open Sensitivity Analysis, choose Thermal conductivity and press Analyse. Result (MPSim 5.12.0, guide chapter 28A): the content leads in all 25 measures and takes part in 62 % of the variance (Sobol S_T on a Gaussian process, cross-validated Q² 0.98); the matrix conductivity follows (consensus 0.73, S_T 0.39), then the diameter (0.17) and the filler's conductivity (0.14, S_T 0.02): with a filler 14-230 times the resin, the heat crosses the resin films between the particles, so the resin's conductivity counts and the filler's hardly. Content × matrix conductivity is the one interaction three of five measures find (PCE S₂ 0.014, ANOVA p = 1.1e-6): the resin's conductivity matters more at a high loading. Interactions carry 3 % of the variance; the 25 measures agree with Kendall's W = 0.88. (On the voxels, MPSim 5.11 found the filler's conductivity weighing more: consensus 0.25 against the matrix's 0.44.) The realised contents and diameters of the generated structures are the inputs (they differ from the targets by up to a few per cent)."
+   "description": "The example of the Sensitivity Analysis tab. Four inputs of an alumina-filled epoxy are varied together over a 24-case Latin hypercube - the alumina content (20-50 vol%), the particle diameter (6-14 µm), the filler's and the matrix's conductivity - and the thermal conductivity of every case is computed (60 µm RVE, 48³ voxels; the thermal conductivity on the tetrahedral FEM, about 10 s per case, 4 min for the study one case after another). Create the study on the DOE tab, then open Sensitivity Analysis, choose Thermal conductivity and press Analyse. Result (MPSim 5.12.0, guide chapter 28A): the content leads in all 25 measures and takes part in 62 % of the variance (Sobol S_T on a Gaussian process, cross-validated Q² 0.98); the matrix conductivity follows (consensus 0.73, S_T 0.39), then the diameter (0.17) and the filler's conductivity (0.14, S_T 0.02): with a filler 14-230 times the resin, the heat crosses the resin films between the particles, so the resin's conductivity counts and the filler's hardly. Content × matrix conductivity is the one interaction three of five measures find (PCE S₂ 0.014, ANOVA p = 1.1e-6): the resin's conductivity matters more at a high loading. Interactions carry 3 % of the variance; the 25 measures agree with Kendall's W = 0.88. (On the voxels, MPSim 5.11 found the filler's conductivity weighing more: consensus 0.25 against the matrix's 0.44.) The realised contents and diameters of the generated structures are the inputs (they differ from the targets by up to a few per cent)."
   },
   {
    "id": "bench_dem_kd",
@@ -3872,6 +3981,683 @@
     "ref": "Boyer et al. 2011"
    },
    "description": "Against a published measurement. 500 spheres of 10 µm (the particle dynamics draws them with a CV of 0.1: equal spheres order into sliding layers) at 50 vol% in a Newtonian liquid of 1 Pa·s, sheared at 10 1/s to a strain of 10 (the mean over the second half): lubrication between close surfaces with a roughness of 5 nm, contact springs, no attraction. Friction coefficient 0.25 (the default). F. Boyer, É. Guazzelli and O. Pouliquen (Phys. Rev. Lett. 107 (2011) 188301, doi:10.1103/PhysRevLett.107.188301) measured non-Brownian spheres in a viscous liquid under imposed pressure and gave the shear viscosity as eq. (8), with μ1 0.32, μ2 0.7, I0 0.005 and φm 0.585: 31.9 at 50 vol%. Result (about 5 min): 22.9 ± 1.2 (-28.29 %). At 40 / 55 vol% the law gives 7.39 / 145, the particle dynamics 6.09 / 104 with friction 0.25 and 6.45 / 409 with 0.5 (30.3 at 50 vol%): no single coefficient follows the law over the three loadings. Earlier versions gave this law as 20.7 at 50 vol% and chose 0.25 with it - an evaluation without the (μ2 − μ1) part of the contact term."
+  },
+  {
+   "id": "bench_sinter_kuczynski",
+   "name": "Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C",
+   "description": "A measurement reproduced with nothing fitted. G. C. Kuczynski (JOM 1 (1949) 169, doi:10.1007/BF03398090) sintered copper spheres on a copper plate and measured the neck under each. This preset is his longest run: a sphere of 45 µm radius, 16.5 h at 800 °C, neck radius 13.6 µm. A sphere of radius a on a plate has the same gap around its neck as two spheres of radius 2a in contact, so the model is one cell of a periodic array of 180 µm spheres. Diffusion constants, surface energy and dihedral angle are the published ones of the library's copper. Result (about 3 min): neck radius 12.4 µm (−9 %), linear shrinkage 0.30 %. The seven measured necks (radius 11-53 µm, 0.5-16.5 h; table as reprinted by Mori et al. 1986, doi:10.2497/jjspm.33.291) come out at 6.6 / 6.3 / 6.1 / 4.2 / 8.9 / 9.3 / 12.4 µm against 8 / 7 / 6 / 3.6 / 10 / 9 / 13.6 (−17 to +16 %, −4 % on average; self-test).",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu spheres",
+      "shape": "sphere",
+      "size": {
+       "d": 180,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "mono"
+      },
+      "fraction": {
+       "value": 52.203,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 180.18,
+     "voxel_um": 4.5045,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "periodic_array": true,
+     "sint_start_C": 800,
+     "sint_hold_C": 800,
+     "sint_hold_min": 990
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "z"
+    },
+    "name": "Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Kuczynski 1949"
+   }
+  },
+  {
+   "id": "bench_sinter_wilson",
+   "name": "Benchmark · Wilson & Shewmon: shrinkage of 145 µm copper spheres at 905 °C",
+   "description": "A measurement approached with nothing fitted. T. L. Wilson and P. G. Shewmon (Trans. AIME 236 (1966) 48; values read from the replot in Moriyoshi and Komatsu 1978, doi:10.2109/jcersj1950.86.991_130) followed the shrinkage of loose copper spheres of 145 µm at 905 °C for 108 h. The preset packs such spheres, lets them settle to 62 vol% (assumed) and sinters them with the published constants of the library's copper. Result (333 spheres, about 2 min): linear shrinkage 0.19 / 0.36 / 0.54 / 0.86 / 1.58 % after 1 / 4 / 10 / 28 / 108 h, against 0.24 / 0.37 / 0.50 / 0.69 / 1.09 measured (-23 to +44 % over the seven measured times). The computed curve is steeper than the measured one. At 750 °C the same constants give about 3 times the measured shrinkage. Look at the shrinkage in the Sintering section of the Result Viewer; the conductivity is solved as well.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu spheres",
+      "shape": "sphere",
+      "size": {
+       "d": 145,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "mono"
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 1150,
+     "voxel_um": 11.5,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_start_C": 905,
+     "sint_hold_C": 905,
+     "sint_hold_min": 6480
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "z"
+    },
+    "name": "Benchmark · Wilson & Shewmon: shrinkage of 145 µm copper spheres at 905 °C"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Wilson & Shewmon 1966"
+   }
+  },
+  {
+   "id": "bench_sinter_koh",
+   "name": "Benchmark · DOE · Koh & Fortini: conductivity of sintered copper at three porosities",
+   "description": "Conductivity against density, which needs no sintering rate. J. C. Y. Koh and A. Fortini (Int. J. Heat Mass Transfer 16 (1973) 2013, doi:10.1016/0017-9310(73)90104-X) measured sintered copper powder of three porosities e and gave k/k_solid = (1 − e)/(1 + 11 e²). The preset is a DOE that stops the sintering of 20 µm copper spheres at the three densities, starting from 58 vol%, and solves the thermal conductivity with every neck at its own size. Result (about 3 min a case at most): 0.250 / 0.590 / 0.768 of copper's conductivity at porosities of 0.385 / 0.203 / 0.093, against 0.234 / 0.548 / 0.828 (+7 % / +8 % / -7 %). The powder's density before sintering is not published; 58 vol% is assumed, and a denser start gives thinner necks at the same final density (60 vol%: 0.18 at a porosity of 0.385).",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu spheres",
+      "shape": "sphere",
+      "size": {
+       "d": 20,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "mono"
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 150,
+     "voxel_um": 1.5,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_start_C": 1000,
+     "sint_hold_C": 1000,
+     "sint_hold_min": 10000000.0,
+     "sint_green": 58,
+     "sint_stop": 79.7
+    },
+    "analyses": {
+     "thermal": true
+    },
+    "options": {
+     "directions": "xyz"
+    },
+    "name": "Benchmark · DOE · Koh & Fortini: conductivity of sintered copper at three porosities"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Koh & Fortini 1973"
+   },
+   "doe": {
+    "name": "Koh & Fortini · conductivity over porosity",
+    "design": "full",
+    "edge": "fixed",
+    "parameters": [
+     {
+      "path": "rve.sint_stop",
+      "label": "Sintering: relative density at which it stops",
+      "unit": "%",
+      "values": [
+       61.5,
+       79.7,
+       90.7
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "bench_sinter_ag_ink",
+   "name": "Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024",
+   "description": "Two constants fitted, three temperatures predicted. H. Park et al. (Materials 17 (2024) 978, doi:10.3390/ma17050978) heated films of a 50 nm silver ink for 30 min at 150-350 °C and measured the resistivity. The mobility and the activation energy (surface and grain-boundary diffusion taken as equally fast) were set with the values at 150 and 250 °C; 200, 300 and 350 °C were left out. The preset is a DOE over the five temperatures (about 4 min a case at most); compare the conductivity along x and y, in the plane of the film. Result: 30.6 / 13.3 / 6.8 / 2.6 / 2.3 µΩ·cm at 150 / 200 / 250 / 300 / 350 °C, against 30.4 / 15.7 / 7.1 / 2.6 / 2.6 measured (+1 % / -16 % / -4 % / -1 % / -13 %). The 55 vol% of silver once dried and the 5 contacts per particle are assumptions (guide 14B.5). At 350 °C the run reaches the model's density limit of 95 %; the paper saw grains of 300-400 nm from 300 °C on, a coarsening these constants leave out.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "ag_ink_ht",
+      "name": "Ag 50 nm",
+      "shape": "sphere",
+      "size": {
+       "d": 50,
+       "unit": "nm"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.2
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 0.5,
+     "voxel_um": 0.00625,
+     "auto_enlarge": false,
+     "quality": "fast",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_start_C": 250,
+     "sint_ramp": 0,
+     "sint_hold_C": 250,
+     "sint_hold_min": 30,
+     "sint_constraint": "film",
+     "sint_green": 55,
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem"
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "xyz"
+    },
+    "name": "Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Park et al. 2024"
+   },
+   "doe": {
+    "name": "Silver ink · temperature",
+    "design": "full",
+    "edge": "fixed",
+    "parameters": [
+     {
+      "path": "rve.sint_hold_C",
+      "label": "Sintering: hold temperature",
+      "unit": "°C",
+      "values": [
+       150,
+       200,
+       250,
+       300,
+       350
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "bench_sinter_vagnon",
+   "name": "Benchmark · Vagnon et al.: necks and neighbours in a copper powder seen by synchrotron tomography",
+   "description": "A copper powder watched while it sinters. A. Vagnon et al. (Acta Mater. 56 (2008) 1084, doi:10.1016/j.actamat.2007.11.008) heated copper spheres of 40-60 µm in a capillary and measured density, necks and neighbours by synchrotron tomography. The preset packs 428 such spheres and follows the paper's temperature (4.5 h at 1040-1070 °C). One number is fitted, a rate factor of 2.5 on the published diffusion constants of copper, to the density curve. Result (about 1 min): the necks reach 0.391 / 0.440 / 0.471 of the particle radius at the three times measured, against 0.395 / 0.435 / 0.475 (−1 %, +1 %, −0.8 %), and 7.6 neighbours per particle at the end against 8.9. The packing starts at 62 % where the paper's part of the capillary had about 70 %: densities are compared as ratios. Necks below 0.36 of the radius were beyond the tomography.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu 40-60 µm",
+      "shape": "sphere",
+      "size": {
+       "d": 50,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.115
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 430,
+     "voxel_um": 4.3,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "table",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 2.5,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_table": "0 20\n30 840\n37.2 840\n51 1040\n228 1040\n234 1050\n273 1050\n288 1070\n321 1070",
+     "sint_green": 66
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "z"
+    },
+    "name": "Benchmark · Vagnon et al.: necks and neighbours in a copper powder seen by synchrotron tomography"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Vagnon et al. 2008"
+   }
+  },
+  {
+   "id": "bench_sinter_olmos",
+   "name": "Benchmark · DOE · Olmos et al.: copper powder with 0-30 % of alumina that does not sinter",
+   "description": "A metal powder with a ceramic that does not sinter. L. Olmos, C. L. Martin and D. Bouvard (Powder Technol. 190 (2009) 134, doi:10.1016/j.powtec.2008.04.057) mixed copper of 35 µm with alumina spheres of the same size and sintered it for 2 h at 1000 °C. The DOE varies the alumina share. Alumina is far too slow at that temperature and becomes an inert inclusion by itself. The rate factor (3.7) is fitted to pure copper; the mixtures are predictions. Result (about 2 min a case at most): density after the hold over that at its start 1.104 / 1.092 / 1.077 / 1.059 for 0 / 10 / 20 / 30 % alumina, against 1.105 / 1.088 / 1.055 / 1.035 (−0.1 %, +0.3 %, +2 %, +2 %). The direction is right, but the real alumina holds back more: with 20 % of it the powder gained 5.5 % in density, 7.7 % computed.",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu",
+      "name": "Cu 35 µm",
+      "shape": "sphere",
+      "size": {
+       "d": 35,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.4
+      },
+      "fraction": {
+       "value": 28,
+       "basis": "vol"
+      }
+     },
+     {
+      "material_id": "al2o3",
+      "name": "Al₂O₃ 35 µm",
+      "shape": "sphere",
+      "size": {
+       "d": 35,
+       "unit": "um"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.4
+      },
+      "fraction": {
+       "value": 7,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 390,
+     "voxel_um": 3.9,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 30,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 3.7,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_start_C": 25,
+     "sint_hold_C": 1000,
+     "sint_hold_min": 120,
+     "sint_green": 66
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "z"
+    },
+    "name": "Benchmark · DOE · Olmos et al.: copper powder with 0-30 % of alumina that does not sinter"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Olmos et al. 2009"
+   },
+   "doe": {
+    "name": "Copper with alumina · share of alumina",
+    "design": "full",
+    "edge": "fixed",
+    "parameters": [
+     {
+      "path": "mix.1",
+      "label": "Al₂O₃: share of the powder",
+      "unit": "% of filler",
+      "values": [
+       0,
+       10,
+       20,
+       30
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "bench_sinter_alumina",
+   "name": "Benchmark · Wonisch et al.: 150 nm alumina at 1150 °C, its grains growing",
+   "description": "Sintering that slows down because the grains grow. A. Wonisch et al. (Acta Mater. 55 (2007) 5187, doi:10.1016/j.actamat.2007.05.038) sintered 150 nm alumina, 67 % dense at the start, at 1150 °C. Grain-boundary diffusion, surface energy and grain growth are the paper's; the rate factor (3.9) is fitted to the density. Result (598 particles, about 1 min): relative density 0.727 / 0.798 / 0.834 after 500 / 2500 / 10 000 s against 0.724 / 0.791 / 0.843 measured, while the mean grain grows 2.6 times. Without growth the same powder would pass 90 %. Choose 'shrinks along z only' to see how much less a film on a substrate densifies (guide 14B.5).",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "al2o3",
+      "name": "Al₂O₃ 150 nm",
+      "shape": "sphere",
+      "size": {
+       "d": 150,
+       "unit": "nm"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.3
+      },
+      "fraction": {
+       "value": 35,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 1.5,
+     "voxel_um": 0.015,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "free",
+     "sint_contacts": 5,
+     "sint_rate": 3.9,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_start_C": 1150,
+     "sint_hold_C": 1150,
+     "sint_hold_min": 166.7,
+     "sint_green": 67
+    },
+    "analyses": {
+     "thermal": true
+    },
+    "options": {
+     "directions": "z"
+    },
+    "name": "Benchmark · Wonisch et al.: 150 nm alumina at 1150 °C, its grains growing"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Wonisch et al. 2007"
+   }
+  },
+  {
+   "id": "bench_sinter_cu_paste",
+   "name": "Benchmark · DOE · copper paste of 100-500 nm sintered in hydrogen at 225-300 °C against Ishikawa et al. 2018",
+   "description": "A low-temperature copper paste whose densities are fitted. D. Ishikawa et al. (ESTC 2018, doi:10.1109/ESTC.2018.8546455; Trans. JIEP 13 (2020) E19-017, doi:10.5104/jiepeng.13.E19-017-1) sintered 100-500 nm copper in hydrogen without pressure. The papers give no size distribution and no density before sintering; the preset assumes 70 % of 450 nm and 30 % of 120 nm, dried to 70 vol%, shrinking along the thickness only. The particles grow while they sinter, which brings the density to a stop (78 % after one hour and after eight at 300 °C). Mobility and activation energy are fitted to six densities; the ratio of the two diffusions (10) is assumed. Result (1993 particles, a few minutes a case): density 0.72 / 0.75 / 0.78 after 60 min at 225 / 250 / 300 °C against 0.72 / 0.75 / 0.78, resistivity in the plane 5.8 / 4.5 / 3.8 µΩ·cm against 4.3 at 300 °C (−11 %; not fitted). Fit your own paste with its own sizes and dried density (guide 14B.5).",
+   "form": {
+    "matrix": {
+     "material_id": "air"
+    },
+    "phases": [
+     {
+      "material_id": "cu_paste_h2",
+      "name": "Cu 450 nm",
+      "shape": "sphere",
+      "size": {
+       "d": 450,
+       "unit": "nm"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.15
+      },
+      "fraction": {
+       "value": 24.5,
+       "basis": "vol"
+      }
+     },
+     {
+      "material_id": "cu_paste_h2",
+      "name": "Cu 120 nm",
+      "shape": "sphere",
+      "size": {
+       "d": 120,
+       "unit": "nm"
+      },
+      "dist": {
+       "type": "lognormal",
+       "cv": 0.2
+      },
+      "fraction": {
+       "value": 10.5,
+       "basis": "vol"
+      }
+     }
+    ],
+    "rve": {
+     "auto": false,
+     "L_um": 2.6,
+     "voxel_um": 0.026,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1,
+     "arrangement": "sintered",
+     "sint_mode": "steps",
+     "sint_ramp": 0,
+     "sint_constraint": "film",
+     "sint_contacts": 5,
+     "sint_rate": 1,
+     "sint_pressure_MPa": 0,
+     "sint_solver": "fem",
+     "sint_start_C": 300,
+     "sint_hold_C": 300,
+     "sint_hold_min": 60,
+     "sint_green": 70
+    },
+    "analyses": {
+     "electrical": true
+    },
+    "options": {
+     "directions": "xyz"
+    },
+    "name": "Benchmark · DOE · copper paste of 100-500 nm sintered in hydrogen at 225-300 °C against Ishikawa et al. 2018"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Ishikawa et al. 2018"
+   },
+   "doe": {
+    "name": "Copper paste · temperature",
+    "design": "full",
+    "edge": "fixed",
+    "parameters": [
+     {
+      "path": "rve.sint_hold_C",
+      "label": "Sintering: hold temperature",
+      "unit": "°C",
+      "values": [
+       225,
+       250,
+       300
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "bench_cure_jorgensen",
+   "name": "Benchmark · epoxy cured in an oven: temperature and strain against Jørgensen et al. 2024",
+   "description": "A published cure recomputed from the oven's temperature alone. J. K. Jørgensen et al. (Polymers 16 (2024) 2435, doi:10.3390/polym16172435; data doi:10.5281/zenodo.11395720) cured 4 mm of an infusion epoxy in an oven with a thermometer and a fibre-optic strain sensor inside. This is their cure of 6 h at 50 °C followed by 80 °C; the table holds the oven's record in 24 points. Result (seconds): strain at the end -0.603 % against −0.603 % measured (chemical -0.35, thermal -0.25), hottest 85.5 °C against 82.7, the resin's temperature within 0.8 K rms, Tg 82 °C at a conversion of 0.975. It is the best of the eight cures of the paper; over all eight the final strain misses by 7 % on average and 15 % at most. The resin's constants come from the same paper, so this checks the program, not the prediction for an unknown resin.",
+   "form": {
+    "matrix": {
+     "material_id": "epoxy_infusion",
+     "name": "Epoxy"
+    },
+    "phases": [],
+    "rve": {
+     "auto": false,
+     "L_um": 10,
+     "voxel_um": 0.625,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1
+    },
+    "analyses": {
+     "cure": true
+    },
+    "options": {
+     "directions": "z",
+     "cure": {
+      "mode": "table",
+      "table": "0 20.9\n15 22.5\n30 40.5\n42 52.5\n44 53\n58 49.6\n341 50.1\n345 52.7\n356 67.2\n366 77.7\n373 83.7\n376 83.8\n387 80.4\n410 80.2\n730 80.7\n772.1 56.4\n811.1 43.3\n857.1 35\n926.1 28.9\n1017.1 25.9\n1283.1 22.6\n1284.1 21\n1297.1 20.3\n1545.1 20.7",
+      "thickness_mm": 4,
+      "h_conv": 15,
+      "composite": false
+     }
+    },
+    "name": "Benchmark · epoxy cured in an oven: temperature and strain against Jørgensen et al. 2024"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Jørgensen et al. 2024"
+   }
+  },
+  {
+   "id": "bench_cure_hwang",
+   "name": "Benchmark · DOE · cure of an epoxy moulding compound at 145-190 °C against Hwang & Chang 2005",
+   "description": "The conversion of an epoxy moulding compound over time at four temperatures. S.-J. Hwang and Y.-S. Chang (J. Polym. Sci. Part B 43 (2005) 2392, doi:10.1002/polb.20540) measured it by calorimetry and gave the constants of the Kamal-Sourour law. The DOE runs the four temperatures with those constants. Result (seconds): the computed curves lie within 1.6 / 2.6 / 1.3 / 0.5 % of the measured points on average at 145 / 160 / 175 / 190 °C. The constants come from the same measurement, so this checks the program and shows how fast such a compound cures: at 175 °C 60 % after 20 s, 96 % after 100 s.",
+   "form": {
+    "matrix": {
+     "material_id": "epoxy_hwang"
+    },
+    "phases": [],
+    "rve": {
+     "auto": false,
+     "L_um": 10,
+     "voxel_um": 0.625,
+     "auto_enlarge": false,
+     "quality": "standard",
+     "seed": 1
+    },
+    "analyses": {
+     "cure": true
+    },
+    "options": {
+     "directions": "z",
+     "cure": {
+      "mode": "steps",
+      "start_C": 175,
+      "ramp": 0,
+      "hold_C": 175,
+      "hold_min": 6.67,
+      "cool": 0,
+      "thickness_mm": 0.5,
+      "h_conv": 0,
+      "composite": false
+     }
+    },
+    "name": "Benchmark · DOE · cure of an epoxy moulding compound at 145-190 °C against Hwang & Chang 2005"
+   },
+   "benchmark": {
+    "kind": "measured",
+    "ref": "Hwang & Chang 2005"
+   },
+   "doe": {
+    "name": "Moulding compound · cure temperature",
+    "design": "full",
+    "edge": "fixed",
+    "parameters": [
+     {
+      "path": "options.cure.hold_C",
+      "label": "Curing: hold temperature",
+      "unit": "°C",
+      "values": [
+       145,
+       160,
+       175,
+       190
+      ]
+     }
+    ]
+   }
   }
  ]
 }

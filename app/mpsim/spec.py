@@ -45,6 +45,7 @@ ANALYSES = {
     "grains":       ("Grain and filler analysis", "Structure analysis"),
     "viscosity":    ("Viscosity and flowability (uncured compound)", "Rheology"),
     "moisture":     ("Moisture uptake, diffusion and swelling", "Reliability"),
+    "cure":         ("Curing (conversion, exotherm, glass transition, shrinkage)", "Process"),
     # coupled analyses of a thin film (v5.6)
     "thermomech":   ("Thermal stress and warpage (heat flow coupled to stress)", "Multiphysics"),
     "joule":        ("Joule heating (current coupled to temperature)", "Multiphysics"),
@@ -221,6 +222,93 @@ def _thermomech(tm, errors):
                 "thickness_um": _num(sub.get("thickness_um", 775.0), "substrate thickness", 1e-3, 1e6)}
     except ValueError as e:
         errors.append(str(e))
+    return out
+
+
+def _profile(v, what, errors):
+    """A temperature profile, [[minute, deg C], ...]: a table of pairs (lines "minute temperature"), or start, ramp
+    (deg C/min, 0 = at once), hold, and for a cure the cooling back (cool, deg C/min; 0 = the profile ends hot)."""
+    try:
+        tab = v.get("table")
+        if isinstance(tab, str) and tab.strip():
+            if "\n" not in tab.strip():
+                tab = tab.replace(";", "\n")                          # pairs on one line, separated by semicolons
+            rows = [[float(x) for x in ln.replace(",", " ").replace(";", " ").split()] for ln in tab.splitlines() if ln.strip()]
+            if any(len(r) != 2 for r in rows):
+                raise ValueError(f"{what}: every line of the table is a time (min) and a temperature (°C)")
+            tab = rows
+        if tab:
+            p = [[_num(a, f"{what}: time", 0.0, 1e7), _num(b, f"{what}: temperature", -273.0, 4000.0)] for a, b in tab]
+            if len(p) < 2 or any(b[0] < a[0] for a, b in zip(p, p[1:])) or p[-1][0] <= p[0][0]:
+                raise ValueError(f"{what}: the table needs two or more lines with growing times")
+            if len(p) > 5000:
+                raise ValueError(f"{what}: at most 5000 lines")
+            return [[a - p[0][0], b] for a, b in p]
+        T0 = _num(v.get("start_C", 25.0), f"{what}: start temperature", -273.0, 4000.0)
+        T1 = _num(v.get("hold_C"), f"{what}: hold temperature", -273.0, 4000.0)
+        r = _num(v.get("ramp", 10.0) or 0.0, f"{what}: heating rate", 0.0, 1e6)
+        hold = _num(v.get("hold_min"), f"{what}: hold time", 0.0, 1e7)
+        c = _num(v.get("cool", 0.0) or 0.0, f"{what}: cooling rate", 0.0, 1e6)
+        p = [[0.0, T0]] if r > 0 and T1 != T0 else [[0.0, T1]]
+        if len(p) and p[0][1] != T1:
+            p.append([abs(T1 - T0) / r, T1])
+        p.append([p[-1][0] + hold, T1])
+        if c > 0:
+            p.append([p[-1][0] + abs(T1 - 25.0) / c, 25.0])
+        if p[-1][0] <= 0:
+            raise ValueError(f"{what}: the profile has no duration")
+        return [q for k, q in enumerate(p) if k == 0 or q[0] > p[k - 1][0]]
+    except (TypeError, ValueError) as e:
+        errors.append(str(e) if isinstance(e, ValueError) else f"{what}: the profile could not be read")
+        return [[0.0, 25.0], [1.0, 25.0]]
+
+
+def _sintered(rv, errors):
+    """The arrangement after sintering (solvers/sinter.py): the paste's liquid leaves (sint_green: the solids content then,
+    vol%; none = as dense as the spheres pack), the dried powder touches at sint_contacts per particle, and necks grow over
+    the profile, the body free to shrink, a film (along z only) or fixed, under an outer pressure; sint_rate multiplies the
+    materials' diffusion, sint_stop ends the process at a relative density (%)."""
+    p = {k: rv.get("sint_" + k) for k in ("start_C", "ramp", "hold_C", "hold_min", "table")}
+    if rv.get("sint_mode") == "steps":
+        p["table"] = None
+    d = {"start_C": 25.0, "ramp": 10.0, "hold_C": 250.0, "hold_min": 30.0}
+    p = {k: (d.get(k) if v in (None, "") else v) for k, v in p.items()}
+    out = {"sint_" + k: v for k, v in p.items()}
+    out["sint_mode"] = "table" if p.get("table") else "steps"
+    out["sint_profile"] = _profile(p, "Sintering", errors)
+    try:
+        out["sint_green"] = _num(rv.get("sint_green"), "solids content after the liquid has left", 1.0, 95.0, allow_none=True)
+        out["sint_rate"] = _num(rv.get("sint_rate", 1.0) if rv.get("sint_rate") not in (None, "") else 1.0, "sintering rate factor", 1e-9, 1e9)
+        out["sint_stop"] = _num(rv.get("sint_stop"), "relative density that ends the sintering", 1.0, 95.0, allow_none=True)
+        out["sint_contacts"] = _num(rv.get("sint_contacts", 5.0) if rv.get("sint_contacts") not in (None, "") else 5.0,
+                                    "contacts per particle of the dried powder", 0.0, 6.0)
+        out["sint_pressure_MPa"] = _num(rv.get("sint_pressure_MPa", 0.0) or 0.0, "pressure during the sintering", 0.0, 1e4)
+    except ValueError as e:
+        errors.append(str(e))
+        for k, v in (("sint_green", None), ("sint_rate", 1.0), ("sint_stop", None), ("sint_contacts", 5.0), ("sint_pressure_MPa", 0.0)):
+            out.setdefault(k, v)
+    out["sint_constraint"] = rv.get("sint_constraint") if rv.get("sint_constraint") in ("free", "film", "fixed") else "free"
+    # the solves after it: "fem" the tetrahedral mesh, which cuts every neck at its own size (default); "voxel" the methods
+    # of the Simulation tab (right where a neck's radius spans five voxels or more)
+    out["sint_solver"] = "voxel" if rv.get("sint_solver") == "voxel" else "fem"
+    return out
+
+
+def _cure(cu, errors):
+    """The cure analysis (solvers/curing.py): the oven's profile, the part's thickness (heated from both faces) and the
+    heat transfer from the oven's air (0: the faces at the oven's temperature)."""
+    d = {"start_C": 25.0, "ramp": 5.0, "hold_C": 150.0, "hold_min": 60.0, "cool": 5.0}
+    p = {k: (d.get(k) if cu.get(k) in (None, "") else cu.get(k)) for k in ("start_C", "ramp", "hold_C", "hold_min", "cool", "table")}
+    if cu.get("mode") == "steps":
+        p["table"] = None
+    out = dict(p, profile=_profile(p, "Cure", errors), mode="table" if p.get("table") else "steps")
+    try:
+        out["thickness_mm"] = _num(cu.get("thickness_mm", 1.0), "thickness of the curing part", 1e-4, 1e4)
+        out["h_conv"] = _num(cu.get("h_conv", 0.0) or 0.0, "heat transfer from the oven to the part", 0.0, 1e6)
+    except ValueError as e:
+        errors.append(str(e))
+        out.update(thickness_mm=1.0, h_conv=0.0)
+    out["composite"] = bool(cu.get("composite", True))
     return out
 
 
@@ -413,8 +501,8 @@ def _dispersion(dp, phases, rve, errors):
                           f"densest; {what}. Lower the contrast or widen the region")
     except ValueError as e:
         errors.append(str(e))
-    if rve.get("arrangement") in ("sheared", "pressed"):
-        errors.append(f"The arrangement after {'shear flow' if rve.get('arrangement') == 'sheared' else 'compression'} "
+    if rve.get("arrangement") in ("sheared", "pressed", "sintered"):
+        errors.append(f"The arrangement after {dict(sheared='shear flow', pressed='compression', sintered='sintering')[rve['arrangement']]} "
                       f"starts from an even dispersion; set the dispersion to even")
     return out
 
@@ -913,7 +1001,7 @@ def normalize(form):
         # sheared in the resin by the particle dynamics (the arrangement a
         # dispensed or moulded compound keeps when it cures); a whole-number
         # strain, so that the sheared box is periodic again
-        "arrangement": rv.get("arrangement") if rv.get("arrangement") in ("sheared", "pressed") else "random",
+        "arrangement": rv.get("arrangement") if rv.get("arrangement") in ("sheared", "pressed", "sintered") else "random",
         "shear_strain": int(round(_num(rv.get("shear_strain", 10) or 10, "strain of the shear flow", 1, 100))),
         # or compressed while the resin flows (solvers/compress.py): the
         # periodic RVE shortened along z by this share at a constant strain
@@ -944,6 +1032,8 @@ def normalize(form):
         "press_time_s": _num(rv.get("press_time_s") if rv.get("press_time_s") not in (None, "") else 600,
                              "longest time of the compression", 0.001, 1e6),
     }
+    if out["rve"]["arrangement"] == "sintered":
+        out["rve"].update(_sintered(rv, errors))
     out["rve"]["dispersion"] = _dispersion(rv.get("dispersion") or {}, phases, out["rve"], errors)
 
     # ---- analyses -----------------------------------------------------------
@@ -1070,6 +1160,7 @@ def normalize(form):
         "mechtest": _mechtest(opts.get("mechtest") or {}, out["rve"], errors),
         "thermomech": _thermomech(opts.get("thermomech") or {}, errors),
         "joule": _joule(opts.get("joule") or {}, errors),
+        "cure": _cure(opts.get("cure") or {}, errors),
         "via": _via(opts.get("via") or {}, errors),
         # moisture: plate thickness and exposure for the uptake curve
         "moisture": {"thickness_mm": _num((opts.get("moisture") or {}).get("thickness_mm", 1.0), "moisture plate thickness", 1e-4, 1e3),
@@ -1136,7 +1227,7 @@ def normalize(form):
                       "sources": int(_num(rad.get("sources", 200), "number of ray sources", 10, 5000)),
                       "rays": int(_num(rad.get("rays", 500), "rays per source", 10, 20000))},
         "filtration": {"face_velocity_m_s": _num(filt.get("face_velocity_m_s", 0.05), "filtration face velocity", 1e-5, 100.0),
-                       "n_particles": int(_num(filt.get("n_particles", 200), "number of tracked particles", 20, 5000)),
+                       "n_particles": int(_num(filt.get("n_particles", 2000), "number of tracked particles", 20, 100000)),
                        "particle_density_kg_m3": _num(filt.get("particle_density_kg_m3", 1000.0), "particle density", 1.0, 3e4),
                        "d_min_um": f_dmin, "d_max_um": f_dmax, "n_sizes": f_n,
                        "diameters_um": [f_dmin * f_ratio ** i for i in range(f_n)]},
@@ -1288,6 +1379,42 @@ def normalize(form):
         if "viscosity" in chosen:
             errors.append("Viscosity is that of the uncured compound: run it with the random arrangement, not on "
                           "the pressed film")
+    if out["rve"]["arrangement"] == "sintered":
+        from .solvers import sinter as SI
+        parts_ = [p for p in phases if p["vf"] > 0]
+        what = "The arrangement after sintering"
+        if out["rve"]["film"]:
+            errors.append(f"{what} is made in a periodic cube; for a film on a substrate choose 'shrinks along z only' there and "
+                          "leave the thin film off")
+        if not parts_:
+            errors.append(f"{what} needs particles")
+        if any(p["shape"] != "sphere" for p in parts_):
+            errors.append(f"{what} is made for spheres; " + ", ".join(p["name"] for p in parts_ if p["shape"] != "sphere")
+                          + " are not spheres")
+        if any(p.get("shell") or p["void"] or p.get("overlap") for p in parts_):
+            errors.append(f"{what} needs solid spheres (no shells, pores or permitted overlap); the pores are what the liquid leaves")
+        none = [p for p in parts_ if all(p["props"].get(k) in (None, "") for k in SI.NEEDED)]
+        for p in parts_:
+            miss = [M.OPTIONAL_META[k][0].replace("sintering: ", "") for k in SI.NEEDED if p["props"].get(k) in (None, "")]
+            # beside a material that sinters, one without any constant is an inert inclusion
+            if miss and not p["void"] and (p not in none or len(none) == len(parts_)):
+                errors.append(f"{p['name']} has no sintering constants (Material tab, Sintering): " + ", ".join(miss)
+                              + " - copper and alumina carry published ones; for other materials enter values from the literature or fitted ones")
+        if "viscosity" in chosen:
+            errors.append("Viscosity is that of the paste before it dries: run it with the random arrangement")
+        if image is not None or plist is not None:
+            errors.append(f"{what} starts from a generated packing, not from an image or a particle list")
+        if out["rve"]["sint_solver"] == "fem":
+            # the necks are the contacts: pairs without one stay apart
+            out["options"].update(cond_method="tet", thermal_method="tet", elastic_method="tet", particle_contacts=0, tet_overlap="separate")
+        else:
+            # on the voxels the two halves of a neck meet at a face two particles share: no films there
+            out["options"].update(particle_contacts="touching", tet_overlap="merged")
+    if "cure" in chosen:
+        from .solvers import curing as CU
+        if CU.kinetics(out["matrix"].get("props_resin") or out["matrix"]["props"]) is None:
+            errors.append("Curing needs the cure constants of the matrix (Material tab, Cure): E2, log10 A2, m and n; Epoxy carries a "
+                          "published set")
     if out["rve"]["arrangement"] == "sheared":
         parts_ = [p for p in phases if p["shape"] != G.NETWORK and p["vf"] > 0]
         if out["rve"]["film"]:

@@ -107,23 +107,6 @@ def min_dim(code, a, b):
     return 2.0 * np.minimum(a, b)
 
 
-def max_extent(code, a, b):
-    """Largest end-to-end length of the particle."""
-    a = np.asarray(a, float)
-    b = np.asarray(b, float)
-    if code == 0:
-        return 2.0 * a
-    if code == 1:
-        return 2.0 * np.maximum(a, b)
-    if code == 2:
-        return np.sqrt((2.0 * a) ** 2 + (2.0 * b) ** 2)
-    return 2.0 * b + 2.0 * a
-
-
-def eq_diameter(code, a, b):
-    return (6.0 * volume(code, a, b) / math.pi) ** (1.0 / 3.0)
-
-
 def aspect_ratio(shape, size):
     """Length / diameter along the symmetry axis (1 for spheres); for the v4
     shapes, the longest over the shortest extent."""

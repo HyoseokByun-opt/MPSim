@@ -164,20 +164,16 @@ def _worker_labels(t, PB):
 
 def stokes_task(t):
     """One permeability direction: PuMA's periodic Stokes solve in the open
-    pores. The velocity components go back as files (the viewer, the
-    hydraulic tortuosity and the filtration stage read them)."""
+    pores. The velocities through the voxels' faces go back as a file (the
+    viewer, the hydraulic tortuosity and the filtration stage read them)."""
     from .solvers import puma_backend as PB
     _task_begin(t)
     labels = _worker_labels(t, PB)
     rep = _Reporter(t.get("q"), t.get("name") or f"Stokes flow {t['d']}", t["tol"])
     pr = PB.permeability(labels, t["void"], t["voxel_m"], t["d"], tol=t["tol"], progress=rep, should_stop=None)
-    comps = [np.asarray(c, float) for c in pr["u"] if c is not None]
-    if comps and comps[0].ndim == 4:
-        comps = [comps[0][..., k] for k in range(comps[0].shape[-1])]
-    tag = f"stokes_{t['d']}"
     return {"kind": "stokes", "d": t["d"], "K": np.asarray(pr["K"], float),
             "stats": {"seconds": pr["seconds"], "iterations": pr["iterations"], "converged": pr["converged"]},
-            "u_paths": [_save(t["tmp"], f"{tag}_u{k}", c) for k, c in enumerate(comps)]}
+            "u_path": _save(t["tmp"], f"stokes_{t['d']}_u", pr["faces"])}
 
 
 def tort_task(t):

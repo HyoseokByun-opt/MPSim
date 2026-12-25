@@ -433,14 +433,6 @@ _STOP = "relres"
 _PRECOND = "jacobi"
 
 
-def set_fe_precond(mode):
-    """"jacobi" (default): MINRES preconditioned by the diagonal of PuMA's
-    matrix; "none": plain MINRES as PuMA runs it. The equations and their
-    solution are the same; only the number of iterations changes."""
-    global _PRECOND
-    _PRECOND = mode
-
-
 def set_fe_stop(mode):
     """"relres": stop when ||b - Ax|| / ||b|| <= tol (default); "scipy": scipy's
     own test ||r|| / (||A|| ||x||) <= tol, which PuMA uses."""
@@ -1095,7 +1087,7 @@ def thermo_elastic(labels, E, nu, alpha, voxel_m, void_ratio=1e-4, tol=1e-6,
 # =========================================================================
 def permeability(labels, void_ids, voxel_m, direction, tol=1e-6, maxiter=50000,
                  progress=None, log=None, should_stop=None):
-    """Darcy permeability [m^2] from PuMA's periodic Stokes FE solver. tol: ten times this is the relative residual the
+    """Darcy permeability [m^2] and the flow through the voxels' faces from PuMA's periodic Stokes FE solver. tol: ten times this is the relative residual the
     solve stops at (its permeability is off by the square of that; see _StokesPrec)."""
     pm = require()
     lab = np.asarray(labels)
@@ -1103,14 +1095,28 @@ def permeability(labels, void_ids, voxel_m, direction, tol=1e-6, maxiter=50000,
     ws = _workspace(binary, voxel_m)
     t0 = time.time()
     with _tapped(progress, log, should_stop, tag=direction) as tap:
+        un = None
         if _FE_PARALLEL:
-            keff, (ux, uy, uz) = _permeability_parallel(ws, direction, 10.0 * tol, maxiter)
+            keff, (ux, uy, uz), un = _permeability_parallel(ws, direction, 10.0 * tol, maxiter)
         else:
             keff, (ux, uy, uz) = pm.compute_permeability(
                 ws, (1, 1), direction=direction, tol=tol, maxiter=maxiter,
                 solver_type="minres", display_iter=True, matrix_free=True,
                 output_fields=True)
-    return {"K": np.asarray(keff, float), "u": (ux, uy, uz), "seconds": time.time() - t0,
+    # The flow for the viewer, the streamlines and the filtration: what the elements let run into the walls is taken out of
+    # it (faceflow.faces, 5.19.0), its mean the permeability. The permeability stays that of the elements: against the exact
+    # one of touching spheres it is the closer (BCC, 48 voxels: -18 %, of the flow without the leak -21 %), for the leak
+    # makes up for part of what the steps of the voxels hold back
+    from . import faceflow as FF
+    d = "xyz".index(direction)
+    u = np.asarray((ux, uy, uz)[d])
+    if un is not None and float(u[..., d].sum()) * float(un[..., d].sum()) < 0:
+        un = -un                                             # PuMA gives the flow along +x as positive, its solver as -x
+    F, st = FF.faces(u if un is None else un, binary == 0, corners=un is not None)
+    K = np.asarray(keff, float)
+    st["K"] = float(F[..., d].mean())
+    F *= abs(float(K[d, d]) / st["K"]) if st["K"] else 1.0
+    return {"K": K, "u": (ux, uy, uz), "faces": F.astype(np.float32), "projection": st, "seconds": time.time() - t0,
             "iterations": tap.iterations, "converged": tap.converged()}
 
 
@@ -1164,50 +1170,69 @@ def mean_intercept_length(labels, phase_ids, voxel_m):
 RADIATION_SEED = 20261128          # the ray sources of the extinction coefficient (radiation)
 
 
+def extinction(dist, rays, voxel_m, far=None):
+    """Extinction coefficients of the pore space from ray lengths (m, 3): the way of every ray along x, y, z in voxels,
+    the rays of one source together. The solid is opaque and black.
+
+    With a small temperature gradient G along axis i, the radiation that arrives at a pore point along the direction mu
+    left the wall a distance s away, where the temperature differs by G s mu_i. Averaged over the pore points and over
+    all directions the flux through the section is 16 n^2 sigma T^3 phi <s mu_i^2> G; phi, because the solid's part of
+    the section lets nothing through. Rosseland's flux in a medium of extinction coefficient beta is
+    16 n^2 sigma T^3 / (3 beta) G. So beta_i = 1 / (3 <s mu_i^2>) describes the pores, 1 / <s> where the structure is
+    isotropic, and the factor phi stays with the conductivity (pipeline).
+
+    Up to 5.18.2 the coefficient was PuMA's: an exponential fitted to the lengths along each axis. Those are
+    projections, half as long as the way itself on average, and the coefficient came out 2.3 to 2.6 times too large
+    (fully penetrable spheres, where beta = 3 (-ln phi) / (4 a) is exact; selftest).
+
+    far: the length at which a ray is given up. It is counted with that length, and the number of rays that met the
+    solid, not of all rays, divides the sum (the estimate of an exponential law from cut-off observations)."""
+    d = np.asarray(dist, float).reshape(-1, int(rays), 3)
+    s = np.sqrt((d ** 2).sum(-1))
+    cut = float((s >= far * (1.0 - 1e-9)).mean()) if far else 0.0
+    if not s.size or cut >= 1.0:
+        raise ValueError("no ray met the solid: the pore space is open further than twice the RVE's diagonal")
+    scale = float(voxel_m) / (1.0 - cut)
+    per = (d ** 2 / np.maximum(s, 1e-12)[..., None]).mean(1) * scale        # <s mu_i^2> of every source
+    m2, n = per.mean(0), len(per)
+    err = per.std(0, ddof=1) / np.sqrt(n) if n > 1 else np.zeros(3)
+    beta = 1.0 / (3.0 * m2)
+    way = per.sum(1)
+    mean = float(way.mean())
+    return {"beta_1pm": beta.tolist(), "beta_se_1pm": (beta * err / m2).tolist(), "beta_mean_1pm": 1.0 / mean,
+            "beta_mean_se_1pm": float(way.std(ddof=1) / np.sqrt(n) / mean ** 2) if n > 1 else 0.0,
+            "mean_free_path_um": mean * 1e6, "cut_share": cut}
+
+
 def radiation(labels, void_ids, voxel_m, sources=200, rays=500, should_stop=None):
     """Extinction coefficient beta [1/m] of the pore space along x, y and z by
     PuMA's ray casting (opaque solid, rays emitted from random pore sources,
-    periodic domain)."""
-    pm = require()
+    periodic domain); the coefficients from the rays' lengths by extinction()."""
     lab = np.asarray(labels)
-    binary = np.where(np.isin(lab, void_ids), 0, 1).astype(np.uint16)
-    ws = _workspace(binary, voxel_m)
+    binary = np.where(np.isin(lab, void_ids), 0, 1).astype(np.uint8)
     t0 = time.time()
-    # PuMA draws its sources with numpy's global generator, unseeded: one
-    # structure gave beta 1-4 % apart from run to run, per direction (fibre
-    # insulation 28,215 and 27,511 1/m at 200 x 500), far beyond the fit's beta_std of
-    # 0.15 %. A fixed seed repeats the result; the global state is restored.
+    # A fixed seed repeats the result (unseeded, one structure gave beta 1-4 % apart per direction from run to run);
+    # numpy's global state is restored.
     state = np.random.get_state()
     np.random.seed(RADIATION_SEED)
     try:
         # (5.18.0) PuMA's rays on every core (raycast.py): the same sources and the same lengths to the last bit; PuMA
         # moves them on one core (170 s in the fibre insulation example)
         from . import raycast as RC
-        loc = np.array(np.where(binary == 0)).transpose()
-        if len(loc) > int(sources):
-            loc = loc[np.random.choice(loc.shape[0], size=int(sources), replace=False)]
+        idx = np.flatnonzero(binary == 0)                     # in PuMA's order, a third of the memory of its list
+        if len(idx) > int(sources):
+            idx = idx[np.random.choice(idx.shape[0], size=int(sources), replace=False)]
+        loc = np.stack(np.unravel_index(idx, binary.shape), axis=1)
         dist = RC.lengths(binary != 0, loc, int(rays))
-        with _tapped(None, None, should_stop):
-            beta, beta_std = pm.experimental.compute_extinction_coefficients(ws, dist, len(loc), int(rays))
     finally:
         np.random.set_state(state)
-    beta = np.atleast_1d(np.asarray(beta, float))
-    std = np.atleast_1d(np.asarray(beta_std, float))
-    out = {"beta_1pm": beta.tolist(), "beta_std_1pm": std.tolist(), "seconds": time.time() - t0,
-           "sources": int(sources), "rays": int(rays)}
-    try:
-        # PuMA returns the ray lengths in voxels (its fit divides beta by
-        # ws.voxel_length), so convert with the voxel size, not with 1e6
-        d = np.asarray(dist, float).ravel() * float(voxel_m)
-        d = d[np.isfinite(d) & (d > 0)]
-        if d.size:
-            hi = float(np.percentile(d, 99.5))
-            hist, edges = np.histogram(d[d <= hi], bins=40)
-            out["free_path"] = {"length_um": (0.5 * (edges[1:] + edges[:-1]) * 1e6).tolist(),
-                                "probability": (hist / max(hist.sum(), 1)).tolist(),
-                                "mean_um": float(d.mean() * 1e6)}
-    except Exception:                                         # noqa: BLE001
-        pass
+    out = extinction(dist, rays, voxel_m, RC.reach(binary.shape))
+    out.update({"seconds": time.time() - t0, "sources": int(len(loc)), "rays": int(rays)})
+    d = np.sqrt((np.asarray(dist, float) ** 2).sum(1)) * float(voxel_m)
+    hi = float(np.percentile(d, 99.5))
+    hist, edges = np.histogram(d[d <= hi], bins=40)
+    out["free_path"] = {"length_um": (0.5 * (edges[1:] + edges[:-1]) * 1e6).tolist(),
+                        "probability": (hist / max(hist.sum(), 1)).tolist(), "mean_um": out["mean_free_path_um"]}
     return out
 
 
@@ -1836,4 +1861,21 @@ def _permeability_parallel(ws, direction, tol, maxiter):
     solver.log_input()
     solver.compute()
     solver.log_output()
-    return solver.keff, (solver.ux, solver.uy, solver.uz)
+    return solver.keff, (solver.ux, solver.uy, solver.uz), _node_velocity(solver)
+
+
+def _node_velocity(solver):
+    """The velocity at the corners of the voxels (nx, ny, nz, 3), float32: node (i, j, k) is the corner between the voxels
+    i - 1 and i, periodic. The flow of the elements is trilinear between their eight nodes and zero at every node that
+    touches the solid; PuMA's field is its mean in every voxel (reconstruct_velocity) (5.19.0: faceflow.faces)."""
+    nx, ny, nz = solver.len_y, solver.len_x, solver.len_z                  # PuMA's rows run along x, its columns along y
+    e = np.asarray(solver.v_fluid, np.int64) - 1
+    x, y, z = (e % solver.nel) % nx, (e % solver.nel) // nx, e // solver.nel
+    out = np.zeros((nx, ny, nz, 3), np.float32)
+    scale = solver.voxlength ** 2
+    # the elements' corners in the order of the solver's node map, and its components: (y, -x, z)
+    for a, (dx, dy, dz) in enumerate(((1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 0), (1, 0, 1), (1, 1, 1), (0, 1, 1), (0, 0, 1))):
+        i, j, k = (x + dx) % nx, (y + dy) % ny, (z + dz) % nz
+        for q, (c, sg) in enumerate(((1, -1.0), (0, 1.0), (2, 1.0))):
+            out[i, j, k, q] = sg * scale * solver.x[solver.el_dof_v[3 * a + c]] * solver.only_fluid[3 * a + c]
+    return out

@@ -28,22 +28,21 @@ from . import geometry as G
 # Int. J. Solids Struct. 40, 3647) define an RVE by the error it allows: for n
 # realisations of volume V the 95 % error of the mean is 2 D(V) / (Z sqrt(n)),
 # with D(V) the scatter between realisations, which falls as D^2 ~ V^-alpha;
-# a box too small is also biased, not only noisy. Measured here with this
-# generator and the FV / PuMA solvers (monodisperse spheres, periodic,
-# contacts "apart", 10 realisations per size, 6 for E; guide 6.3):
+# a box too small is also biased, not only noisy. Measured with the defaults of
+# 5.19.0 (monodisperse spheres that may touch, resin films, built-in FV and FANS,
+# 10 voxels a diameter, 10 realisations per size, 6 for E; guide 6.4):
 #
-#   vol%  property  contrast   L/d = 4    5       7       10     (95 % scatter
-#   30    k         150        0.30 %   0.22 %  0.12 %  0.14 %   of a single
-#   50    k         150       10.4 %    4.3 %   4.3 %   1.9 %    realisation)
-#   30    E         127        0.82 %   0.88 %  0.92 %  0.38 %
+#   vol%  property  contrast   L/d = 2     3       4       5       7       10    (95 % scatter
+#   30    k         150        4.6 %   2.6 %   1.6 %   1.5 %   0.84 %  0.38 %    of a single
+#   50    k         150        5.7 %   3.7 %   2.5 %   0.93 %  0.98 %  0.46 %    realisation)
+#   30    E         127       12.5 %   5.2 %   2.7 %   1.9 %   1.4 %   0.54 %
 #
-# Bias against L/d = 10 was within the scatter from 5 d on (4 d: -0.9 % E;
-# 2 d: +3 % k, +22 % E). alpha = 1.04 / 1.35 / 1.27. Anisotropy that only the finite box
-# produces (spread of the three diagonal values): 4.3 % at 7 d, 1.9 % at 10 d
-# for 50 vol%. So Standard (7 d, one realisation) is within 1 % for moderate
-# loadings, and Accurate (10 d) is the level for dense, high-contrast fillers;
-# three realisations of it give 2 x 1.9 % / sqrt 3 = 1.1 % at 50 vol%. Every
-# level builds one structure unless more are asked for (Realisations).
+# The mean is within 1 % of that of L/d = 10 from 4 d on (3 d: -1.7 % k at 50 vol%; 2 d: +1.7 % k,
+# +5 % E). alpha = 0.99 / 1.07 / 1.23. Anisotropy that only the finite box produces (spread of the
+# three diagonal values): 1.1-1.6 % at 7 d, 0.9-1.0 % at 10 d (k). So Standard (7 d, one realisation) is
+# within 1.5 %, Accurate (10 d) within 0.6 %. Particles joined where they meet on the grid, as before the
+# resin films, scatter more: 4.3 % at 7 d and 1.9 % at 10 d for k at 50 vol%. Every level builds one
+# structure unless more are asked for (Realisations).
 #
 # res_film (5.17.2): the voxels across a particle where touching particles conduct through the resin films drawn on
 # the voxels (films_on_voxels). The films follow each face's own gap, but the thin resin beside a contact is drawn
@@ -474,11 +473,12 @@ def plan(phases, rve=None, props=None, limits=None):
 
     hard = [f for f in feats if not f["network"]]
     total = sum(f["vf"] for f in active if not f.get("overlap"))
-    # dense fillers scatter far more between realisations (see QUALITY)
+    # dense fillers joined where they touch scatter far more between realisations (see QUALITY)
     if (hard and total >= 0.40 and rve.get("quality", "standard") != "accurate" and not rve.get("n_seeds")
+            and rve.get("tet_overlap", "separate") == "merged"
             and props & {"thermal", "electrical", "dielectric", "magnetic", "emi", "cte", "elastic"}):
-        notes.append(f"At {100*total:.0f} vol% of particles, realisations of a 7-diameter RVE scattered by ±4 % "
-                     f"(50 vol%, contrast 150); the Accurate level (10 diameters) with 3 realisations narrowed "
+        notes.append(f"At {100*total:.0f} vol% of particles joined where they touch, realisations of a 7-diameter RVE scattered by "
+                     f"±4 % (50 vol%, contrast 150); the Accurate level (10 diameters) with 3 realisations narrowed "
                      f"it to ±1.1 %. Accurate, and 2-3 realisations (Realisations), is advisable for reported "
                      f"values.")
     if hard and total > 0.60:
@@ -510,10 +510,10 @@ def plan(phases, rve=None, props=None, limits=None):
                                "label": f"Particles kept apart (gap between particles {sep_v:g} voxels)",
                                "value": grown(0.0), "target": lim, "unit": "", "status": "warn",
                                "note": "The loading leaves no room for a gap between the particles: they will touch "
-                                       "at voxel level. With a filler much more conductive or stiffer than the matrix "
-                                       "the result then depends on how finely the contacts are resolved (a converged "
-                                       "simple-cubic case with necks: +5 % at 64 voxels per cell); a contact "
-                                       "resistance or a finer voxel narrows it (guide 5.5)."})
+                                       "at voxel level, and meet across the resin film between them (guide 5.5). "
+                                       "Joined into one (Touching and overlapping particles: Merged) the result "
+                                       "depends on the voxel size when the filler is much more conductive or stiffer than the "
+                                       "matrix."})
             elif grown(sep_v * h) > lim:
                 lo, hi = 0.0, sep_v * h
                 for _ in range(50):
@@ -525,9 +525,9 @@ def plan(phases, rve=None, props=None, limits=None):
                                "note": f"A {sep_v:g}-voxel gap between the particles fits at a voxel size of "
                                        f"{h_need:.3g} µm or less ({min(d_eq) / h_need:.0f} voxels across the "
                                        f"smallest particle). At {h:.3g} µm some particles will touch at voxel "
-                                       f"level; with a filler much more conductive or stiffer than the matrix a "
-                                       f"one-voxel contact carries far more heat than the thin gap it replaces "
-                                       f"(guide 5.5)."})
+                                       f"level, across the resin film between them (guide 5.5). Joined into one "
+                                       f"(Touching and overlapping particles: Merged) a contact one voxel wide carries far "
+                                       f"more heat than the thin gap it replaces."})
 
     for f in feats:
         ph = active[feats.index(f)]
@@ -554,7 +554,8 @@ def plan(phases, rve=None, props=None, limits=None):
 
     mem = memory_estimate(N, props, nz=Nz, elastic=rve.get("elastic_method", "tet"),
                           thermal=rve.get("thermal_method", "tet"), cond=rve.get("cond_method", "tet"),
-                          film=bool(rve.get("film")), turned=bool(rve.get("turned_k")))
+                          film=bool(rve.get("film")), turned=bool(rve.get("turned_k")),
+                          pores=float(rve.get("pores", 1.0)))
     # Once the ceilings are raised or switched off, the grid is no longer what
     # stops a run - memory is. So it is reported in the same place and with the
     # actual number, which leaves the decision with whoever knows the machine
@@ -606,7 +607,8 @@ def image_plan(rve, props, q):
     # an image has no particle shapes: its conduction stays on the voxels (a particle list is meshed)
     mem = memory_estimate(1, props, nz=n, elastic=rve.get("elastic_method", "tet"),
                           thermal=rve.get("thermal_method", "tet") if im.get("kind") == "particles" else "fv",
-                          cond=rve.get("cond_method", "tet"), film=bool(rve.get("film")), turned=bool(rve.get("turned_k")))
+                          cond=rve.get("cond_method", "tet"), film=bool(rve.get("film")), turned=bool(rve.get("turned_k")),
+                          pores=float(rve.get("pores", 1.0)))
     if props & {"grains", "viscosity"} and im.get("kind") != "particles":
         # its particles separated (grains.separate): about 100 bytes per voxel of the image at the peak, measured
         mem["particle separation (image)"] = n * 100 / 1e9
@@ -689,11 +691,11 @@ def fv_bytes(film=False, turned=False, direction=None):
     return FV_TURNED_BYTES if turned else FV_BYTES
 
 
-def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv", film=False, turned=False):
+def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv", film=False, turned=False, pores=1.0):
     """Rough peak memory per solver, GB. From the array counts of each
     solver, not from a probe run. nz: a film's voxels in z (N otherwise).
     elastic, thermal, cond: the elasticity, thermal-conductivity and other conduction methods (options). film: a film
-    between walls; turned: particles whose conductivity turns with them."""
+    between walls; turned: particles whose conductivity turns with them; pores: their share of the voxels."""
     n = N * N * (N if nz is None else nz)
     out = {"structure": n * (4 + 1 + 8) / 1e9}
     # the multi-core FE path adds its DOF incidence tables: ~80 bytes per
@@ -714,7 +716,7 @@ def memory_estimate(N, props, nz=None, elastic="fans", thermal="tet", cond="fv",
             elastic, "thermo-elasticity (FANS)")
         out[lab] = n * elastic_bytes(elastic) / 1e9 + (TET_ELASTIC_BASE_GB if elastic == "tet" else 0.0)
     if props & {"permeability", "acoustics"}:
-        out["Stokes flow (PuMA FE)"] = n * 2200 / 1e9           # every voxel a pore; about 2.1 kB per pore voxel (5.18.0)
+        out["Stokes flow (PuMA FE)"] = n * pores * 2200 / 1e9   # about 2.1 kB per pore voxel (5.18.0)
     if props & {"porosimetry", "pore_network", "morphology", "grains"}:
         out["structure analysis (PoreSpy)"] = n * 48 / 1e9
     return out
@@ -729,6 +731,13 @@ def post_checks(plan_, gen_info, quality="standard"):
         if tgt <= 0:
             continue
         err = abs(p["vf_voxel"] - tgt) / tgt
+        if gen_info.get("sintered"):
+            s_ = gen_info["sintered"]
+            checks.append({"id": f"vf_{i}", "group": "Generated structure", "label": f"{p['name']}: content after sintering",
+                           "value": p["vf_voxel"], "target": tgt, "unit": "frac", "status": "pass",
+                           "note": f"{100*tgt:.2f} % in the paste → {100*s_['green']:.2f} % once dried → {100*s_['density']:.2f} % sintered "
+                                   f"(all particles; this phase {100*p['vf_voxel']:.2f} % on the voxels)"})
+            continue
         if gen_info.get("pressed"):
             # the compression changes the content on purpose: the box loses
             # volume where pores close (the spheres keep theirs)
@@ -809,10 +818,11 @@ def post_checks(plan_, gen_info, quality="standard"):
                        "note": ("No two particles touch at this resolution" if touch == 0 else
                                 f"{faces:,} of them across a voxel face. "
                                 + ("The loading is too dense to keep every particle apart. " if apart else "")
-                                + "Heat crosses a contact face (the default finite-volume solver) or also an edge "
-                                  "or corner (PuMA's finite elements); at a high conductivity contrast the result "
-                                  "then depends on how finely the contacts are resolved. A contact resistance acts "
-                                  "on the faces.")})
+                                + "Two touching particles meet across the resin film between them, conductive ones also "
+                                  "at the contacts of their network (guide 5.5, 8.10). Joined into one (Touching and "
+                                  "overlapping particles: Merged, or an image) they conduct as one body, and at a high contrast "
+                                  "the value then depends on the voxel size. A contact resistance acts on the "
+                                  "faces.")})
     conf = gen_info.get("voxel_conflicts", 0)
     oc = gen_info.get("overlap_check") or {}
     allowed = int(gen_info.get("overlap_vox") or 0)
@@ -848,6 +858,9 @@ def post_checks(plan_, gen_info, quality="standard"):
             # a particle list is drawn as it is: its overlaps are the list's (a warning, never a failure)
             status = "warn"
             note += " - the particles of the list overlap as listed (each shared voxel is kept by the first in the list)"
+        if gen_info.get("sintered"):
+            status, note = "info", (f"{100 * rel:.2f} % of the particle voxels lie in two spheres: the particles approached each other as they "
+                                    "sintered, and what the overlaps took went into the necks (the solid's content is kept)")
         checks.append({"id": "overlap", "group": "Generated structure",
                        "label": "Voxel overlap check: voxels in two particles (every particle drawn again)",
                        "value": rel, "target": lim, "unit": "rel", "status": status, "note": note})
@@ -903,7 +916,7 @@ def post_checks(plan_, gen_info, quality="standard"):
                                f"size where it stands, and touching neighbours overlap by at most "
                                f"{float(gi['depth_pct']):.2f} % of their size - the depth of the roughness and resin "
                                f"between real particles. The tetrahedral FEM separates them at a face with a resin "
-                               f"film (Solver settings - Overlapping particles)"})
+                               f"film (Solver settings - Touching and overlapping particles)"})
     ps = gen_info.get("pack_scale")
     if ps is not None and ps < 1.0:
         checks.append({"id": "pack", "group": "Generated structure", "label": "Particle size reached by the dense packing",

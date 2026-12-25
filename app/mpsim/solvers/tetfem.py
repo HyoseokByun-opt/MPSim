@@ -620,7 +620,7 @@ def supported(spec, ginfo, table):
     parts = (ginfo or {}).get("particles") or {}
     if ginfo is None or ginfo.get("image"):
         return "a structure from an image has no particle shapes to mesh"
-    if ginfo.get("shape") or ginfo.get("region_map") is not None or ginfo.get("pressed"):
+    if (ginfo.get("shape") and ginfo.get("necks") is None) or ginfo.get("region_map") is not None or ginfo.get("pressed"):
         return "a compressed structure lives on its voxels"
     if any(t["kind"] == "shell" for t in table):
         return "coated and hollow particles are not meshed yet"
@@ -648,9 +648,15 @@ def neck_pairs(ginfo, neck, Lg, gper, law=None):
     The pairs listed are those whose bounding spheres come that close; the test of a point is exact.
     law (r_ref, p): a neck that depends on the size of the pair (sintering, 5.10.3): neck x (r_s / r_ref)^-p, at
     most 0.9 - the neck growth laws of diffusion sintering, (x / r)^m ~ t / r^k (Kuczynski 1949), give p = k / m:
-    2/3 for grain-boundary diffusion (k 4, m 6), 4/7 for surface diffusion (4, 7), 3/5 for volume diffusion (3, 5)."""
+    2/3 for grain-boundary diffusion (k 4, m 6), 4/7 for surface diffusion (4, 7), 3/5 for volume diffusion (3, 5).
+    A sintered structure (5.19.0, solvers/sinter.py) brings its own: every contact with the neck that grew there."""
     parts = ginfo["particles"]
     n = len(parts["codes"])
+    own = ginfo.get("necks")
+    if own is not None:
+        if own["grow"] <= 0 or own.get("as_contacts"):
+            return no_necks(n), 0.0
+        return (own["ptr"], own["idx"], own["w"], np.zeros(n)), float(own["grow"])
     if neck <= 0.0 or n < 2:
         return no_necks(n), 0.0
     from scipy.spatial import cKDTree
@@ -841,7 +847,8 @@ def neck_cells(ginfo, nk, cell):
     b = nk[1][:len(a)]
     if not len(a):
         return None
-    x = np.sqrt(2.0 * nk[2][:len(a)] * r[a] * r[b] / (r[a] + r[b]))
+    x = (ginfo.get("necks") or {}).get("x")                       # a sintered structure knows its necks
+    x = np.sqrt(2.0 * nk[2][:len(a)] * r[a] * r[b] / (r[a] + r[b])) if x is None or len(x) != len(a) else np.asarray(x, float)
     return float(np.median(x / np.minimum(np.broadcast_to(cell, r.shape)[a], np.broadcast_to(cell, r.shape)[b])))
 
 
@@ -1169,7 +1176,8 @@ def build_mesh(N, h, ginfo, gen_phases, mat_of_phase, nz=None, periodic=None, de
     gper = np.array([True, True, not film])
     per = np.array(gper if periodic is None else periodic, np.bool_)
     # the particle at every lattice node: the particles drawn at the nodes (half a voxel from the voxel centres)
-    owner, phase_of = GEN.rasterize_owner(N, h, ginfo, gen_phases, nz=(nzv + 1) if film else None, offset_um=-0.5 * h)
+    owner, phase_of = GEN.rasterize_owner(N, h, ginfo, gen_phases, nz=(nzv + 1) if film else None, offset_um=-0.5 * h,
+                                          shape=None if film or nzv == N else (N, N, nzv), necks=False)
     for ax in range(3):
         if not per[ax] and gper[ax]:
             pad = [(0, 0)] * 3

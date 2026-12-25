@@ -2418,12 +2418,6 @@ def _mc_serial_moves(pos, rad, grp, idx, L, Lz, Wt, disp, seed, p_jump, n, ng, n
     return acc, loc
 
 
-def _wrap(pos, L):
-    pos = np.mod(pos, L)
-    pos[pos >= L] = 0.0
-    return pos
-
-
 PAIR_CLASS_RATIO = 6.0      # spheres whose sizes differ more than this: pairs searched by size class (_sphere_pairs)
 RELAX_GRID_SPLIT = 6.0      # sub-spheres below the largest by more than this: a cell grid of their own (_relax_step)
 
@@ -3032,93 +3026,6 @@ def escalate_overlap(pack, scale, steps, log=None, should_stop=None):
                 return state, 1.0, k
     return best
 
-
-
-def force_biased_spheres(L, d_excl, rng, growth=1.03, max_outer=20000,
-                         max_inner=80, log=None, should_stop=None, budget_s=240.0):
-    """Periodic polydisperse hard-sphere packing by growth + overlap relaxation.
-
-    Returns (positions, scale); scale < 1 means the target could not be reached
-    and the spheres are `scale` times the requested size. The growth factor
-    shrinks as the packing approaches jamming, which is what lets it reach
-    random close packing instead of oscillating short of it.
-    """
-    n = len(d_excl)
-    pos = rng.random((n, 3)) * L
-    scale = 0.70
-    stalled = 0
-    t_log = t_start = time.time()
-    best, best_pos, no_improve = 0.0, pos.copy(), 0
-    g = growth
-    for outer in range(max_outer):
-        if should_stop is not None and outer % 20 == 0 and should_stop():
-            raise InterruptedError
-        r_cur = 0.5 * scale * d_excl
-        rmax = r_cur.max()
-        # near jamming the overlaps need many more relaxation sweeps to clear;
-        # shrinking after a fixed small number is what stalled v3 short of RCP
-        inner = 6 * max_inner
-        for _ in range(inner):
-            tree = cKDTree(pos, boxsize=L)
-            cand = tree.query_pairs(r=2.0 * rmax, output_type="ndarray")
-            if cand.size == 0:
-                break
-            i, j = cand[:, 0], cand[:, 1]
-            delta = pos[j] - pos[i]
-            delta -= L * np.round(delta / L)
-            dist = np.linalg.norm(delta, axis=1)
-            need = r_cur[i] + r_cur[j]
-            m = dist < need
-            if not m.any():
-                break
-            i, j, delta, dist, need = i[m], j[m], delta[m], dist[m], need[m]
-            bad = dist < 1e-12
-            if bad.any():
-                delta[bad] = rng.standard_normal((int(bad.sum()), 3))
-                dist[bad] = np.linalg.norm(delta[bad], axis=1)
-            push = (0.5 * (need - dist) / dist)[:, None] * delta
-            disp = np.zeros_like(pos)
-            np.add.at(disp, i, -push)
-            np.add.at(disp, j, push)
-            pos = _wrap(pos + disp, L)
-        tree = cKDTree(pos, boxsize=L)
-        cand = tree.query_pairs(r=2.0 * rmax, output_type="ndarray")
-        clean = True
-        if cand.size:
-            delta = pos[cand[:, 1]] - pos[cand[:, 0]]
-            delta -= L * np.round(delta / L)
-            dist = np.linalg.norm(delta, axis=1)
-            clean = bool(np.all(dist >= r_cur[cand[:, 0]] + r_cur[cand[:, 1]] - 1e-9 * rmax))
-        if clean:
-            stalled = 0
-            if scale > best + 1e-6:
-                best, best_pos, no_improve = scale, pos.copy(), 0
-            else:
-                no_improve += 1
-            if scale >= 1.0 - 1e-9:
-                return pos, 1.0
-            scale = min(scale * g, 1.0)
-        else:
-            # the last step was too large: go back to the best clean size and
-            # try half the growth (bisection on the jamming size)
-            # (a few more relaxation rounds first: early on, overlaps from the
-            # random start simply need more sweeps)
-            stalled += 1
-            no_improve += 1
-            if stalled >= 3 and best > 0:
-                stalled = 0
-                g = 1.0 + 0.5 * (g - 1.0)
-                scale = min(1.0, best * g)
-                if g - 1.0 < 2e-4:
-                    break
-        if no_improve > 800 or time.time() - t_start > budget_s:
-            if log is not None:
-                log(f"  !! the target packing is unreachable for these spheres; stopped at size scale {best:.3f}")
-            break
-        if log is not None and time.time() - t_log > 5.0:
-            log(f"    packing: size scale {scale:.3f} (best {best:.3f})")
-            t_log = time.time()
-    return best_pos, float(best if best > 0 else scale)
 
 
 def mc_compress(pos, d_excl, L, scale, rng, max_iter=MAX_COMPRESS_ITER, log=None, should_stop=None, Lz=None,
@@ -6311,49 +6218,7 @@ def rasterize(N, h, info, phases, nz=None):
     return lut[owner]
 
 
-def film_from_particles(N, h, nz, phases, parts, planes, poly_meta, want_contact_faces=False, log=None):
-    """A film of N x N x nz voxels (x, y periodic, z between two walls) drawn
-    from a given particle list. Returns
-    (labels, info) as generate() does: the phases' fractions and surfaces,
-    the contacts, the particle list."""
-    log = log or (lambda *a: None)
-    t0 = time.time()
-    info = {"particles": parts, "planes": planes, "film": True, "T_um": nz * h}
-    owner, phase_of = rasterize_owner(N, h, info, phases, nz)
-    overlap_of, net_of, _ = _phase_arrays(phases, "keep")
-    shape = owner.shape
-    nvox = int(np.prod(shape))
-    cf = np.zeros(shape, np.uint8)
-    n_contact = int(contact_faces(owner, phase_of, net_of, cf, False))
-    n_touch = touching_pairs(owner, phase_of, net_of, False)
-    lut = np.zeros(len(phase_of), np.uint8)
-    valid = phase_of >= 0
-    lut[valid] = (phase_of[valid] + 1).astype(np.uint8)
-    lut[0] = 0
-    labels = lut[owner]
-    del owner
-    counts = np.bincount(labels.ravel(), minlength=len(phases) + 1)
-    pinfo = []
-    for i, ph in enumerate(phases):
-        sel = parts["phase"] == i
-        m = labels == (i + 1)
-        faces = sum(int(np.count_nonzero(m != np.roll(m, -1, axis=ax))) for ax in range(3))
-        pinfo.append({"name": ph.get("name", f"phase {i+1}"), "vf_target": float(ph["vf"]),
-                      "vf_voxel": float(counts[i + 1] / nvox), "n_particles": int(sel.sum()), "jammed": False,
-                      "surface_true_um2": (float(sum(SH.surface(int(c), P, poly_meta)
-                                                     for c, P in zip(parts["codes"][sel], parts["P"][sel])))
-                                           if sel.any() else None),
-                      "surface_voxel_um2": faces * h * h, "octant_cov": 0.0})
-    info.update({"phases": pinfo, "contact_faces": n_contact, "touching_pairs": n_touch,
-                 "contact_mask": cf if want_contact_faces else None, "contacts_mode": "keep", "contacts_removed": 0,
-                 "voxel_conflicts": 0, "N": N, "h_um": h, "L_um": N * h, "nz": nz, "poly_meta": poly_meta,
-                 "seconds": time.time() - t0})
-    if n_touch:
-        log(f"  particles touch at {n_touch:,} voxel neighbour pairs, {n_contact:,} of them across a face")
-    return labels, info
-
-
-def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None):
+def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None, necks=True):
     """The particle each voxel belongs to (0 where none is), and the phase of
     every particle number, on a grid of N x N x nz voxels of size h. Network
     phases have no particle list and stay 0 here. The viewer draws a separate
@@ -6362,10 +6227,17 @@ def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None):
     offset_um: the particles are drawn this much towards the origin, so that
     a coarse grid samples the points another grid's pick does.
     shape: a periodic box of these voxels (a compressed structure) in place
-    of N x N x nz."""
+    of N x N x nz. A sintered structure (info["necks"], solvers/sinter.py): its spheres receded by what their
+    surfaces gave to the necks, and the necks drawn, each voxel to the nearer particle (necks False: the spheres
+    of the contact law alone, for the mesh that cuts the necks itself)."""
     parts = info["particles"]
     planes, nfaces = info["planes"]
     n = len(parts["codes"])
+    nk = info.get("necks") if necks else None
+    P_ = np.ascontiguousarray(parts["P"])
+    if nk is not None:
+        P_ = np.array(P_, float)
+        P_[:, 0] -= np.asarray(nk["rec"], float)
     film = bool(info.get("film"))
     if nz is None:
         nz = N if not film else int(round(info["T_um"] / h))
@@ -6377,8 +6249,11 @@ def rasterize_owner(N, h, info, phases, nz=None, offset_um=0.0, shape=None):
         buf = np.empty(int(math.ceil(ext / h) + 6) ** 3, np.int64)
         raster_all(owner, phase_of, overlap_of, net_of, float(h), parts["codes"].astype(np.int64),
                    np.ascontiguousarray(parts["centers"] - float(offset_um)), np.ascontiguousarray(parts["R"]),
-                   np.ascontiguousarray(parts["P"]), planes, nfaces, np.zeros(n),
+                   P_, planes, nfaces, np.zeros(n),
                    parts["phase"].astype(np.int64), 1, buf, film)
+        if nk is not None and nk["grow"] > 0:
+            from .solvers import sinter as SI
+            SI.paint_necks(owner, h, info, offset_um)
     return owner, phase_of
 
 

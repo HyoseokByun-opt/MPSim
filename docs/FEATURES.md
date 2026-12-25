@@ -28,7 +28,7 @@ along one axis with their exact overlap, so that none is shrunk to clear an over
 and irregular grains like crushed silica - with their exact overlap by separating axes, grown from half their size
 with Monte-Carlo moves between the steps (log-normal irregular grains at 62 vol%: 62.0 in 196 s, where clumps reached
 59.9 with 721 shrunk in 792 s; random cubes, octahedra and dodecahedra jam at 0.65-0.66, near shaken dice); other
-shapes, and polyhedra with them, by rigid-clump relaxation with an exact-shape repair;
+shapes, and polyhedra with them, by rigid-clump relaxation with an exact-shape repair.
 
 Spheres of very different sizes (a coarse and a fine filler, a wide distribution) are packed largest first, which
 takes minutes where growing all of them at once took an hour (alumina 2.4 + 0.3 µm, 50.5 vol% in a 10 µm film: 139 s
@@ -41,18 +41,19 @@ touch but do not interpenetrate, so the overlap Auto (5.12.0) allows an overlap 
 touching particles: a loading that packs is drawn without overlap; a packing that stops within 2 % of the particles'
 size is drawn at full size where it stands (touching neighbours then overlap by at most 2 % of their size, and the
 tetrahedral FEM separates them again at a face with a resin film); a loading further off is not forced - the particles
-keep the sizes entered, the structure is packed again with less content and the run stops before the solves, with the
-random close packing of the size distribution as the reference (Farr-Groot): spheres asked above it are not grown at
-all (equal spheres at 60-62 vol% are packed to full size without overlap, at 64 vol% grown in place by 0.27 % (1.7-1.8
-% before the jamming protocol of 5.14.0); at 66 vol%, above their random close packing of 64.3 %, the run stops;
+keep the sizes entered, the structure is packed again with less content and solved at the loading it reaches, which the
+results state, with the random close packing of the size distribution as the reference (Farr-Groot): spheres asked above
+it are not grown at all (equal spheres at 60-62 vol% are packed to full size without overlap, at 64 vol% grown in place by 0.27 % (1.7-1.8
+% before the jamming protocol of 5.14.0); at 66 vol%, above their random close packing of 64.3 %, 63 vol%
+are reached;
 log-normal spheres of CV 0.3 reach 65 vol% without overlap). Overlaps merged into solid necks raised the conductivity
 of 60 vol% spheres by 55-75 %; separated, they read 0 to 8 % below packings made without overlap, as the arrangement
 differs. Overlap in whole voxels until the content is reached - the default up to 5.11 - remains a choice for
 comparison and for particles that do merge (sintered, pressed). A DOE whose factor is a particle size shows the size
 each case holds beside the content.
 
-A structure that misses its loading by more than the tolerance of its quality level is not solved (5.9.0): the run
-stops and says what was reached.
+A structure that misses its loading is solved at the loading it reached, which is stated above every result (5.16.0); on
+request the run stops instead.
 
 The generator was audited at 40-70 vol% for every shape, size distributions of CV 0.2-0.5 and blends on 256³-400³
 grids (5.9.0): irregular grains at 60 vol% that had locked in the dense packing and fallen back to 40 % reach 59.5 %,
@@ -121,6 +122,19 @@ Maxwell-Garnett with the interfacial resistance on every fine particle (Nan et a
 doi:10.1063/1.365209) for the conduction and Mori-Tanaka for the elasticity; the films between touching particles stay
 pure resin, with the two particles' interfacial resistances on their faces as on the FEM. The input curve by volume is
 drawn weighted by volume, so the few large particles of a wide distribution are sampled as well as its body.
+
+### Sintering (5.19.0)
+
+A paste of apart spheres is dried until its particles touch, and every contact then grows a neck over a temperature
+profile, by surface, grain-boundary and lattice diffusion, while the particles approach each other and the body shrinks
+freely, along z only (a film on a substrate) or not at all. The growth law of a neck follows a front-tracking solution of
+two sintering spheres within 2 % rms. Every analysis then solves the necked structure; the finite elements cut each neck
+at its own radius. The drying and the sintering are kept step by step in 3D, coloured by the size of the necks. Copper
+and alumina carry published diffusion constants, a copper paste and two silver inks fitted ones; the rate of any other
+powder is fitted with one factor. The mean particle size can grow meanwhile (R² = R₀² + Kt), which slows the sintering
+down until it almost stops, as fine copper and alumina do. A phase that does not sinter, such as alumina among copper, is
+an inert inclusion: it carries load and holds the others back. Spheres only; single small particles are not taken up by
+larger ones.
 
 ### Compression while the resin flows
 
@@ -211,11 +225,7 @@ silver flakes 20 vol% 1.87e6 against 2.02e6 in the plane. The finite volume appr
 and the FEM from above: touching alumina spheres 60 vol% read 2.00 / 2.08 / 2.10 W/mK at 10 / 20 / 30 voxels a
 diameter against the FEM's 2.25 / 2.22 / 2.20, irregular polyhedra 55 vol% 1.40 / 1.55 / 1.60 against 1.81 / 1.79 /
 1.76. The Auto grid therefore puts 20 voxels across a particle (Standard; Fast 10, Accurate 30) where touching
-particles conduct through films on the voxels, and for the voxel elasticity, which joins touching particles through
-the faces they share and reads stiff from above (before, a run of the CTE alone kept the coarser grid): AlN spheres
-40 vol% in epoxy E 15.4 / 10.8 / 9.7 GPa at 10 / 20 / 33 voxels a diameter against the FEM's 8.7. In dense packings the
-voxels stay two to three times too stiff at 20-30 voxels (alumina spheres 60 vol% 65 / 55 GPa against 27); take the
-FEM for dense, high-contrast fillers (from 5.17.3 the voxel elasticity carries resin films, below).
+particles conduct through films on the voxels, and for the voxel elasticity, whose resin films came with 5.17.3 (below).
 
 ### Resin films in the voxel elasticity (5.17.3)
 
@@ -327,7 +337,7 @@ worker's conjugate gradients now take the links from voxel to voxel of the condu
 first use against the CPU's solver on a cell with 120 random links (on the worker's CPU build to 1e-11, with the same
 iterations). A new self-test runs the GPU's calls with every argument the runs pass, on any computer. Beside a GPU,
 FANS with resin films, turned conductivity tensors, films between walls, the electro-thermal steps of Joule heating
-and the tetrahedral FEM still solved on the CPU in 5.17.4 (5.18.0 moves the voxel ones to the GPU, below).
+and the tetrahedral FEM still solved on the CPU in 5.17.4 (5.18.0 moved them to the GPU, above).
 
 ### Parallel execution
 
@@ -356,6 +366,12 @@ curves, capillary underfill filling time and filler settling complete the analys
 
 Effective moisture diffusivity (solved on the water activity), saturated uptake, the uptake curve of a
 part and hygroscopic swelling.
+
+### Curing (5.19.0)
+
+Conversion, exotherm through the part, glass transition, gel and vitrification of the resin over the oven's temperature
+(Kamal–Sourour with diffusion control, DiBenedetto), its chemical and thermal strain, and the strain of the filled
+compound from elastic solves of its microstructure.
 
 ### Electromagnetic shielding
 
@@ -392,8 +408,8 @@ bound resin layer or the adhesion of a filler surface) are determined from measu
 viscosity: the acoustic and diffuse mismatch models as a starting point, an identifiability check, a Bayesian calibration
 on an RVE or particle-dynamics surrogate with credible intervals, and the next measurement that adds the most
 information. Every parameter set solved is listed with the value each sample gave; a measurement that no value in the
-ranges reaches is flagged with the reason (with touching particles the contact resistance is calibrated alongside
-the interface resistance, since the heat crosses the contact faces).
+ranges reaches is flagged with the reason. The resin films between touching particles carry the interface resistance too; a contact
+resistance on top of it can be a second unknown.
 
 ### Studies
 
@@ -441,6 +457,8 @@ one filler of a blend; fields on the RVE faces and on sections, arrows, animated
 | | Mechanical test (tension or compression) | Effective stiffness + one solve at the test load with the elasticity's method | Force-displacement line, apparent modulus, Poisson's ratio or lateral stress, von Mises and axial stress and strain fields, load at the matrix strength |
 | Multiphysics | Thermal stress and warpage (thin film) | Film FV heat flow → FANS voxel FE with a thermal eigenstrain per voxel → laminate theory | Temperature field, curvature and warpage, in-plane stress through the film, largest principal and peeling stress per region, substrate stress |
 | | Joule heating (thin film) | Film FV potential and heat solved in turn with σ(T) | Voltage, peak and face temperatures per step, runaway estimate, current-density and Joule-heat fields |
+| Process | Curing | Kamal–Sourour with diffusion control and heat conduction through the part; DiBenedetto; elastic solves of the RVE | Conversion, exotherm, Tg, gel and vitrification, strain of the resin and of the compound |
+| | Sintering (particle arrangement) | Particle model with a neck radius and an approach per contact | Neck radius, density, shrinkage, contacts and resistivity over time; the necked structure for every analysis |
 | | Cure during the compression | Kamal–Sourour + Castro–Macosko in the 3D compression | Conversion, viscosity, stress and temperature against time, gel stop |
 | Rheology | Viscosity and flowability | FANS creeping flow; particle dynamics (lubrication DEM); Krieger–Dougherty with Farr–Groot φm | Relative viscosity, flow curve, φm, underfill filling time, settling, local shear-rate field |
 | Reliability | Moisture uptake and swelling | Periodic FV on the water activity; swelling eigenstrain with the elasticity's method | D_eff tensor, saturated uptake, uptake curve, swelling strain and CME |
@@ -448,7 +466,7 @@ one filler of a blend; fields on the RVE faces and on sections, arrows, animated
 | | Filtration efficiency | Particle tracking in the Stokes field | Efficiency per particle size, most penetrating size, quality factor |
 | | Diffusion and tortuosity | NASA PuMA | τ, D_eff/D₀, formation factor, MacMullin number, Knudsen and Bosanquet diffusivities |
 | | Acoustic absorption | JCA model from the computed fields | Absorption, surface impedance, octave bands, NRC |
-| Radiation | Radiative extinction | NASA PuMA ray casting | Extinction coefficient, Rosseland k_rad(T) |
+| Radiation | Radiative extinction | Ray casting (the rays of NASA PuMA) | Extinction coefficient, Rosseland k_rad(T) |
 | Structure | Porosity and size distributions | PoreSpy, NASA PuMA | Open/closed porosity, local thickness, chords, two-point correlation |
 | | Porosimetry | PoreSpy | Intrusion/extrusion curves, bubble points |
 | | Pore network | PoreSpy SNOW2 | Pores, throats, coordination numbers |

@@ -389,6 +389,21 @@ class JobQueue:
             self.order.append(jid)
         return job
 
+    def remove(self, job):
+        """Take a run off the list and its folder off the disk, unless that folder is another run's by now: one
+        deleted or moved in Explorer leaves its name free, and a later run of the same case takes it (5.19.0)."""
+        try:
+            with open(os.path.join(job.out_dir, "job.json"), encoding="utf-8") as fh:
+                own = (json.load(fh).get("id") or job.id) == job.id
+        except (OSError, ValueError):
+            own = True
+        if own:
+            shutil.rmtree(job.out_dir, ignore_errors=True)
+        with self.lock:
+            self.jobs.pop(job.id, None)
+            if job.id in self.order:
+                self.order.remove(job.id)
+
     def _restore_one(self, d, dirname, folder, case):
         try:
             with open(os.path.join(d, "job.json"), encoding="utf-8") as fh:

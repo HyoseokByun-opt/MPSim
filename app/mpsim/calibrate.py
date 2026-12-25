@@ -1427,15 +1427,17 @@ def _bracket_notes(samples, U, Y, unknowns, bypass):
                 i2 = near[np.argmin(np.abs(U[near, k] - U[j, k]))]
                 slope = abs(math.log(y[i2]) - math.log(y[j])) / abs(U[i2, k] - U[j, k])
                 need = abs(math.log(meas) - math.log(float(y[j])))
-                # levelling off: the slope next to the end at most half the one further in (an interface resistance
-                # far below what matters). A slope that still grows toward the end (a filler's expansion, whose
-                # effect is linear in the value, not in its logarithm) is widened, however small it is yet.
+                # levelling off: the slope next to the end falls so fast from the one further in that what is left beyond
+                # the end - the slope over its rate of decay, 5.19.0 - is less than half of what is needed (an interface
+                # resistance far below what matters). A slope that still grows toward the end (a filler's expansion,
+                # whose effect is linear in the value, not in its logarithm) is widened, however small it is yet.
                 far = near[np.abs(U[near, k] - U[j, k]) >= abs(U[i2, k] - U[j, k]) + 0.02]
                 levels = True
                 if len(far):
                     i3 = far[np.argmin(np.abs(U[far, k] - U[j, k]))]
                     inner = abs(math.log(y[i3]) - math.log(y[i2])) / abs(U[i3, k] - U[i2, k])
-                    levels = slope <= max(0.5 * inner, 0.02 * need)
+                    apart = 0.5 * abs(U[i3, k] - U[j, k])               # between the middles of the two intervals
+                    levels = slope <= 0.02 * need or (inner > slope and slope * apart <= 0.5 * need * math.log(inner / slope))
                 # one more range width at the slope next to the end (generous: a response that levels off gives less)
                 if levels and slope < need:
                     flat.append(f"{u.label} ({float(u.value(U[j, k])):.3g} and {float(u.value(U[i2, k])):.3g} give "
@@ -1713,7 +1715,11 @@ def run(job, out_dir, log=print, event=None, should_stop=None, limits=None):
             notes.append(f"R_int and R_c of {', '.join(both)} act together in these measurements: they fix a "
                          f"combination (see Identifiability), not each value. A sample in which the contacts weigh "
                          f"differently - a lower content (fewer contacts) or another particle size - separates them; "
-                         f"linking R_c = 2·R_int gives one value from one measurement, with the factor as an assumption.")
+                         + ("linking R_c = 2·R_int gives one value from one measurement, with the factor as an assumption."
+                            if ((base.get("options") or {}).get("tet_overlap") == "merged") else
+                            "R_int alone gives one value from one measurement: it acts on both sides of the resin film "
+                            "between two touching particles as well, and R_c is what else lies in their contact (an "
+                            "oxide, a gap)."))
         if bypass and not br_notes:
             notes.append(f"The particles of {', '.join(bypass)} touch with no contact resistance: R_int does not act "
                          f"on their contact faces, so the estimate also stands for the heat the contacts carry. "

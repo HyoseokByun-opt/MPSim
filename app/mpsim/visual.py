@@ -310,7 +310,8 @@ class ViewWriter:
     """
 
     def __init__(self, out_dir, labels, table, voxel_um, max_n=VIEW_MAX, feature_um=None, n_particles=None,
-                 full_fields=True):
+                 full_fields=True, film=False):
+        self.film = bool(film)                   # the faces normal to z do not repeat
         self.dir = os.path.join(out_dir, "view")
         os.makedirs(self.dir, exist_ok=True)
         self.stride = _stride(max(labels.shape), max_n)
@@ -580,13 +581,18 @@ class ViewWriter:
         with open(os.path.join(self.dir, fn), "w", encoding="utf-8") as fh:
             json.dump({"lines": lines, "kind": kind, "diameter_um": diameter_um},
                       fh, separators=(",", ":"))
+        # the colour range, as of a field: its 1st to 99th percentile. The one voxel of a film between two particles
+        # carries twenty times the mean, and over the full range every line would be one colour
         sp = [v for l in lines for v in (l.get("speed") or [])]
+        lo, hi = (float(v) for v in np.percentile(sp, (1, 99))) if sp else (None, None)
+        if sp and not hi > lo:
+            lo, hi = float(min(sp)), float(max(sp))
         self.meta["paths"] = [x for x in self.meta["paths"] if x["key"] != key]
         self.meta["paths"].append({
             "key": key, "file": fn, "label": label, "group": group, "kind": kind,
             "unit": unit, "diameter_um": diameter_um, "note": note,
-            "n_lines": len(lines), "summary": summary or {},
-            "speed_min": float(min(sp)) if sp else None, "speed_max": float(max(sp)) if sp else None,
+            "n_lines": len({l.get("line", -1 - i) for i, l in enumerate(lines)}), "summary": summary or {},   # not their pieces
+            "speed_min": lo, "speed_max": hi,
             "speed_label": speed_label, "speed_unit": speed_unit})
 
     def add_particles_anim(self, radii_um, phase_of, frames_um, speeds, box_um, strain_step, names, colors,
@@ -675,6 +681,44 @@ class ViewWriter:
                 steps.append(st)
             self.meta["press"]["steps3d"] = steps
             self.meta["press"]["vm_max3d"] = float(max([s["vm_max"] for s in steps] + [0.0]))
+
+    def add_sinter_anim(self, sintered, table, steps_dir=None):
+        """The drying and the sintering step by step, in the files of the compression's player (meta['press'], kind
+        'sintering'): the labels, and in place of the stress the radius of every neck over the smaller particle's."""
+        keys = ("top", "front", "side", "mxz", "mxy", "myz")
+        lab_parts, vm_parts, frames, o_l = [], [], [], 0
+        for f in sintered["frames"]:
+            d = {"shape": f["shape"], "L_um": [float(v) for v in f["L_um"]], "parts": {}}
+            for k in keys:
+                a = np.ascontiguousarray(f[k], np.uint8)
+                d["parts"][k] = [o_l, int(a.shape[0]), int(a.shape[1])]
+                lab_parts.append(a.ravel())
+                vm_parts.append(np.ascontiguousarray(f[k + "_vm"], np.float32).ravel())
+                o_l += a.size
+            frames.append(d)
+        np.concatenate(lab_parts).tofile(os.path.join(self.dir, "press_lab.u8"))
+        np.concatenate(vm_parts).astype(np.float32).tofile(os.path.join(self.dir, "press_vm.f32"))
+        colors = {str(q["value"]): q["color"] for q in self.meta["labels"]}
+        present = sorted({int(v) for p in lab_parts for v in np.unique(p)})
+        fr = sintered["frames"]
+        num = lambda f, k: None if f.get(k) is None else float(f[k])   # noqa: E731
+        self.meta["press"] = {"kind": "sintering", "frames": frames, "lab": "press_lab.u8", "vm": "press_vm.f32", "colors": colors,
+                              "legend": [{"name": table[i]["name"], "color": colors.get(str(i), "#999"),
+                                          "kind": "resin" if table[i]["kind"] == "matrix" else "particle"} for i in present],
+                              "vm_max": 1.0, "box0_um": sintered["box0_um"], "step_h_um": float(sintered.get("step_h_um") or 0) or None,
+                              **{k: [num(f, k) for f in fr] for k in ("density", "neck", "time_s", "T_C")},
+                              "stage": [f["stage"] for f in fr]}
+        vols = [f.get("vol") for f in fr]
+        if steps_dir and vols and all(vols) and os.path.isdir(steps_dir):
+            import shutil
+            dst = os.path.join(self.dir, "press_steps")
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(steps_dir, dst)
+            self.meta["press"]["steps3d"] = [
+                {"lab": "press_steps/" + v["lab"], "vm": "press_steps/" + v["vm"], "vm_max": 1.0, "dims": [int(n) for n in f["shape"]],
+                 "L_um": [float(x) for x in f["L_um"]], "stage": f["stage"], "compression": None, "sigma_zz_Pa": None,
+                 **{k: num(f, k) for k in ("density", "neck", "time_s", "T_C")}} for f, v in zip(fr, vols)]
+            self.meta["press"]["vm_max3d"] = 1.0
 
     def add_network(self, view):
         if not view:
@@ -961,94 +1005,6 @@ class ViewWriter:
                                     auto_orient_normals=False, split_vertices=False)
         return (np.asarray(surf.points, np.float32), np.array(surf.point_data["Normals"], np.float32),
                 np.asarray(surf.faces).reshape(-1, 4)[:, 1:].astype(np.int64))
-
-    def build_voxel_surfaces(self, log=None):
-        """The voxels themselves: every face between a drawn label and the rest,
-        exactly as the solver sees the structure (the "Voxels" style of the 3D
-        view, beside the smooth surfaces). Always the solver's own voxels: a
-        box with more faces than the browser can draw is shown as a corner
-        region (voxel_style.region_um), never as a coarser pick that would
-        no longer be the structure that was solved.
-
-        Written per label as corner points (uint16 grid coordinates, shared
-        between faces), quads, and for each quad the view voxel behind it;
-        the field value of each quad's own voxel is written per field."""
-        grid = self.full
-        vs = self.stride
-        vshape = np.array(self.shape)
-        h = self.voxel_um
-
-        def faces_in(g):
-            n = 0
-            for lab, v, mask, _ in self._phase_masks(g):
-                p = np.pad(mask, 1)
-                n += sum(int(np.count_nonzero(np.diff(p, axis=a))) for a in range(3))
-            return n
-        total = faces_in(grid)
-        shp = np.array(grid.shape)
-        reg = shp.copy()
-        if total > VOX_QUADS_MAX:
-            reg = _region(shp, VOX_QUADS_MAX / total)
-            while True:
-                n = faces_in(grid[:reg[0], :reg[1], :reg[2]])
-                new = np.maximum((reg * 0.9).astype(int), 4)
-                if n <= VOX_QUADS_MAX or np.all(new == reg):
-                    break
-                reg = new
-            grid = grid[:reg[0], :reg[1], :reg[2]]
-        region = None if np.all(reg == shp) else [float(r * h) for r in reg]
-        self.meta["voxel_style"] = {"spacing_um": h, "stride": 1, "files": {}, "region_um": region,
-                                    "n_faces_total": int(total)}
-        self._vox_cells = {}
-        self._vox_out = {}
-        drawn_quads = 0
-        for lab, v, mask, _ in self._phase_masks(grid):
-            p = np.pad(mask, 1)
-            corners, inside, front = [], [], []
-            for ax in range(3):
-                a = np.moveaxis(p, ax, 0)
-                d = a[1:] != a[:-1]
-                i, j, k = np.nonzero(d)
-                ph = a[i + 1, j, k]
-                ins = np.where(ph, i, i - 1)                        # voxel of the phase behind the face
-                out = np.clip(np.where(ph, i - 1, i), 0, a.shape[0] - 3)   # and the one in front of it
-                base = np.stack([i, j - 1, k - 1], axis=1)
-                q = np.stack([base, base + [0, 1, 0], base + [0, 1, 1], base + [0, 0, 1]], axis=1)
-                vox = np.stack([ins, j - 1, k - 1], axis=1)
-                vof = np.stack([out, j - 1, k - 1], axis=1)
-                inv_ax = np.argsort([ax] + [b for b in range(3) if b != ax])
-                corners.append(q[:, :, inv_ax])
-                inside.append(vox[:, inv_ax])
-                front.append(vof[:, inv_ax])
-                del d, i, j, k, ph, ins, out, base, q, vox, vof
-            q = np.concatenate(corners)
-            vox = np.concatenate(inside).astype(np.int32)
-            vof = np.concatenate(front).astype(np.int32)
-            del corners, inside, front, p
-            if not len(q):
-                continue
-            n1 = np.array(grid.shape) + 1
-            flat = q.reshape(-1, 3).astype(np.int64)
-            key = (flat[:, 0] * n1[1] + flat[:, 1]) * n1[2] + flat[:, 2]
-            uk, inv = np.unique(key, return_inverse=True)
-            pts = np.stack([uk // (n1[1] * n1[2]), (uk // n1[2]) % n1[1], uk % n1[2]], axis=1).astype("<u2")
-            quads = inv.reshape(-1, 4).astype("<u4")
-            vv = np.minimum(vox.astype(np.int64) // vs, vshape - 1)
-            vidx = (vv[:, 0] + vshape[0] * (vv[:, 1] + vshape[1] * vv[:, 2])).astype("<u4")
-            fname = f"vox_{v}.bin"
-            with open(os.path.join(self.dir, fname), "wb") as fh:
-                fh.write(struct.pack("<II", len(pts), len(quads)))
-                fh.write(pts.tobytes())
-                fh.write(quads.tobytes())
-                fh.write(vidx.tobytes())
-            self.meta["voxel_style"]["files"][str(v)] = {"file": fname, "n_points": int(len(pts)),
-                                                        "n_quads": int(len(quads)), "fields": {}}
-            self._vox_cells[v] = vox
-            self._vox_out[v] = vof
-            drawn_quads += len(quads)
-        if log:
-            log(f"    voxel faces: {drawn_quads:,}" + (f" in the corner region {' x '.join(f'{r:.3g}' for r in region)}"
-                                                       f" µm (the whole RVE has {total:,})" if region else ""))
 
     # ------------------------------------------------------------ sampling
     def _side_index(self, sf, grid, h):
@@ -1415,6 +1371,15 @@ def bounds_segments(bnd, s):
 # =========================================================================
 # publication renders
 # =========================================================================
+def _bar_fmt(clim, log=False):
+    """The number format of a colour bar: three digits, and as many more as its labels need to differ (a joint at 466.1 to
+    467.5 °C read 466, 467, 467, 467 ...)."""
+    if not clim or log or not clim[1] > clim[0]:
+        return "%.3g"
+    step, big = (clim[1] - clim[0]) / 5.0, max(abs(clim[0]), abs(clim[1]))
+    return f"%.{min(max(3, int(np.ceil(np.log10(big / step))) + 1), 7)}g"
+
+
 def _clim(fmeta, req):
     lo = req.get("vmin")
     hi = req.get("vmax")
@@ -1743,7 +1708,7 @@ def render_scene(view_dir, req, out_png):
     # vertical bar on the right, as in the interactive viewer: it never runs
     # into the RVE, which the default camera shifts to the left
     sbar = {"title": " ", "vertical": True, "position_x": 0.87, "position_y": 0.2, "height": 0.55,
-            "width": 0.04, "title_font_size": 1, "label_font_size": 18, "fmt": "%.3g",
+            "width": 0.04, "title_font_size": 1, "label_font_size": 18, "fmt": _bar_fmt(clim, log),
             "color": ink, "n_labels": 6}
     bar_done = False
 

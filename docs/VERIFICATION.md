@@ -2,7 +2,7 @@
 
 The [README](../README.md) shows the benchmarks in one chart; this page lists the checks, the numbers and the sources.
 
-`5_SELF_TEST.bat` solves **177 problems with known solutions** (111 in the quick set) and compares the results with the
+`5_SELF_TEST.bat` solves **187 problems with known solutions** (121 in the quick set) and compares the results with the
 reference values. A selection:
 
 | Check | Reference | Result |
@@ -17,6 +17,10 @@ reference values. A selection:
 | Built-in periodic FV against PuMA's FV, same field on a three-phase grid | PuMA's operator | equal to 2e-16 |
 | Multi-core Stokes flow and tortuosity | PuMA's single-threaded path, converged | K within 1e-8, τ within 3e-6 (PuMA's stopping test) |
 | Permeability at the default tolerance, spheres and irregular grains | the converged value; K<sub>ij</sub> = K<sub>ji</sub> | within 1e-8; 4e-6 of the diagonal |
+| Permeability of touching spheres, simple / body-centred / face-centred cubic, 96³ | Zick & Homsy 1982 ([doi:10.1017/S0022112082000627](https://doi.org/10.1017/S0022112082000627)) | −6 / −10 / −19 %, falling with the voxel size |
+| Streamlines through random pores: mean length over the thickness | ⟨\|u\|⟩/⟨u<sub>z</sub>⟩ (Duda et al. 2011, [doi:10.1103/PhysRevE.84.036319](https://doi.org/10.1103/PhysRevE.84.036319)) | 1.179 against 1.184; 1986 of 2000 lines cross |
+| Filtration in a straight tube: interception of particles 1/4 and 1/2 as wide | 19.1 and 56.2 % | 19.7 and 58.0 % |
+| Filtration in a straight tube: capture by diffusion at πDL/Q = 0.01 / 0.05 / 0.2 | 10.7 / 28.4 / 60.5 % (Gormley & Kennedy 1949) | 10.7 / 27.6 / 59.1 % |
 | Turned anisotropic particles in the finite volume | the minimum of its energy, written out in NumPy | within 1e-8 |
 | Shortest paths, porosimetry, chords, pore network | scikit-image, PoreSpy | equal |
 | Threaded solves on one thread and on all | the same numbers | identical |
@@ -40,6 +44,8 @@ reference values. A selection:
 | Anisotropic conduction: rotated tensor; tilted anisotropic laminate | exact; laminate formula | 2e-15; 2.6 % at 16 cells per layer (first order) |
 | Maximum packing of bidisperse spheres | Farr–Groot simulations, 27 cases | within 0.011 |
 | Impermeable sphere, moisture diffusion | Maxwell 2/(2+φ) | within 2 % |
+| Radiation between fully penetrable opaque spheres | β = 3 (−ln φ)/(4 a) | 1.20 / 1.12 / 1.07 of it at 8 / 16 / 32 voxels a diameter, 1.02 extrapolated |
+| Radiation between parallel fibres | β across = 16 a ν/(3π), twice β along | 1.09 across, 1.15 along (8 voxels a diameter) |
 | Calibration of R_int and filler k from two particle sizes | known values 2e-7 m²K/W, 2.0 W/m·K | 2.0e-7, 2.01 |
 | Electrical contact resistance on a plane of contact faces | series resistance | exact |
 | Calibration of a bound resin layer from a viscosity (particle dynamics) | known value 10 nm | 10.6 nm (95 % 8.8–12.5) |
@@ -78,6 +84,14 @@ reference values. A selection:
 | Particle list: particles.csv of generated structures of every shape (bulk and film, two phases) drawn again | the generated structure | identical voxel for voxel |
 | One structure three ways: generated, drawn from its particles.csv, read from its structure_labels.tif | the generated voxels and conductivity; the particle dynamics from where the particles are, image against list | 185 spheres: identical voxels and conductivity; 185 found in the image; μr 8.51 (image) against 8.54 (list) |
 | Statistical RVE: realisations until the 95 % interval is within the target | stops at the target or the most allowed; whole-number DOE seeds | passed |
+| Sintering, one neck: copper spheres at 800 °C with published constants | Kuczynski's seven necks (1949) | −17 to +16 %, −4 % on average |
+| Sintering, a packing: dried from 35 to 60 vol%, then free or as a film | the solid's volume; a film shrinks along z only; a rate factor acts as a longer time | kept to 0.1 %; exact; within 1 % |
+| Sintering with growing particles: 150 nm alumina, 1150 °C, 10 000 s | R² = R₀² + Kt; the density of the clock t / (1 + t/t<sub>g</sub>); 84.3 % measured (Wonisch et al. 2007) | grains × 2.50; 84.2 % and 84.2 % |
+| Sintering with inert inclusions: 20 % alumina among copper, 1000 °C | the same density with alumina's own constants as with none; pairs of alumina do not approach | identical; 2 % of the approach of copper pairs |
+| Sintering of a powder that does not hang together, free box | the density never falls | holds |
+| Sintering in one run: periodic array of copper spheres, neck 0.138 of the radius | the converged conductivity of the necked lattice, 0.1212 of copper's | 0.1216 |
+| Necks too small for the mesh, as contact elements of their radius (0.15 and 0.25 R) | gmsh + FEniCSx P2: 0.1249, 0.1967 | 0.1286, 0.1952 |
+| Curing: rate, adiabatic rise, a published cure, the compound's strain | an ODE solver; ΔH/c_p; −0.603 % measured (Jørgensen et al. 2024); the homogenised CTE | 0.6494 vs 0.6496; 247.4 K both; −0.603 %; within 0.1 % |
 | Every step of a compression kept in 3D, also for a reused structure | labels and stress of each step's whole box | passed |
 
 **Benchmarks against the literature.** Every comparison with a published measurement or a published solution is a preset (Home → *Benchmarks against the literature*) with a tutorial in the user guide (chapter 33; the full list with every source is its appendix B.7). Each number is that of the preset run as loaded with this version.
@@ -88,18 +102,34 @@ reference values. A selection:
 |---|---|---|---|---|
 | Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy | Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% | [1] | 5.08 / 6.01 / 7.94 / 12.09 GPa | FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.66 / 7.14 / 9.52 / 12.85 (+11.4 %, +18.7 %, +19.9 %, +6.3 %); 48³ |
 | Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%) | Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% | [2] | 7.4 / 31.9 / 145.0 | friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9 |
-| Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 194), FEM 9.28 ppm/K (+13 %); up to 5.17.2 the voxel elements, faces joined, 8.85 ppm/K |
+| Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC) | Conductivity and expansion of SiC 63 vol% in Al-Si7Mg | [3] | 178 W/m·K, 8.21 ppm/K | 194 W/m·K (+9 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 187), FEM 9.28 ppm/K (+13 %) |
 | mmWave substrate · PTFE + fused silica 60 wt% | Permittivity of PTFE with 60 wt% silica | [5] | Dk 2.9 | Dk 3.02 (+4.3 %) |
-| Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset) |
+| Package-level power inductor · epoxy + carbonyl iron 54 vol% | Permeability of a printed carbonyl-iron core | [6] | μr 7.5 | μr 8.74 (+17 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.30, −29 %, as drawn, kept apart by resin films; see the preset) |
 
 Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the default friction 0.25 with it; that evaluation kept only μ1 of the contact term of their eq. (8). Against the law as printed no single friction coefficient follows it over the three loadings (guide 13.3); the default is still 0.25 - fit it to a measured viscosity where there is one.
+
+<!-- sintering and curing -->
+| Preset (sintering and curing) | Quantity | Ref. | Measured | MPSim |
+|---|---|---|---|---|
+| Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C | Neck radius of a 45 µm copper sphere, 16.5 h at 800 °C | [S1] | 13.6 µm | 12.4 µm (−9 %); seven necks −17 to +16 % |
+| Benchmark · Wilson & Shewmon: shrinkage of 145 µm copper spheres at 905 °C | Linear shrinkage of 145 µm copper spheres at 905 °C, 1 / 10 / 108 h | [S2] | 0.24 / 0.50 / 1.09 % | 0.19 / 0.54 / 1.58 % (−23 %, +8 %, +44 %) |
+| Benchmark · DOE · Koh & Fortini: conductivity of sintered copper at three porosities | Conductivity of sintered copper, porosity 0.385 / 0.203 / 0.093 | [S3] | 0.234 / 0.548 / 0.828 of the solid | 0.250 / 0.590 / 0.768 (+7 %, +8 %, −7 %) |
+| Benchmark · Vagnon et al.: necks and neighbours in a copper powder seen by synchrotron tomography | Neck / particle radius of a copper powder at three times, 1040–1070 °C (rate fitted to the density) | [S6] | 0.395 / 0.435 / 0.475 | 0.391 / 0.440 / 0.471 (−1 %, +1 %, −0.8 %) |
+| Benchmark · DOE · Olmos et al.: copper powder with 0-30 % of alumina that does not sinter | Density after 2 h at 1000 °C over that at the start, copper with 0 / 10 / 20 / 30 % alumina (rate fitted to the first) | [S7] | 1.105 / 1.088 / 1.055 / 1.035 | 1.104 / 1.092 / 1.077 / 1.059 (−0.1 %, +0.3 %, +2 %, +2 %) |
+| Benchmark · epoxy cured in an oven: temperature and strain against Jørgensen et al. 2024 | Strain of an epoxy after its cure | [S4] | −0.603 % | −0.603 % (eight cures: 7 % off on average) |
 
 *A parameter fitted to a published measurement* (the measurement fixes an unknown, which then predicts the other properties)
 
 | Preset | Quantity | Ref. | Measured | MPSim |
 |---|---|---|---|---|
-| Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement) | Conductivity of Cu + diamond 50 vol% | [4] | 640 W/m·K | the paper's interface conductance 36–56 MW/m²K gives 767–794 W/m·K (+20 to +24 %); 10.6 MW/m²K reproduces the measurement (640) |
+| Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement) | Conductivity of Cu + diamond 50 vol% | [4] | 640 W/m·K | the paper's interface conductance 36–56 MW/m²K gives 758–786 W/m·K (+18 to +23 %); 10.6 MW/m²K gives 629 (−2 %) |
 | FEM · AlSiC, SiC 63 vol%: bonded contacts between the SiC | Expansion of AlSiC with bonded contacts between the SiC | [3] | 8.21 ppm/K | 9.28 / 9.18 / 8.95 / 8.84 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: necks between spheres go part of the way (+7.7 % at 0.6) |
+| Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024 | Resistivity of a 50 nm silver ink, 30 min at 150 / 200 / 250 / 300 / 350 °C; two constants fitted at 150 and 250 °C | [S5] | 30.4 / 15.7 / 7.1 / 2.6 / 2.6 µΩ·cm | 30.6 / 13.3 / 6.8 / 2.6 / 2.3 (+1 %, −16 %, −4 %, −1 %, −13 %) |
+| Benchmark · Wonisch et al.: 150 nm alumina at 1150 °C, its grains growing | Relative density of 150 nm alumina after 500 / 2500 / 10 000 s at 1150 °C | [S8] | 0.724 / 0.791 / 0.843 | 0.727 / 0.798 / 0.834 |
+| Benchmark · DOE · copper paste of 100-500 nm sintered in hydrogen at 225-300 °C against Ishikawa et al. 2018 | Density of a copper paste after 60 min at 225 / 250 / 300 °C, resistivity at 300 °C | [S9] | 0.72 / 0.75 / 0.78, 4.3 µΩ·cm | 0.72 / 0.75 / 0.78, 3.8 µΩ·cm |
+| Benchmark · DOE · cure of an epoxy moulding compound at 145-190 °C against Hwang & Chang 2005 | Conversion of an epoxy moulding compound after 50 s at 145 / 160 / 175 / 190 °C | [S10] | 0.31 / 0.66 / 0.88 / 0.97 | 0.30 / 0.61 / 0.86 / 0.97 |
+
+[S1] G. C. Kuczynski, JOM 1 (1949) 169, [doi:10.1007/BF03398090](https://doi.org/10.1007/BF03398090); [S2] T. L. Wilson, P. G. Shewmon, Trans. AIME 236 (1966) 48, from [doi:10.2109/jcersj1950.86.991_130](https://doi.org/10.2109/jcersj1950.86.991_130); [S3] J. C. Y. Koh, A. Fortini, Int. J. Heat Mass Transfer 16 (1973) 2013, [doi:10.1016/0017-9310(73)90104-X](https://doi.org/10.1016/0017-9310(73)90104-X); [S4] J. K. Jørgensen et al., Polymers 16 (2024) 2435, [doi:10.3390/polym16172435](https://doi.org/10.3390/polym16172435); [S5] H. Park et al., Materials 17 (2024) 978, [doi:10.3390/ma17050978](https://doi.org/10.3390/ma17050978); [S6] A. Vagnon et al., Acta Mater. 56 (2008) 1084, [doi:10.1016/j.actamat.2007.11.008](https://doi.org/10.1016/j.actamat.2007.11.008); [S7] L. Olmos et al., Powder Technol. 190 (2009) 134, [doi:10.1016/j.powtec.2008.04.057](https://doi.org/10.1016/j.powtec.2008.04.057); [S8] A. Wonisch et al., Acta Mater. 55 (2007) 5187, [doi:10.1016/j.actamat.2007.05.038](https://doi.org/10.1016/j.actamat.2007.05.038); [S9] D. Ishikawa et al., ESTC (2018), [doi:10.1109/ESTC.2018.8546455](https://doi.org/10.1109/ESTC.2018.8546455); [S10] S.-J. Hwang, Y.-S. Chang, J. Polym. Sci. Part B 43 (2005) 2392, [doi:10.1002/polb.20540](https://doi.org/10.1002/polb.20540).
 
 *Published and exact solutions* (the presets with one particle per box are one cell of a periodic array: Domain → Periodic array)
 
@@ -138,9 +168,9 @@ Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the 
 17. S. Timoshenko, “Analysis of bi-metal thermostats”, *J. Opt. Soc. Am.* **11** (3), 233 (1925). [doi:10.1364/JOSA.11.000233](https://doi.org/10.1364/JOSA.11.000233).
 
 **RVE size.** The 7× and 10× criteria were determined from repeated runs on independent random structures, evaluated
-with the statistical method of Kanit et al. (2003). The random scatter of one realisation (95 % interval) was ±0.12 % /
-±0.14 % for the conductivity of 30 vol% fillers, ±4.3 % / ±1.9 % at 50 vol%, and ±0.92 % / ±0.38 % for the Young's
-modulus at 30 vol% (7× / 10×). The size bias was within the scatter from 5× onwards.
+with the statistical method of Kanit et al. (2003). The random scatter of one realisation (95 % interval) was ±0.84 % /
+±0.38 % for the conductivity of 30 vol% fillers, ±0.98 % / ±0.46 % at 50 vol%, and ±1.42 % / ±0.54 % for the Young's
+modulus at 30 vol% (7× / 10×). The mean was within 1 % of that of the largest RVE from 4× onwards.
 
 <p align="center">
   <img src="images/rve_size_study.png" alt="RVE size study" width="85%">
