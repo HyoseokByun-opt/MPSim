@@ -29,7 +29,7 @@
   "description": "Open-source simulator for the effective properties of semiconductor materials computed from their 3D microstructure on voxel representative volume elements (RVEs).",
   "applicationCategory": "ScientificApplication",
   "operatingSystem": "Windows 10, Windows 11",
-  "softwareVersion": "5.18.2",
+  "softwareVersion": "5.19.0",
   "license": "https://opensource.org/licenses/MIT",
   "url": "https://hyoseokbyun-opt.github.io/MPSim/",
   "downloadUrl": "https://github.com/HyoseokByun-opt/MPSim/releases/latest",
@@ -163,6 +163,7 @@
       <a href="#solvers">Solvers</a>
       <a href="#example">Example</a>
       <a href="#fem">FEM</a>
+      <a href="#sintering">Sintering</a>
       <a href="#coupled">Coupled</a>
       <a href="#verification">Verification</a>
       <a href="#download">Download</a>
@@ -183,7 +184,7 @@
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf">User guide (PDF)</a>
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim">Source code</a>
     </div>
-    <div class="meta"><b>Version 5.18.2</b> · MIT License · Windows 10 / 11 ·
+    <div class="meta"><b>Version 5.19.0</b> · MIT License · Windows 10 / 11 ·
       <a href="https://doi.org/10.5281/zenodo.23120194">DOI 10.5281/zenodo.23120194</a></div>
     <figure class="banner">
       <img src="assets/hero.webp" width="1240" height="620" fetchpriority="high"
@@ -228,6 +229,8 @@
           <ul><li>Stiffness, engineering constants, CTE tensor (FFT-preconditioned voxel elements, on an NVIDIA GPU through AMReX and cuFFT)</li><li>Thermal stress; α1 / α2 above Tg</li><li>Tension or compression test by displacement, force or pressure: force-displacement line, stress fields, load at the matrix strength</li></ul></div>
         <div class="card"><span class="tag">Rheology</span><h3>Viscosity and flowability</h3>
           <ul><li>Viscosity of uncured compounds, flow curves</li><li>Particle dynamics of the fillers: particle-size effect and shear thinning, on CPU or GPU</li><li>Maximum packing, underfill filling time, settling</li><li>Compression of the RVE in 3D while its resins flow: the strain and von Mises stress of each region, pores that close</li></ul></div>
+        <div class="card"><span class="tag">Process</span><h3>Sintering and curing</h3>
+          <ul><li>Drying and sintering of a paste or a powder over a temperature profile: necks, density, shrinkage, and every property of the structure that results</li><li>Cure of a resin through a part: conversion, exotherm, glass transition, strain of the resin and of the filled compound</li></ul></div>
         <div class="card"><span class="tag">Multiphysics</span><h3>Coupled analyses</h3>
           <ul><li>Thermal stress and warpage of a film from the heat flowing through it: temperature field, per-voxel thermal strain by Tg, laminate release free, on a substrate or held flat</li><li>Joule heating with a temperature-dependent resistance, up to thermal runaway</li><li>Cure of the resins while the RVE is pressed: Kamal–Sourour kinetics, Castro–Macosko viscosity, gel stop</li></ul></div>
         <div class="card"><span class="tag">Reliability</span><h3>Moisture</h3>
@@ -421,6 +424,25 @@
     </div>
   </section>
 
+  <section id="sintering">
+    <div class="wrap">
+      <h2>Sintering and curing</h2>
+      <p class="sub">A sintered metal conducts through the necks between its particles. MPSim dries a paste until its particles touch, grows a
+        neck at every contact over the temperature profile, and solves every property on the structure that results.</p>
+      <figure class="shot plots"><img src="assets/sintering.webp" width="2016" height="1376" loading="lazy"
+             alt="A silver ink before, during and after sintering with the necks coloured by their size; its resistivity over the sintering temperature and the strain of an epoxy during a cure, computed and measured"></figure>
+      <p>Top: 638 silver particles of 50 nm, dried from 35 to 55 vol%, heated at 10 °C/min to 300 °C and held for 30 min; the film
+        shrinks in thickness by 36 % and ends at 2.47 µΩ·cm (about 4 minutes). Bottom left: H. Park et al. measured a silver ink at five
+        temperatures (<i>Materials</i> <b>17</b>, 978 (2024), <a href="https://doi.org/10.3390/ma17050978">doi:10.3390/ma17050978</a>);
+        two diffusion constants were fitted at 150 and 250 °C, the other three temperatures are predicted within 16 %. Bottom right: the
+        strain of an epoxy from the oven's temperature alone, against the sensor of J. K. Jørgensen et al. (<i>Polymers</i> <b>16</b>, 2435
+        (2024), <a href="https://doi.org/10.3390/polym16172435">doi:10.3390/polym16172435</a>); over their eight cures the final strain is
+        met within 7 % on average.</p>
+      <p class="note">How a neck of a given size conducts needs no fitting. How fast necks grow differs from powder to powder by a factor of
+        100 and more: a paste of your own needs one measurement to set the rate. The model holds spheres, without grain growth.</p>
+    </div>
+  </section>
+
   <section id="coupled">
     <div class="wrap">
       <h2>Coupled analyses</h2>
@@ -489,17 +511,18 @@
   <section id="verification">
     <div class="wrap">
       <h2>Verification</h2>
-      <p class="sub">The self-test solves 177 problems with known solutions. Every run also checks its own box size, resolution, particle count,
+      <p class="sub">The self-test solves 187 problems with known solutions. Every run also checks its own box size, resolution, particle count,
         convergence and rigorous bounds, and says why when one of them fails. Published solutions are met within 0.5 %, except where voxels
-        draw a curved wall or random particles carry the result; measured composites lie within 30 %, most of them within 20 %.</p>
-      <figure class="shot plots"><img src="assets/accuracy.webp" width="1972" height="1224" loading="lazy"
-             alt="Deviation of MPSim from published solutions and measurements for 19 benchmarks"></figure>
+        draw a curved wall or random particles carry the result; measured values lie within 30 %, most of them within 20 %. The shrinkage of
+        sintering copper spheres is overestimated by 44 % after 108 hours.</p>
+      <figure class="shot plots"><img src="assets/accuracy.webp" width="1972" height="1717" loading="lazy"
+             alt="Deviation of MPSim from published solutions and measurements for 27 benchmarks"></figure>
       <div style="height:18px"></div>
       <div class="stats">
-        <div class="stat"><b>177</b><span>self-test problems with known solutions</span></div>
+        <div class="stat"><b>187</b><span>self-test problems with known solutions</span></div>
         <div class="stat"><b>7× / 10×</b><span>RVE edge per largest particle, from Kanit et al. statistics</span></div>
-        <div class="stat"><b>63</b><span>ready-to-run presets for semiconductor materials, 19 of them benchmarks against published measurements and solutions; 59 with a tutorial in the guide</span></div>
-        <div class="stat"><b>68</b><span>materials in the library, all editable</span></div>
+        <div class="stat"><b>75</b><span>ready-to-run presets for semiconductor materials, 29 of them benchmarks against published measurements and solutions; 71 with a tutorial in the guide</span></div>
+        <div class="stat"><b>73</b><span>materials in the library, all editable</span></div>
       </div>
       <h3 style="margin:30px 0 8px">Presets</h3>
       <ul class="presets">
@@ -518,6 +541,7 @@
         <li>Compression · closed mould with voids</li><li>Compression · two resins side by side</li>
         <li>Cure–flow · MUF pressed at 175 °C</li><li>Thermal stress and warpage · MUF on a Si die</li>
         <li>Joule heating · Ag-filled adhesive joint</li>
+        <li>Sintering · silver ink film</li><li>Curing · epoxy + silica 50 vol%</li>
         <li>FEM · alumina + BN compound on a tetrahedral mesh fitted to the particles</li>
         <li>FEM · EMC stiffness and CTE on a tetrahedral mesh fitted to the particles</li>
         <li>FEM · grains with thin fibres on a graded tetrahedral mesh</li>
@@ -527,6 +551,8 @@
         <li>Benchmarks · Rayleigh's sphere array, Hasselman–Johnson, Maxwell Garnett, Einstein, Trouton, two layers, Poiseuille, Maxwell's moisture solution</li>
         <li>Benchmarks · particle dynamics against Krieger–Dougherty and against Boyer et al.'s measured law</li>
         <li>Benchmark · DOE · glass spheres in epoxy at Smith's four loadings</li>
+        <li>Benchmarks · sintering: Kuczynski's necks, Wilson &amp; Shewmon's shrinkage, Koh &amp; Fortini's sintered copper, Park et al.'s silver ink, Vagnon et al.'s tomography of a copper powder, Olmos et al.'s copper with alumina, Wonisch et al.'s alumina, Ishikawa et al.'s copper paste</li>
+        <li>Benchmark · epoxy cured in an oven, against Jørgensen et al.; cure of a moulding compound, against Hwang &amp; Chang</li>
         <li>Short glass fibres · diameter and length distributed independently</li><li>Alumina flakes · three axes</li>
         <li>Crushed silica · sized by volume-equivalent diameter</li><li>Structure from a TIFF · CT-like stack of an EMC</li>
         <li>Viscosity from a TIFF · touching silica spheres of a scan, separated and sheared</li>
@@ -543,6 +569,12 @@
         <tr><td>Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC)<span class="src">Conductivity and expansion of SiC 63 vol% in Al-Si7Mg <a href=#bref3>[3]</a></span></td><td>178 W/m·K, 8.21 ppm/K</td><td>195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), FEM 9.28 ppm/K (+13 %); up to 5.17.2 the voxel elements, faces joined, 8.85 ppm/K</td></tr>
         <tr><td>mmWave substrate · PTFE + fused silica 60 wt%<span class="src">Permittivity of PTFE with 60 wt% silica <a href=#bref5>[5]</a></span></td><td>Dk 2.9</td><td>Dk 3.02 (+4.3 %)</td></tr>
         <tr><td>Package-level power inductor · epoxy + carbonyl iron 54 vol%<span class="src">Permeability of a printed carbonyl-iron core <a href=#bref6>[6]</a></span></td><td>μr 7.5</td><td>μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset)</td></tr>
+        <tr><td>Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C<span class="src">Neck radius of a 45 µm copper sphere on copper, published diffusion constants <a href=#bref18>[18]</a></span></td><td>13.6 µm</td><td>12.4 µm (−9 %); the paper's seven necks −17 to +16 %</td></tr>
+        <tr><td>Benchmark · Wilson &amp; Shewmon: shrinkage of 145 µm copper spheres at 905 °C<span class="src">Linear shrinkage after 1 / 10 / 108 h, published diffusion constants <a href=#bref19>[19]</a></span></td><td>0.24 / 0.50 / 1.09 %</td><td>0.19 / 0.54 / 1.58 % (−23 %, +8 %, +44 %)</td></tr>
+        <tr><td>Benchmark · DOE · Koh &amp; Fortini: conductivity of sintered copper at three porosities<span class="src">Conductivity / that of solid copper, porosity 0.385 / 0.203 / 0.093 <a href=#bref20>[20]</a></span></td><td>0.234 / 0.548 / 0.828</td><td>0.250 / 0.590 / 0.768 (+7 %, +8 %, −7 %)</td></tr>
+        <tr><td>Benchmark · Vagnon et al.: necks and neighbours in a copper powder seen by synchrotron tomography<span class="src">Neck / particle radius of a copper powder at three times, the rate fitted to its density <a href=#bref23>[23]</a></span></td><td>0.395 / 0.435 / 0.475</td><td>0.391 / 0.440 / 0.471 (−1 %, +1 %, −0.8 %)</td></tr>
+        <tr><td>Benchmark · DOE · Olmos et al.: copper powder with 0-30 % of alumina that does not sinter<span class="src">Density after 2 h at 1000 °C over that at the start, with 0 / 10 / 20 / 30 % alumina, the rate fitted to the first <a href=#bref24>[24]</a></span></td><td>1.105 / 1.088 / 1.055 / 1.035</td><td>1.104 / 1.092 / 1.077 / 1.059 (−0.1 %, +0.3 %, +2 %, +2 %)</td></tr>
+        <tr><td>Benchmark · epoxy cured in an oven: temperature and strain against Jørgensen et al. 2024<span class="src">Strain of an epoxy after its cure <a href=#bref21>[21]</a></span></td><td>−0.603 %</td><td>−0.603 %; the paper's eight cures −14 to +10 %</td></tr>
       </table>
       <p class="note">Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the default friction 0.25 with it - an evaluation that kept only μ<sub>1</sub> of the contact term of their eq. (8). Against the law as printed no single friction coefficient follows it over the three loadings; the default is still 0.25.</p>
       <h4>A parameter fitted to a published measurement</h4>
@@ -550,6 +582,10 @@
         <tr><th>Preset and quantity</th><th>Measured</th><th>MPSim</th></tr>
         <tr><td>Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement)<span class="src">Conductivity of Cu + diamond 50 vol% <a href=#bref4>[4]</a></span></td><td>640 W/m·K</td><td>the paper's interface conductance 36–56 MW/m²K gives 767–794 W/m·K (+20 to +24 %); 10.6 MW/m²K reproduces the measurement (640)</td></tr>
         <tr><td>FEM · AlSiC, SiC 63 vol%: bonded contacts between the SiC<span class="src">Expansion of AlSiC with bonded contacts between the SiC <a href=#bref3>[3]</a></span></td><td>8.21 ppm/K</td><td>9.28 / 9.18 / 8.95 / 8.84 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: necks between spheres go part of the way (+7.7 % at 0.6)</td></tr>
+        <tr><td>Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024<span class="src">Resistivity of a 50 nm silver ink, 30 min at 150 / 200 / 250 / 300 / 350 °C; two constants fitted at 150 and 250 °C <a href=#bref22>[22]</a></span></td><td>30.4 / 15.7 / 7.1 / 2.6 / 2.6 µΩ·cm</td><td>30.6 / 13.3 / 6.8 / 2.6 / 2.3 (+1 %, −16 %, −4 %, −1 %, −13 %)</td></tr>
+        <tr><td>Benchmark · Wonisch et al.: 150 nm alumina at 1150 °C, its grains growing<span class="src">Relative density of 150 nm alumina after 500 / 2500 / 10 000 s at 1150 °C <a href=#bref25>[25]</a></span></td><td>0.724 / 0.791 / 0.843</td><td>0.727 / 0.798 / 0.834</td></tr>
+        <tr><td>Benchmark · DOE · copper paste of 100-500 nm sintered in hydrogen at 225-300 °C against Ishikawa et al. 2018<span class="src">Density after 60 min at 225 / 250 / 300 °C; resistivity at 300 °C (µΩ·cm) <a href=#bref26>[26]</a></span></td><td>0.72 / 0.75 / 0.78; 4.3</td><td>0.72 / 0.75 / 0.78; 3.8</td></tr>
+        <tr><td>Benchmark · DOE · cure of an epoxy moulding compound at 145-190 °C against Hwang &amp; Chang 2005<span class="src">Conversion after 50 s at 145 / 160 / 175 / 190 °C <a href=#bref27>[27]</a></span></td><td>0.31 / 0.66 / 0.88 / 0.97</td><td>0.30 / 0.61 / 0.86 / 0.97</td></tr>
       </table>
       <h4>Published and exact solutions</h4>
       <table class="bench">
@@ -584,6 +620,16 @@
         <li id="bref15">R. S. Farr, R. D. Groot, “Close packing density of polydisperse hard spheres”, <i>J. Chem. Phys.</i> <b>131</b> (24), 244104 (2009). <a href="https://doi.org/10.1063/1.3276799">doi:10.1063/1.3276799</a>.</li>
         <li id="bref16">T. Ishigami, T. Homma, “An importance quantification technique in uncertainty analysis for computer models”, <i>Proc. First Int. Symp. on Uncertainty Modeling and Analysis</i>, 398–403 (1990). <a href="https://doi.org/10.1109/ISUMA.1990.151285">doi:10.1109/ISUMA.1990.151285</a>.</li>
         <li id="bref17">S. Timoshenko, “Analysis of bi-metal thermostats”, <i>J. Opt. Soc. Am.</i> <b>11</b> (3), 233 (1925). <a href="https://doi.org/10.1364/JOSA.11.000233">doi:10.1364/JOSA.11.000233</a>.</li>
+        <li id="bref18">G. C. Kuczynski, “Self-diffusion in sintering of metallic particles”, <i>JOM</i> <b>1</b>, 169–178 (1949). <a href="https://doi.org/10.1007/BF03398090">doi:10.1007/BF03398090</a>; the table as reprinted in <a href="https://doi.org/10.2497/jjspm.33.291">doi:10.2497/jjspm.33.291</a>.</li>
+        <li id="bref19">T. L. Wilson, P. G. Shewmon, <i>Trans. Metall. Soc. AIME</i> <b>236</b>, 48 (1966), read from the replot in Y. Moriyoshi, W. Komatsu, <i>J. Ceram. Assoc. Jpn.</i> <b>86</b>, 130–136 (1978). <a href="https://doi.org/10.2109/jcersj1950.86.991_130">doi:10.2109/jcersj1950.86.991_130</a>.</li>
+        <li id="bref20">J. C. Y. Koh, A. Fortini, “Prediction of thermal conductivity and electrical resistivity of porous metallic materials”, <i>Int. J. Heat Mass Transfer</i> <b>16</b>, 2013–2022 (1973). <a href="https://doi.org/10.1016/0017-9310(73)90104-X">doi:10.1016/0017-9310(73)90104-X</a>.</li>
+        <li id="bref21">J. K. Jørgensen, V. K. Maes, L. P. Mikkelsen, T. L. Andersen, “A precise prediction of the chemical and thermal shrinkage during curing of an epoxy resin”, <i>Polymers</i> <b>16</b>, 2435 (2024). <a href="https://doi.org/10.3390/polym16172435">doi:10.3390/polym16172435</a>.</li>
+        <li id="bref22">H. Park, K. Ryu, H. Lee, Y. Moon, J. Y. Hwang, S. J. Moon, “Physical characteristics of sintered silver nanoparticle inks with different sizes during furnace sintering”, <i>Materials</i> <b>17</b>, 978 (2024). <a href="https://doi.org/10.3390/ma17050978">doi:10.3390/ma17050978</a>.</li>
+        <li id="bref23">A. Vagnon, J. P. Rivière, J. M. Missiaen, D. Bellet, M. Di Michiel, C. Josserond, D. Bouvard, “3D statistical analysis of a copper powder sintering observed in situ by synchrotron microtomography”, Acta Mater. 56 (2008) 1084–1093. <a href="https://doi.org/10.1016/j.actamat.2007.11.008">doi:10.1016/j.actamat.2007.11.008</a>.</li>
+        <li id="bref24">L. Olmos, C. L. Martin, D. Bouvard, “Sintering of mixtures of powders: Experiments and modelling”, Powder Technol. 190 (2009) 134–140. <a href="https://doi.org/10.1016/j.powtec.2008.04.057">doi:10.1016/j.powtec.2008.04.057</a>.</li>
+        <li id="bref25">A. Wonisch, O. Guillon, T. Kraft, M. Moseler, H. Riedel, J. Rödel, “Stress-induced anisotropy of sintering alumina: Discrete element modelling and experiments”, Acta Mater. 55 (2007) 5187–5199. <a href="https://doi.org/10.1016/j.actamat.2007.05.038">doi:10.1016/j.actamat.2007.05.038</a>.</li>
+        <li id="bref26">D. Ishikawa, H. Nakako, Y. Kawana, C. Sugama, M. Negishi, Y. Ejiri, S. Ueda, B. N. An, H. Wurst, B. Leyrer, T. Blank, M. Weber, “Copper die-bonding sinter paste: Sintering and bonding properties”, 7th Electronic System-Integration Technology Conference (ESTC) (2018) 1–10. <a href="https://doi.org/10.1109/ESTC.2018.8546455">doi:10.1109/ESTC.2018.8546455</a>.</li>
+        <li id="bref27">S.-J. Hwang, Y.-S. Chang, “Isobaric cure shrinkage behaviors of epoxy molding compound in isothermal state”, J. Polym. Sci. Part B: Polym. Phys. 43 (2005) 2392–2398. <a href="https://doi.org/10.1002/polb.20540">doi:10.1002/polb.20540</a>.</li>
       </ol>
     </div>
   </section>
@@ -604,7 +650,7 @@ cd C:\MPSim
 1_INSTALL.bat
 2_RUN_LOCAL.bat</code></pre></div>
       </div>
-      <p class="note" style="margin-top:14px">User guides, 333 pages in English and 316 in Korean:
+      <p class="note" style="margin-top:14px">User guides, 384 pages in English and 360 in Korean:
         <a href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf">English (PDF)</a> ·
         <a href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-KO.pdf">Korean (PDF)</a>.
         Each simulation chapter describes how the property is measured, how MPSim computes it and how the results are read.</p>
