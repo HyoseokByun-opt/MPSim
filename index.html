@@ -29,7 +29,7 @@
   "description": "Open-source simulator for the effective properties of semiconductor materials computed from their 3D microstructure on voxel representative volume elements (RVEs).",
   "applicationCategory": "ScientificApplication",
   "operatingSystem": "Windows 10, Windows 11",
-  "softwareVersion": "5.19.0",
+  "softwareVersion": "5.20.0",
   "license": "https://opensource.org/licenses/MIT",
   "url": "https://hyoseokbyun-opt.github.io/MPSim/",
   "downloadUrl": "https://github.com/HyoseokByun-opt/MPSim/releases/latest",
@@ -184,7 +184,7 @@
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf">User guide (PDF)</a>
       <a class="btn" href="https://github.com/HyoseokByun-opt/MPSim">Source code</a>
     </div>
-    <div class="meta"><b>Version 5.19.0</b> · MIT License · Windows 10 / 11 ·
+    <div class="meta"><b>Version 5.20.0</b> · MIT License · Windows 10 / 11 ·
       <a href="https://doi.org/10.5281/zenodo.23120194">DOI 10.5281/zenodo.23120194</a></div>
     <figure class="banner">
       <img src="assets/hero.webp" width="1240" height="620" fetchpriority="high"
@@ -511,7 +511,7 @@
   <section id="verification">
     <div class="wrap">
       <h2>Verification</h2>
-      <p class="sub">The self-test solves 187 problems with known solutions. Every run also checks its own box size, resolution, particle count,
+      <p class="sub">The self-test solves 190 problems with known solutions. Every run also checks its own box size, resolution, particle count,
         convergence and rigorous bounds, and says why when one of them fails. Published solutions are met within 0.5 %, except where voxels
         draw a curved wall or random particles carry the result; measured values lie within 30 %, most of them within 20 %. The shrinkage of
         sintering copper spheres is overestimated by 44 % after 108 hours.</p>
@@ -519,7 +519,7 @@
              alt="Deviation of MPSim from published solutions and measurements for 27 benchmarks"></figure>
       <div style="height:18px"></div>
       <div class="stats">
-        <div class="stat"><b>187</b><span>self-test problems with known solutions</span></div>
+        <div class="stat"><b>190</b><span>self-test problems with known solutions</span></div>
         <div class="stat"><b>7× / 10×</b><span>RVE edge per largest particle, from Kanit et al. statistics</span></div>
         <div class="stat"><b>75</b><span>ready-to-run presets for semiconductor materials, 29 of them benchmarks against published measurements and solutions; 71 with a tutorial in the guide</span></div>
         <div class="stat"><b>73</b><span>materials in the library, all editable</span></div>
@@ -566,7 +566,7 @@
         <tr><th>Preset and quantity</th><th>Measured</th><th>MPSim</th></tr>
         <tr><td>Benchmark · DOE · glass spheres in epoxy at Smith's four loadings; Measured benchmark · glass spheres 40 vol% in epoxy<span class="src">Young's modulus of epoxy with glass spheres, 22.5 / 30.3 / 39.6 / 49.6 vol% <a href=#bref1>[1]</a></span></td><td>5.08 / 6.01 / 7.94 / 12.09 GPa</td><td>FEM 5.12 / 6.32 / 8.15 / 11.22 (+0.7 %, +5.1 %, +2.6 %, -7.2 %); voxel elements 5.66 / 7.14 / 9.52 / 12.85 (+11.4 %, +18.7 %, +19.9 %, +6.3 %); 48³</td></tr>
         <tr><td>Benchmark · particle dynamics against Boyer et al.'s measured law (friction 0.25, 50 vol%)<span class="src">Shear viscosity of non-Brownian spheres / the liquid's, 40 / 50 / 55 vol% <a href=#bref2>[2]</a></span></td><td>7.4 / 31.9 / 145.0</td><td>friction 0.25 (default): 6.1 / 22.9 / 104.2; friction 0.5: 6.4 / 30.3 / 408.9</td></tr>
-        <tr><td>Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC)<span class="src">Conductivity and expansion of SiC 63 vol% in Al-Si7Mg <a href=#bref3>[3]</a></span></td><td>178 W/m·K, 8.21 ppm/K</td><td>195 W/m·K (+10 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 189), FEM 9.28 ppm/K (+13 %); up to 5.17.2 the voxel elements, faces joined, 8.85 ppm/K</td></tr>
+        <tr><td>Power-module baseplate · Al-Si7Mg + SiC 63 vol% (AlSiC)<span class="src">Conductivity and expansion of SiC 63 vol% in Al-Si7Mg <a href=#bref3>[3]</a></span></td><td>178 W/m·K, 8.21 ppm/K</td><td>194 W/m·K (+9 %; the tetrahedral FEM, interface 1e-8 m²K/W; voxels 187), FEM 9.28 ppm/K (+13 %); up to 5.17.2 the voxel elements, faces joined, 8.85 ppm/K</td></tr>
         <tr><td>mmWave substrate · PTFE + fused silica 60 wt%<span class="src">Permittivity of PTFE with 60 wt% silica <a href=#bref5>[5]</a></span></td><td>Dk 2.9</td><td>Dk 3.02 (+4.3 %)</td></tr>
         <tr><td>Package-level power inductor · epoxy + carbonyl iron 54 vol%<span class="src">Permeability of a printed carbonyl-iron core <a href=#bref6>[6]</a></span></td><td>μr 7.5</td><td>μr 8.65 (+15 %; the iron particles in contact as in a cured composite, 4.8 per particle, on the FEM - 5.21, −31 %, as drawn, kept apart by resin films; 5.97 on the voxels of 5.12; see the preset)</td></tr>
         <tr><td>Benchmark · Kuczynski: the neck of copper spheres after 16.5 h at 800 °C<span class="src">Neck radius of a 45 µm copper sphere on copper, published diffusion constants <a href=#bref18>[18]</a></span></td><td>13.6 µm</td><td>12.4 µm (−9 %); the paper's seven necks −17 to +16 %</td></tr>
@@ -580,8 +580,8 @@
       <h4>A parameter fitted to a published measurement</h4>
       <table class="bench">
         <tr><th>Preset and quantity</th><th>Measured</th><th>MPSim</th></tr>
-        <tr><td>Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement)<span class="src">Conductivity of Cu + diamond 50 vol% <a href=#bref4>[4]</a></span></td><td>640 W/m·K</td><td>the paper's interface conductance 36–56 MW/m²K gives 767–794 W/m·K (+20 to +24 %); 10.6 MW/m²K reproduces the measurement (640)</td></tr>
-        <tr><td>FEM · AlSiC, SiC 63 vol%: bonded contacts between the SiC<span class="src">Expansion of AlSiC with bonded contacts between the SiC <a href=#bref3>[3]</a></span></td><td>8.21 ppm/K</td><td>9.28 / 9.18 / 8.95 / 8.84 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: necks between spheres go part of the way (+7.7 % at 0.6)</td></tr>
+        <tr><td>Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement)<span class="src">Conductivity of Cu + diamond 50 vol% <a href=#bref4>[4]</a></span></td><td>640 W/m·K</td><td>the paper's interface conductance 36–56 MW/m²K gives 758–784 W/m·K (+18 to +22 %); 10.6 MW/m²K gives 632 (−1 %)</td></tr>
+        <tr><td>FEM · AlSiC, SiC 63 vol%: bonded contacts between the SiC<span class="src">Expansion of AlSiC with bonded contacts between the SiC <a href=#bref3>[3]</a></span></td><td>8.21 ppm/K</td><td>9.29 / 9.20 / 8.97 / 8.83 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: necks between spheres go part of the way (+7.6 % at 0.6)</td></tr>
         <tr><td>Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024<span class="src">Resistivity of a 50 nm silver ink, 30 min at 150 / 200 / 250 / 300 / 350 °C; two constants fitted at 150 and 250 °C <a href=#bref22>[22]</a></span></td><td>30.4 / 15.7 / 7.1 / 2.6 / 2.6 µΩ·cm</td><td>30.6 / 13.3 / 6.8 / 2.6 / 2.3 (+1 %, −16 %, −4 %, −1 %, −13 %)</td></tr>
         <tr><td>Benchmark · Wonisch et al.: 150 nm alumina at 1150 °C, its grains growing<span class="src">Relative density of 150 nm alumina after 500 / 2500 / 10 000 s at 1150 °C <a href=#bref25>[25]</a></span></td><td>0.724 / 0.791 / 0.843</td><td>0.727 / 0.798 / 0.834</td></tr>
         <tr><td>Benchmark · DOE · copper paste of 100-500 nm sintered in hydrogen at 225-300 °C against Ishikawa et al. 2018<span class="src">Density after 60 min at 225 / 250 / 300 °C; resistivity at 300 °C (µΩ·cm) <a href=#bref26>[26]</a></span></td><td>0.72 / 0.75 / 0.78; 4.3</td><td>0.72 / 0.75 / 0.78; 3.8</td></tr>
@@ -650,7 +650,7 @@ cd C:\MPSim
 1_INSTALL.bat
 2_RUN_LOCAL.bat</code></pre></div>
       </div>
-      <p class="note" style="margin-top:14px">User guides, 384 pages in English and 360 in Korean:
+      <p class="note" style="margin-top:14px">User guides, 388 pages in English and 363 in Korean:
         <a href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf">English (PDF)</a> ·
         <a href="https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-KO.pdf">Korean (PDF)</a>.
         Each simulation chapter describes how the property is measured, how MPSim computes it and how the results are read.</p>
