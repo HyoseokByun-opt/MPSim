@@ -5385,6 +5385,30 @@ def affine_axis(codes, Ps, Rs, gap, film):
     return ax, float(ratio[0])
 
 
+def _sphere_sweeps(d, V, wide):
+    """Moves of every sphere after its packing (5.20.0): more where the packing is crowded (equilibrate.sweeps_for). 150 equal
+    spheres at 58 vol% got 3,000 moves each and conducted 1.39 W/m·K; four times as many bring them to 1.28, where they stay."""
+    from . import equilibrate as EQ
+    from .solvers.viscosity import rcp_farr_groot
+    d = np.asarray(d, float)
+    q = np.sort(d)[:: max(1, len(d) // 4000)]
+    crowd = float(np.sum(math.pi / 6.0 * d ** 3)) / float(V) / float(rcp_farr_groot(q))
+    return EQ.sweeps_for(len(d), crowd, wide) if crowd > 0.86 else 0             # below that the number of 5.19.0 is enough
+
+
+def _flatness(code, P):
+    """The longest over the shortest extent of a particle (a polyhedron counts as round)."""
+    if code in (0, 6):
+        return 1.0
+    if code == 1:
+        e = (P[0], P[1], P[2] if P[2] > 0.0 else P[0])
+    elif code in (2, 3):
+        e = (P[0], P[1] + (P[0] if code == 3 else 0.0))
+    else:
+        e = (P[0], P[1], P[2])
+    return float(max(e) / max(min(e), 1e-300))
+
+
 def pack_affine(Ps, ax, cr, L, T, film, rng, log=None, should_stop=None):
     """Spheroids of revolution of one aspect ratio cr = c/a, all with their axis along box axis ax (affine_axis): the
     box stretched by 1 / cr along ax turns them into spheres of diameter 2a, which are packed as spheres are - the
@@ -5402,6 +5426,7 @@ def pack_affine(Ps, ax, cr, L, T, film, rng, log=None, should_stop=None):
     x, scale = jam_spheres(d, float(L), float(Lz_pack), float(Wt), rng, log=log, should_stop=should_stop)
     r = 0.5 * d * scale * (1.0 - 1e-9)
     sweeps = int(min(MC_SWEEPS_MAX, max(200, MC_SWEEP_MOVES / n)))
+    sweeps = max(sweeps, _sphere_sweeps(d, float(L) * float(L) * Ls, float(d.max()) >= STAGED_RATIO * float(d.min())))
     rho_arr, rho_max = _rho_args(None)
     x = np.ascontiguousarray(x)
     rate = mc_sweeps(x, r, float(L), sweeps, 0.05 * float(r.min()), int(rng.integers(1 << 30)), float(Lz_pack),
@@ -6885,6 +6910,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             wide = jam_now and float(diam.max()) >= STAGED_RATIO * float(diam.min())
             sweeps = int(min(MC_SWEEPS_MAX, max(200, MC_SWEEP_MOVES * (STAGED_SWEEPS if (staged is not None or wide)
                                                                        else 1.0) / n)))
+            sweeps = max(sweeps, _sphere_sweeps(d_excl, V, wide or staged is not None))
             if rho is not None:
                 # an uneven dispersion settles into its profile by the biased moves
                 # (with jumps across the box): more sweeps where they are cheap
@@ -7004,6 +7030,26 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
         rsa_parts = {"codes": [], "P": [], "R": [], "centers": [], "phase": []}
         rsa_ov = 0
         carry = {}                        # per phase: the particles drawn and not yet placed (P, R)
+
+        def may_mix():
+            """Whether this packing can be mixed: not beside networks drawn on the voxels, nor in an uneven dispersion, whose
+            places are meant; a phase whose particles may overlap keeps its places (its necks) and the others move around it."""
+            return (rho is None and not any(p_["shape"] == G.NETWORK for p_ in phases)
+                    and not any(p_.get("_no_mixing") for p_ in phases)
+                    and any(not phases[i_].get("overlap") for i_ in part_idx))
+
+        def mix(codes_, P_, R_, C_, ph_, rot_, gap_, Lz_, drawn_=None):
+            """equilibrate.equilibrate for the particles of this generation. Returns (centres, orientations, sizes of P_'s)."""
+            from . import equilibrate as EQ
+            vol_ = np.array([SH.volume(int(c_), p_, poly_meta) for c_, p_ in zip(codes_, P_)])
+            mob = np.array([not phases[int(q_)].get("overlap") for q_ in ph_])
+            ext = np.array([_flatness(int(c_), p_) for c_, p_ in zip(codes_, P_)])
+            C2_, R2_, inf = EQ.equilibrate(C_, R_, codes_, P_, poly_meta, rot_, float(L), float(Lz_), float(T) if film else 0.0, gap=gap_, mobile=mob,
+                                           cone=(np.asarray(rot_) == 0) & (ext >= POLY_FLAT), cone_deg=ELL_CONE, volumes=vol_, rng=rng, log=log,
+                                           should_stop=should_stop, drawn=drawn_)
+            size_ = inf.pop("_size")
+            info["equilibration"] = inf
+            return C2_, R2_, size_
 
         def rsa_round(label, inset_test=0.0, gap_on=True):
             """One RSA round for the phases still short: the particles drawn and
@@ -7231,6 +7277,29 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             topped = topup_overlap()
             if topped:
                 info["overlap_topup"] = topped
+            r_ = {k_: np.concatenate(v_) for k_, v_ in rsa_parts.items() if len(v_)}
+            if len(r_.get("codes", ())) > 1 and may_mix():
+                # 5.20.0: the placement mixed as a resin holds the particles (equilibrate.py)
+                rot_ = np.array([-1 if nominal[int(p_)]["code"] == 0 else _rotmode(
+                    (phases[int(p_)].get("orientation") or {}).get("mode", "iso"),
+                    (phases[int(p_)].get("orientation") or {}).get("spread_deg", 0)) for p_ in r_["phase"]], np.int64)
+                gap_ = np.array([max(float(phases[int(p_)].get("gap_frac", 0.0) or 0.0) * 2.0 * SH.circumradius(int(c_), P_), sep * h)
+                                 for p_, c_, P_ in zip(r_["phase"], r_["codes"], r_["P"])])
+                # (a film: its period one particle longer than it is thick, so that no particle meets another through the walls)
+                Lz_ = T + 3.0 * max(SH.circumradius(int(c_), P_) for c_, P_ in zip(r_["codes"], r_["P"])) if film else T
+                C_, R_, _ = mix(r_["codes"].astype(np.int64), r_["P"], r_["R"], r_["centers"], r_["phase"].astype(np.int64), rot_, gap_, Lz_)
+                owner[:] = 0
+                pid = 1
+                buf = buffer_for(r_["P"], r_["codes"])
+                ph_ = r_["phase"].astype(np.int64)
+                _, shared = raster_all(owner, phase_of, overlap_of, net_of, float(h), r_["codes"].astype(np.int64), np.ascontiguousarray(C_),
+                                       np.ascontiguousarray(R_), r_["P"], planes, nfaces, np.zeros(len(ph_)), ph_, pid, buf, film)
+                pid += len(ph_)
+                rsa_parts = {"codes": [r_["codes"]], "P": [r_["P"]], "R": [R_], "centers": [C_], "phase": [r_["phase"]]}
+                lab_now = np.where(owner > 0, phase_of[np.maximum(owner, 0)], -1)
+                for i in part_idx:
+                    count[i] = int(np.count_nonzero(lab_now == i))
+                del lab_now
             for key in parts:
                 parts[key].extend(rsa_parts[key])
             for i, (cP, _) in carry.items():
@@ -7538,6 +7607,7 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
             for c in set(codes.tolist()):
                 sel = codes == c
                 Ps[np.ix_(sel, _linear_slots(c))] *= scale
+            P_full = Ps.copy()                       # before the repair on the voxels, which may shrink particles
             buf = buffer_for(Ps, codes)
             need = pid + len(codes) + 8
             if need > len(phase_of):
@@ -7597,6 +7667,23 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
                                               nfaces, np.zeros(len(codes)), ph_arr, pid, buf, film)
                     log(f"  particles may overlap by up to {k} voxel{'s' if k > 1 else ''} ({k * h:.3g} µm): "
                         f"{conflicts:,} voxels shared by two particles, each given to one of them")
+            if len(codes) > 1 and may_mix():
+                # 5.20.0: every dense packing of shapes other than spheres is mixed as spheres always were (equilibrate.py); what the
+                # repair shrank grows back to its size while the particles move
+                fac_ = np.array([P_[0] / F_[0] for P_, F_ in zip(Ps, P_full)])
+                C, Rs, fac_ = mix(codes, P_full, Rs, C, ph_arr, rotm, gap if np.any(gap) else gap_user, Lz_pack, fac_ if (fac_ < 1.0 - 1e-9).any() else None)
+                if shr["n"]:
+                    for c in set(codes.tolist()):
+                        sel = np.flatnonzero(codes == c)
+                        slots = _linear_slots(c)
+                        Ps[np.ix_(sel, slots)] = P_full[np.ix_(sel, slots)] * fac_[sel][:, None]
+                    small_ = fac_ < 1.0 - 1e-9
+                    shr = {"n": int(small_.sum()), "min": float(fac_.min()), "mean": float(fac_[small_].mean()) if small_.any() else 1.0,
+                           "below_90": int(np.sum(fac_ < 0.9 - 1e-9))}
+                C, Rs = np.ascontiguousarray(C), np.ascontiguousarray(Rs)
+                owner[:] = 0
+                _, conflicts = raster_all(owner, phase_of, overlap_of, net_of, float(h), codes, C, Rs, Ps, planes, nfaces,
+                                          np.zeros(len(codes)), ph_arr, pid, buf, film)
             info["shrunk"] = shr
             if shr["n"]:
                 log(f"  !! {shr['n']} of {len(codes)} particles were caught in each other at their corners and "
@@ -7762,6 +7849,8 @@ def generate(N, h, phases, seed=0, log=print, should_stop=None, contacts="apart"
     info["particles"] = {"codes": p_codes, "P": p_P, "R": p_R, "phase": p_phase, "centers": p_centers,
                          "axes": p_R[:, 2, :] if len(p_R) else np.zeros((0, 3))}
     info["planes"] = (planes, nfaces)
+    if (info.get("equilibration") or {}).get("sweeps") and not info["equilibration"].get("kept") and info.get("route"):
+        info["route"] += ", then mixed (random moves of every particle)"
     info["seconds"] = time.time() - t0
     info["N"], info["h_um"], info["L_um"] = N, h, L
     info["nz"], info["film"], info["T_um"] = nz, film, T

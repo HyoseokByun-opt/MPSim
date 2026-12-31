@@ -1132,7 +1132,9 @@ def _methods(r):
     rz = (r.get("realisations") or [{}])[0]
     gap = o.get("particle_gap_vox") or 0
     out.append("Microstructure: periodic voxel RVE. Spheres are packed by growth with overlap relaxation followed by "
-               "Monte-Carlo equilibration, other shapes by voxel random sequential addition or rigid clump relaxation, "
+               "Monte-Carlo equilibration, other shapes by voxel random sequential addition, by an exact packing of their "
+               "shapes or by rigid clump relaxation, each followed by random moves and turns of every particle without "
+               "overlap (hard-particle Monte-Carlo), "
                "networks are thresholded Gaussian random fields. Particles never overlap; "
                + (f"they are kept {gap:g} voxels apart where the loading allows." if gap else
                   "they may touch, as in a filled compound.")

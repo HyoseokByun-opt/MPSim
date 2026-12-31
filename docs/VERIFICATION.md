@@ -2,7 +2,7 @@
 
 The [README](../README.md) shows the benchmarks in one chart; this page lists the checks, the numbers and the sources.
 
-`5_SELF_TEST.bat` solves **187 problems with known solutions** (121 in the quick set) and compares the results with the
+`5_SELF_TEST.bat` solves **190 problems with known solutions** (124 in the quick set) and compares the results with the
 reference values. A selection:
 
 | Check | Reference | Result |
@@ -72,6 +72,9 @@ reference values. A selection:
 | Stopped run started again; run folder copied elsewhere; run folder ZIP | its structure reused; listed after a server restart; imported with its 3D view | passed |
 | Progressive overlap: equal spheres at 66 vol% (above random close packing) | content reached, overlap bounded by the voxels allowed | 65.96 % with ≤ 2 voxels, 2.7 % of the particle voxels shared (without: 61.3 % at the size entered) |
 | Spheres that may overlap beside spheres that may not (45 + 10 and 40 + 20 vol%) | both loadings reached, the first phase overlapping in both routes | 44.82 + 9.96 %, 39.86 + 20.00 % |
+| Mixing, the overlap test: 9,500 pairs of ellipsoids, capsules, polyhedra and boxes | Perram-Wertheim; distance of two segments; separating axes | the same answer for every pair |
+| Mixing, one powder four ways: spheres, spheroids of c/a 0.985, capsules and superellipsoids that are nearly spheres, 50 vol% | the same number of close neighbours | 1.29 / 1.25 / 1.14 / 1.06 a particle; the walls of a film and the directions given are kept |
+| Mixing, back to the full size: 106 bodies at 50 vol% made 4 % larger where they stand | every one at its size, none overlapping (56 vol%) | all 106, drawn smaller or overlapping at the start; deepest overlap 0.00 % of the diameter |
 | Irregular grains (3 µm, log-normal) at 60 vol% by the clump relaxation, 256³ | the loading reached, no particle shrunk (5.8.0: locked, 40.6 %) | 59.53 %, sizes within 0.3 % of the input |
 | Platelets 1:1:0.25 at 50 vol% with a share of overlap below what they need | the loading at the sizes entered (5.8.0: 42.95 %, every size 5 % small) | 49.30 %, sizes exact, the share reported |
 | Fibres of a fixed 1 µm diameter, length log-normal, by the clump relaxation | the diameter entered (5.8.0: 0.984 µm) | 1.00004 µm |
@@ -122,8 +125,8 @@ Earlier versions gave the law of Boyer et al. as 5.7 / 20.7 / 103 and chose the 
 
 | Preset | Quantity | Ref. | Measured | MPSim |
 |---|---|---|---|---|
-| Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement) | Conductivity of Cu + diamond 50 vol% | [4] | 640 W/m·K | the paper's interface conductance 36–56 MW/m²K gives 758–786 W/m·K (+18 to +23 %); 10.6 MW/m²K gives 629 (−2 %) |
-| FEM · AlSiC, SiC 63 vol%: bonded contacts between the SiC | Expansion of AlSiC with bonded contacts between the SiC | [3] | 8.21 ppm/K | 9.28 / 9.18 / 8.95 / 8.84 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: necks between spheres go part of the way (+7.7 % at 0.6) |
+| Heat spreader · Cu + diamond 50 vol% (400 µm, interface from a measurement) | Conductivity of Cu + diamond 50 vol% | [4] | 640 W/m·K | the paper's interface conductance 36–56 MW/m²K gives 758–784 W/m·K (+18 to +22 %); 10.6 MW/m²K gives 632 (−1 %) |
+| FEM · AlSiC, SiC 63 vol%: bonded contacts between the SiC | Expansion of AlSiC with bonded contacts between the SiC | [3] | 8.21 ppm/K | 9.29 / 9.20 / 8.97 / 8.83 ppm/K for a neck of 0 / 0.3 / 0.45 / 0.6: necks between spheres go part of the way (+7.6 % at 0.6) |
 | Benchmark · DOE · silver ink sintered at five temperatures against Park et al. 2024 | Resistivity of a 50 nm silver ink, 30 min at 150 / 200 / 250 / 300 / 350 °C; two constants fitted at 150 and 250 °C | [S5] | 30.4 / 15.7 / 7.1 / 2.6 / 2.6 µΩ·cm | 30.6 / 13.3 / 6.8 / 2.6 / 2.3 (+1 %, −16 %, −4 %, −1 %, −13 %) |
 | Benchmark · Wonisch et al.: 150 nm alumina at 1150 °C, its grains growing | Relative density of 150 nm alumina after 500 / 2500 / 10 000 s at 1150 °C | [S8] | 0.724 / 0.791 / 0.843 | 0.727 / 0.798 / 0.834 |
 | Benchmark · DOE · copper paste of 100-500 nm sintered in hydrogen at 225-300 °C against Ishikawa et al. 2018 | Density of a copper paste after 60 min at 225 / 250 / 300 °C, resistivity at 300 °C | [S9] | 0.72 / 0.75 / 0.78, 4.3 µΩ·cm | 0.72 / 0.75 / 0.78, 3.8 µΩ·cm |

@@ -236,8 +236,9 @@ exact one checks it; both start from the exact shapes of the particles:
   <img src="images/two_solvers.png" alt="Heat flux of one compound on the voxels and on the fitted mesh, and both conductivities against the grid" width="100%">
 </p>
 
-Alumina spheres of 4 µm (45 vol%) with boron nitride platelets (5 vol%) in epoxy, the same particles on every grid, MPSim
-5.18.2:
+Alumina spheres of 4 µm (45 vol%) with boron nitride platelets (5 vol%) in epoxy, the same particles on every grid. The packing
+is one of MPSim 5.18.2, whose particles lie closer together than in a mixed resin; that makes it the harder case for both
+(mixed as since 5.20.0, the recipe conducts 1.03 W/m·K on the voxels and 1.07 on the mesh at 64³):
 
 | Grid | Conductivity, voxels (W/m·K) | Conductivity, fitted mesh | Stiffness and expansion, voxels | Stiffness and expansion, fitted mesh |
 |---|---|---|---|---|
@@ -274,7 +275,7 @@ Particles that were sintered or pressed together are joined over an area. The ne
 temperature profile ([above](#a-silver-ink-from-the-liquid-to-the-sintered-film)); here one size is given to all of them. *Solver settings →
 Bonded contacts: neck radius / particle radius* joins two particles where their surfaces come close: a neck of that radius
 where they touch, smaller where a gap is left, as material of the particles (conduction and elasticity, lattice and graded
-mesh). AlSiC with 63 vol% SiC and a measured 8.21 ppm/K (Guo et al., the baseplate preset): 9.28 / 9.18 / 8.95 / 8.84 ppm/K
+mesh). AlSiC with 63 vol% SiC and a measured 8.21 ppm/K (Guo et al., the baseplate preset): 9.29 / 9.20 / 8.97 / 8.83 ppm/K
 for a neck of 0 / 0.3 / 0.45 / 0.6; the Hashin–Shtrikman range is 8.05 (SiC a connected skeleton) to 9.51, and spheres bonded
 at 63 vol% do not reach the measured value. The necks' material comes from the particles they join, so the loading stays as
 entered (5.18.2); spheres on a cubic lattice joined by necks conduct within 0.3 % of FEniCSx at a neck of 0.4 and 0.6.

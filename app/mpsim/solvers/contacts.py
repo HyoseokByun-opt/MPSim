@@ -146,20 +146,24 @@ def pairs(ginfo, Lg, gper, conductive, reach=0.5):
         # more than one image - every image within reach is listed (a and -a once each)
         sh = [np.arange(-1, 2) if gper[ax_] else np.zeros(1, int) for ax_ in range(3)]
         shifts = np.array([[i, j, k] for i in sh[0] for j in sh[1] for k in sh[2]], float)
-        al, bl, dl = [], [], []
-        for p_ in range(len(idx)):
-            for q_ in range(p_, len(idx)):
-                i, j = idx[p_], idx[q_]
-                for s_ in shifts:
-                    if i == j and (not s_.any() or tuple(s_) < (0, 0, 0)):
-                        continue
-                    dv = c[j] + s_ * box - c[i]
-                    if np.sqrt((dv * dv).sum()) <= rr:
-                        al.append(i)
-                        bl.append(j)
-                        dl.append(dv)
-        if not al:
+        al, bl, dl, order = [], [], [], []
+        here = cKDTree(c[idx])
+        for m_, s_ in enumerate(shifts):
+            # the particles of the cell against those of one image of it (up to 5.19.0 a loop over every pair and image in
+            # Python: 5 min for 2,500 polyhedra)
+            q = here.sparse_distance_matrix(cKDTree(c[idx] + s_ * box), rr, output_type="ndarray")
+            i, j = q["i"].astype(np.int64), q["j"].astype(np.int64)
+            ok = (i < j) if (not s_.any() or tuple(s_) < (0, 0, 0)) else (i <= j)
+            i, j = i[ok], j[ok]
+            al.append(i)
+            bl.append(j)
+            dl.append(c[idx[j]] + s_ * box - c[idx[i]])
+            order.append(np.full(len(i), m_, np.int64))
+        i, j, m_ = np.concatenate(al), np.concatenate(bl), np.concatenate(order)
+        if not len(i):
             return empty
+        o_ = np.lexsort((m_, j, i))
+        al, bl, dl = idx[i[o_]], idx[j[o_]], np.concatenate(dl)[o_]
         a, b, d = np.array(al, np.int64), np.array(bl, np.int64), np.array(dl, float)
     else:
         tree = cKDTree(c[idx], boxsize=box)

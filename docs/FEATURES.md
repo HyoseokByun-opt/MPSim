@@ -30,6 +30,12 @@ with Monte-Carlo moves between the steps (log-normal irregular grains at 62 vol%
 59.9 with 721 shrunk in 792 s; random cubes, octahedra and dodecahedra jam at 0.65-0.66, near shaken dice); other
 shapes, and polyhedra with them, by rigid-clump relaxation with an exact-shape repair.
 
+Every packing ends with mixing (5.20.0): each particle takes 200 to 15,000 small random moves and turns, and a move after
+which it overlaps a neighbour is taken back (hard-particle Monte-Carlo; the overlap test is exact for every shape, by the
+walk of Gilbert, Johnson and Keerthi, IEEE J. Robot. Autom. 4, 193 (1988)). Up to 5.19.0 only spheres were mixed. Other
+shapes stood where the packing had pushed them, and at 35 to 50 vol% their structures conducted 20 to 54 % too well.
+Spheroids that are nearly spheres now conduct as spheres do, within 2 %.
+
 Spheres of very different sizes (a coarse and a fine filler, a wide distribution) are packed largest first, which
 takes minutes where growing all of them at once took an hour (alumina 2.4 + 0.3 µm, 50.5 vol% in a 10 µm film: 139 s
 against 3,807 s) and leaves the small spheres around the large ones within 4-9 % of the equilibrium of a hard-sphere

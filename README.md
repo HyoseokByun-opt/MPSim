@@ -8,12 +8,12 @@
 <h3 align="center">From a recipe to a data sheet: the effective properties of filled, sintered<br>and porous materials, computed from their microstructure</h3>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.19.0-0b62c4" alt="version 5.19.0">
+  <img src="https://img.shields.io/badge/version-5.20.0-0b62c4" alt="version 5.20.0">
   <img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python 3.11">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-555555" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT licence">
   <a href="https://doi.org/10.5281/zenodo.23120194"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.23120194.svg" alt="DOI 10.5281/zenodo.23120194"></a>
-  <img src="https://img.shields.io/badge/self--test-187%20checks-2da44e" alt="187 self-test checks">
+  <img src="https://img.shields.io/badge/self--test-190%20checks-2da44e" alt="190 self-test checks">
   <a href="#documentation"><img src="https://img.shields.io/badge/user%20guide-EN%20%7C%20KO-8250df" alt="user guide in English and Korean"></a>
 </p>
 
@@ -45,7 +45,7 @@ materials, conductive adhesives, sintered metals, low-k and high-k dielectrics, 
 - **One workspace in the browser,** from the recipe to the report. It runs on one PC or on a server for the local network,
   without internet access. No data leave the machine.
 - **Every result can be checked.** Each run tests its own box size, resolution and convergence, and compares the value with
-  the rigorous bounds. 187 problems with known solutions come with the program.
+  the rigorous bounds. 190 problems with known solutions come with the program.
 - **Fast on the computer you have.** It uses every core of the CPU, and an NVIDIA GPU where there is one, with the same
   values.
 
@@ -150,7 +150,7 @@ the literature*).
 Published solutions are met within 0.5 %, except where voxels draw a curved wall (3 to 4 %) or random particles carry the
 result (viscosity, up to 20 %). Measured values lie within 30 %, most of them within 20 %: that includes what the
 publications leave open, such as the interfaces, the particle shapes and the real size distribution. The shrinkage of
-sintering copper spheres is met within 25 % up to 10 hours and overestimated by 44 % after 108. [All 187 checks, every benchmark and its source →](docs/VERIFICATION.md)
+sintering copper spheres is met within 25 % up to 10 hours and overestimated by 44 % after 108. [All 190 checks, every benchmark and its source →](docs/VERIFICATION.md)
 
 ## Examples
 
@@ -312,8 +312,8 @@ read the numbers and the pictures, and what is assumed.
 
 | | |
 |---|---|
-| English, 384 pages | [MPSim-User-Guide-EN.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf) |
-| Korean, 360 pages | [MPSim-User-Guide-KO.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-KO.pdf) |
+| English, 388 pages | [MPSim-User-Guide-EN.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-EN.pdf) |
+| Korean, 363 pages | [MPSim-User-Guide-KO.pdf](https://github.com/HyoseokByun-opt/MPSim/releases/latest/download/MPSim-User-Guide-KO.pdf) |
 | Details on GitHub | [Features](docs/FEATURES.md) · [Examples](docs/EXAMPLES.md) · [Verification](docs/VERIFICATION.md) · [Release notes](https://github.com/HyoseokByun-opt/MPSim/releases) |
 
 ## Citing
@@ -321,7 +321,7 @@ read the numbers and the pictures, and what is assumed.
 Published work that uses MPSim should cite the software (GitHub shows the citation under **Cite this repository**,
 from [CITATION.cff](CITATION.cff)):
 
-> H. Byun, *MPSim: Material Property Simulation*, version 5.19.0, Zenodo (2026). https://doi.org/10.5281/zenodo.23120194
+> H. Byun, *MPSim: Material Property Simulation*, version 5.20.0, Zenodo (2026). https://doi.org/10.5281/zenodo.23120194
 
 The DOI 10.5281/zenodo.23120194 always resolves to the latest version; each release also has its own DOI on Zenodo.
 

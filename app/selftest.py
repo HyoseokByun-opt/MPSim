@@ -5436,8 +5436,8 @@ def t_settle():
 @check("Progressive overlap in the random placement (Voxel steps, no share limit - the overlap Auto of 5.12.0 grows in "
        "place instead): log-normal spheroids (c/a 0.5) at 50 vol% whose placement jams "
        "2-3 % short are finished in seconds by placing the same particles with an overlap of a voxel or two (not "
-       "minutes of clump relaxation), so the sizes placed stay the distribution's; the voxel overlap check finds the "
-       "overlap it allowed, and none in a placement at 30 vol% that needs none (the placement asked for: from 5.16.0 "
+       "minutes of clump relaxation), so the sizes placed stay the distribution's; the mixing that "
+       "follows takes the overlap out again (5.20.0), and a placement at 30 vol% needs none (the placement asked for: from 5.16.0 "
        "non-spherical particles at 45 vol% and more skip it and are packed densely at once)", quick=False)
 def t_rsa_overlap():
     from mpsim import generate as GEN
@@ -5476,10 +5476,12 @@ def t_rsa_overlap():
         clump = any("clump packing" in str(l) for l in lines)
         expect(any("jammed" in str(l) for l in lines), f"seed {seed}: the placement did not jam ({vf:.4f})")
         expect(1 <= k <= 3 and not clump and vf > 0.495, f"seed {seed}: overlap {k}, clump {clump}, vf {vf:.4f}")
-        expect(0 < oc["shared"] and oc["of_particles"] < 0.02, f"seed {seed}: shared {oc['shared']} ({oc['of_particles']:.4f})")
+        # allowed while the particles were placed; they come apart while they are mixed, so that less is left than two voxel layers
+        left = (info.get("equilibration") or {}).get("left", 0)
+        expect(oc["of_particles"] < 0.002 and left <= 0.02 * len(info["particles"]["codes"]), f"seed {seed}: shared {oc['shared']} ({oc['of_particles']:.4f}), {left} still overlap")
         expect(dt < 60, f"seed {seed} took {dt:.0f} s")
         xr.append(SH.particle_dims("spheroid", 1, info["particles"]["P"])["d"])
-        out.append(f"seed {seed} {100 * vf:.2f} vol% with up to {k} voxel(s), {100 * oc['of_particles']:.2f} % shared, {dt:.1f} s")
+        out.append(f"seed {seed} {100 * vf:.2f} vol% placed with an overlap of up to {k} voxel(s), {100 * oc['of_particles']:.2f} % shared after the mixing, {dt:.1f} s")
     # the sizes placed: the input's (every particle drawn is placed)
     code, Ps, _ = SH.draw_sample("spheroid", gp[0]["size_um"], gp[0]["dist"], n=20000)
     xi = SH.particle_dims("spheroid", code, Ps)["d"]
@@ -5566,8 +5568,8 @@ def t_fixed_dim_kept():
 
 @check("A share of overlap below what the packing needs: platelets at 50 vol% packed with 1 voxel of overlap are not "
        "built again without it (which shrank 89 % of them, 42.95 vol% with every size 5 % small up to 5.8.0) - the "
-       "build that reaches the loading is kept and the check reports its share; cuboid platelets need no overlap any "
-       "more (5.14.0: packed with their exact shapes)", quick=False)
+       "build that reaches the loading is kept, and since 5.20.0 its overlaps are gone after the mixing, every disc at its size; cuboid platelets "
+       "need no overlap any more (5.14.0: packed with their exact shapes)", quick=False)
 def t_share_keeps_loading():
     from mpsim import generate as GEN
     from mpsim import pipeline as PL
@@ -5585,15 +5587,18 @@ def t_share_keeps_loading():
         ov = PL.overlap_steps(spec["options"])
         lab, info = GEN.generate(120, 0.15, gp, seed=1, log=lambda *a: None, contacts="keep", gap_vox=0.0,
                                  overlap_steps=ov)
-        return float((lab == 1).mean()), (info.get("shrunk") or {}).get("n"), info.get("overlap_over_share"), info
+        oc = GEN.overlap_check(lab.shape, 0.15, info, gp)
+        return float((lab == 1).mean()), (info.get("shrunk") or {}).get("n"), info.get("overlap_over_share"), info, oc
     # cuboids 3 x 3 x 0.75 um: packed exactly, the loading reached without overlap
-    vf_c, shr_c, kept_c, inf_c = build("cuboid", {"d": 3.0, "ly": 3.0, "lz": 0.75, "unit": "um"})
+    vf_c, shr_c, kept_c, inf_c, _ = build("cuboid", {"d": 3.0, "ly": 3.0, "lz": 0.75, "unit": "um"})
     expect(vf_c > 0.98 * 0.50 and not shr_c and not kept_c and "polyhedra" in inf_c.get("route", ""),
            f"cuboids: vf {vf_c:.4f}, shrunk {shr_c}, kept {kept_c}, route {inf_c.get('route', '')[:40]}")
-    # discs of the same size (clump relaxation): the build with 1 voxel of overlap is kept, none shrunk
-    vf, shr, kept, _ = build("cylinder", {"d": 3.0, "length": 0.75, "unit": "um"})
-    expect(vf > 0.97 * 0.50 and not shr and kept, f"discs: vf {vf:.4f}, shrunk {shr}, kept {kept}")
-    return (f"cuboids {100 * vf_c:.2f} % without overlap (exact); discs {100 * vf:.2f} % with {kept['share_pct']:.2f} % "
+    # discs of the same size (clump relaxation): the loading reached, none shrunk, and what overlapped came apart in the mixing - or the
+    # build with the overlap is kept and its share reported
+    vf, shr, kept, inf, oc = build("cylinder", {"d": 3.0, "length": 0.75, "unit": "um"})
+    pct = 100.0 * float(oc["of_particles"])
+    expect(vf > 0.97 * 0.50 and not shr and (pct <= 0.3 or kept), f"discs: vf {vf:.4f}, shrunk {shr}, kept {kept}, shared {pct:.3f} %")
+    return (f"cuboids {100 * vf_c:.2f} % without overlap (exact); discs {100 * vf:.2f} % with {pct:.3f} % "
             f"of the voxels in two particles (0.3 % allowed), none shrunk")
 
 
@@ -5630,8 +5635,8 @@ def t_loading_stop():
 
 
 @check("Particles a few voxels thin beside a dense packing: cylinders 0.1 µm across (2 voxels, lengths log-normal 3-5 µm) "
-       "with spheres at 62 vol% packed by the clump relaxation with progressive overlap lose the voxels they share with "
-       "the spheres and are topped up to their voxel loading", quick=False)
+       "with spheres at 62 vol% packed by the clump relaxation with progressive overlap reach their voxel loading: "
+       "what they lost to the spheres was topped up, and since 5.20.0 the mixing gives it back", quick=False)
 def t_thin_topup():
     from mpsim import generate as GEN
     from mpsim import pipeline as PL
@@ -5653,9 +5658,9 @@ def t_thin_topup():
     v_s, v_f = float((lab == 1).mean()), float((lab == 2).mean())
     clump = any("clump" in str(l) for l in lines)
     topped = (info.get("overlap_topup") or {}).get(1)
-    expect(clump and topped is not None and abs(v_s / 0.62 - 1) < 0.02 and v_f > 0.95 * 0.006,
+    expect(clump and abs(v_s / 0.62 - 1) < 0.02 and v_f > 0.95 * 0.006,
            f"clump {clump}, top-up {topped}, spheres {v_s:.4f}, fibres {v_f:.5f}")
-    return f"spheres {100 * v_s:.2f} %, fibres {100 * v_f:.3f} of 0.6 % ({(info.get('overlap_topup') or {})})"
+    return f"spheres {100 * v_s:.2f} %, fibres {100 * v_f:.3f} of 0.6 % ({'topped up' if topped is not None else 'no top-up needed'})"
 
 
 @check("Overlapping and non-overlapping phases together: Cu spheres that may overlap with SiO2 spheres that may not "
@@ -7550,6 +7555,143 @@ def t_cure():
     expect(abs(c[-1] - 0.4 * m["strain_end"]) < 1e-9, "the compound's strain")
     return (f"conversion {r['X_end']:.4f} ({ode:.4f}); adiabatic rise {rise:.1f} K ({want:.1f}); measured cure: {100 * m['strain_end']:.3f} % (-0.603 measured), "
             f"hottest {m['T_max_C']:.1f} °C (82.7)")
+
+
+@check("Equilibration, the overlap test (5.20.0): the walk through the difference of two bodies (GJK) against the exact ones - ellipsoids "
+       "(Perram and Wertheim), capsules (distance of two segments), polyhedra and boxes (separating axes)", quick=True)
+def t_mixing_overlap():
+    from mpsim import equilibrate as EQ
+    from mpsim import generate as GEN
+    from mpsim import shapes as SH
+    from scipy.spatial.transform import Rotation
+    rng = np.random.default_rng(0)
+    none, w = np.zeros((1, 3)), np.empty((6, 3))
+    arr = np.ascontiguousarray
+
+    def gjk(ci, Pi, Vi, Qi, cj, Pj, Vj, Qj, r):
+        return EQ._overlap(ci, Pi, Vi, len(Vi), 1.0, 0.0, arr(Qi), cj, Pj, Vj, len(Vj), 1.0, 0.0, arr(Qj), arr(r), arr(r).copy(), w)
+    way = lambda: (lambda u: u / np.linalg.norm(u))(rng.normal(size=3))                        # noqa: E731
+    out = []
+    bad = near = 0
+    for _ in range(4000):
+        a, b = rng.uniform(0.2, 2, 3), rng.uniform(0.2, 2, 3)
+        Q = Rotation.random(2, random_state=rng).as_matrix()
+        r = way() * rng.uniform(0.4, 1.0) * (a.max() + b.max())
+        M = [arr(Q[k].T @ np.diag(v * v) @ Q[k]) for k, v in enumerate((a, b))]
+        f = GEN._ell_pw(arr(r), M[0], M[1])[0]
+        if abs(f - 1) > 1e-6:
+            near += abs(f - 1) < 0.02
+            bad += (f < 1) != gjk(1, np.array([a[0], a[2], a[1], 0.0]), none, Q[0], 1, np.array([b[0], b[2], b[1], 0.0]), none, Q[1], r)
+    out.append(("ellipsoids", bad, near))
+    bad = near = 0
+    for _ in range(4000):
+        P1, P2 = (np.array([rng.uniform(0.2, 1), rng.uniform(0.1, 2), 0.0, 0.0]) for _ in range(2))
+        Q = Rotation.random(2, random_state=rng).as_matrix()
+        r = way() * rng.uniform(0.2, 1.0) * (P1.sum() + P2.sum())
+        d1, d2 = Q[0][2], Q[1][2]
+        b, c, f = d1 @ d2, -(d1 @ r), -(d2 @ r)
+        den = 1 - b * b
+        x = np.clip((b * f - c) / den, -P1[1], P1[1]) if den > 1e-12 else 0.0
+        t = b * x + f
+        if abs(t) > P2[1]:
+            t = np.clip(t, -P2[1], P2[1])
+            x = np.clip(b * t - c, -P1[1], P1[1])
+        d = np.linalg.norm(d1 * x - r - d2 * t) - P1[0] - P2[0]
+        if abs(d) > 1e-7:
+            near += abs(d) < 0.02
+            bad += (d < 0) != gjk(3, P1, none, Q[0], 3, P2, none, Q[1], r)
+    out.append(("capsules", bad, near))
+    T = SH.PolyTable()
+    ids = T.add("irregular", 14, rng, 6)
+    planes, nf = T.arrays()
+    bad = near = 0
+    for _ in range(1500):
+        c = np.array([6, 4 if rng.random() < 0.5 else 6])
+        P = np.array([[rng.uniform(0.5, 1.5), ids[rng.integers(6)], 0, 0], [rng.uniform(0.3, 1), ids[rng.integers(6)] if c[1] == 6 else rng.uniform(0.3, 1), rng.uniform(0.2, 1), 0]])
+        Q = arr(Rotation.random(2, random_state=rng).as_matrix())
+        g = GEN.polyhedron_geometry(c, P, planes, nf, T.meta)
+        wv, wn, we = (np.zeros((2,) + g[k].shape[1:]) for k in ("lv", "ln", "le"))
+        GEN._poly_world(Q, g["lv"], g["nv"], g["ln"], g["nf"], g["le"], g["ne"], 1.0, wv, wn, we)
+        r = way() * rng.uniform(0.4, 1.0) * float(g["Rb"].sum())
+        d = GEN._poly_sat(np.int64(0), np.int64(1), r[0], r[1], r[2], wv, g["nv"], wn, g["nf"], we, g["ne"], arr(g["lef"]))[0]
+        V = [np.asarray(T.meta[int(p[1])]["vertices"]) if q == 6 else none for p, q in zip(P, c)]
+        if abs(d) > 1e-9:
+            near += abs(d) < 0.02
+            bad += (d > 0) != gjk(int(c[0]), P[0], V[0], Q[0], int(c[1]), P[1], V[1], Q[1], r)
+    out.append(("polyhedra and boxes", bad, near))
+    expect(all(b == 0 for _, b, _ in out) and all(n > 20 for _, _, n in out), f"{out}")
+    return "; ".join(f"{n}: no pair differs ({k} within 2 % of contact)" for n, _, k in out)
+
+
+@check("Equilibration, one powder four ways (5.20.0): 50 vol% of spheres, of ellipsoids of aspect ratio 0.985, of capsules 2 % longer than wide "
+       "and of superellipsoids of exponent 2 have as many neighbours as close; in a film the particles stay between the walls, and randomly "
+       "turned platelets keep their orientations")
+def t_mixing_routes():
+    from mpsim import equilibrate as EQ
+    from mpsim import generate as GEN
+    from mpsim.solvers import contacts as CT
+    L, h = 48.0, 1.0
+
+    def close(shape, size):
+        z = []
+        for seed in range(1, 5):
+            ph = [dict(name="p", shape=shape, size_um=size, vf=0.50, dist={"type": "mono"}, orientation={"mode": "iso", "spread_deg": 0.0})]
+            _, info = GEN.generate(int(L / h), h, ph, seed=seed, log=lambda *a: None, contacts="keep", gap_vox=0.0)
+            p = CT.pairs(info, np.array([L] * 3), np.array([True] * 3), np.ones(len(info["particles"]["codes"]), bool))
+            z.append(2.0 * float(np.sum(np.asarray(p["gap"]) < 0.2)) / len(info["particles"]["codes"]))
+        return float(np.mean(z))
+    z = {"spheres": close("sphere", {"d": 10.0}), "ellipsoids": close("spheroid", {"d": 10.05, "aspect": 0.985}),
+         "capsules": close("spherocylinder", {"d": 9.93, "length": 10.13}), "superellipsoids": close("superellipsoid", {"d": 10.0, "ly": 10.0, "lz": 10.0, "n": 2.0})}
+    ref = z["spheres"]
+    # four packings of 105 particles each: the mean number is known to about 6 %
+    expect(all(abs(v / ref - 1) < 0.28 for v in z.values()), f"neighbours within 2 % of the diameter: {z}")
+    # the same start, the same spheres written as three other shapes: the moves themselves do not prefer one
+    n, r = 106, (3 * 0.5 * L ** 3 / (4 * math.pi * 106)) ** (1 / 3)
+    x0 = GEN.jam_spheres(np.full(n, 2 * r), L, L, 0.0, np.random.default_rng(0))[0]
+    same = {}
+    for nm, c, p in (("sphere", 0, [r, 0, 0, 0]), ("ellipsoid", 1, [r, r, r, 0]), ("capsule", 3, [r * (1 - 1e-9), r * 1e-9, 0, 0])):
+        x, Q, k = x0.copy(), np.tile(np.eye(3), (n, 1, 1)), []
+        for b in range(8):
+            x, Q, _ = EQ.equilibrate(x, Q, np.full(n, c), np.tile(p, (n, 1)), None, np.zeros(n, int), L, L, sweeps=2000, volumes=np.ones(n), rng=np.random.default_rng(b))
+            d = x[:, None] - x[None]
+            d = np.linalg.norm(d - L * np.round(d / L), axis=-1)[np.triu_indices(n, 1)] - 2 * r
+            expect(d.min() > -1e-5, f"{nm}: an overlap of {-d.min():.2g} µm")
+            if b >= 2:
+                k.append(2 * np.sum(d < 0.04 * r) / n)
+        same[nm] = float(np.mean(k))
+    expect(max(same.values()) / min(same.values()) < 1.15, f"{same}")
+    # a film of platelets, randomly turned
+    ph = [dict(name="p", shape="spheroid", size_um={"d": 10.0, "aspect": 0.25}, vf=0.25, dist={"type": "mono"}, orientation={"mode": "iso", "spread_deg": 0.0})]
+    _, info = GEN.generate(60, 0.5, ph, seed=2, log=lambda *a: None, contacts="keep", gap_vox=0.0, nz=40)
+    p = info["particles"]
+    P, R, C = (np.asarray(p[k], float) for k in ("P", "R", "centers"))
+    ext = np.sqrt((P[:, 0] * R[:, 0, 2]) ** 2 + (P[:, 0] * R[:, 1, 2]) ** 2 + (P[:, 1] * R[:, 2, 2]) ** 2)
+    out = float(max((ext - C[:, 2]).max(), (C[:, 2] + ext - 20.0).max()))
+    nz2 = float(np.mean(R[:, 2, 2] ** 2))
+    expect(out < 0.02 and (info.get("equilibration") or {}).get("sweeps", 0) > 0, f"{out:.3f} µm through a wall, {info.get('equilibration')}")
+    return ("neighbours within 2 % of the diameter: " + ", ".join(f"{k} {v:.2f}" for k, v in z.items()) + "; from one start: " + ", ".join(f"{k} {v:.2f}" for k, v in same.items()) + f"; film: {len(P)} platelets between the walls, mean squared "
+            f"axis along z {nz2:.2f}")
+
+
+@check("Equilibration, back to the full size (5.20.0): 50 vol% of bodies made 4 % larger where they stand - drawn smaller by a repair, or overlapping - "
+       "come apart and reach their size (56 vol%) while they move", quick=True)
+def t_mixing_growth():
+    from mpsim import equilibrate as EQ
+    from mpsim import generate as GEN
+    L, n = 48.0, 106
+    r = (3 * 0.5 * L ** 3 / (4 * math.pi * n)) ** (1 / 3)
+    x0 = GEN.jam_spheres(np.full(n, 2 * r), L, L, 0.0, np.random.default_rng(0))[0]
+    R = 1.04 * r
+    said = []
+    for nm, c, p, drawn in (("ellipsoids drawn smaller", 1, [R, R, R, 0], np.full(n, 1 / 1.04)), ("capsules that overlap", 3, [R * (1 - 1e-9), R * 1e-9, 0, 0], None)):
+        x, Q, inf = EQ.equilibrate(x0.copy(), np.tile(np.eye(3), (n, 1, 1)), np.full(n, c), np.tile(p, (n, 1)), None, np.zeros(n, int), L, L, sweeps=3000,
+                                   volumes=np.ones(n), rng=np.random.default_rng(1), drawn=drawn)
+        size = inf["_size"]
+        d = x[:, None] - x[None]
+        d = np.linalg.norm(d - L * np.round(d / L), axis=-1)[np.triu_indices(n, 1)] - 2 * R
+        expect(not inf.get("kept") and float(size.min()) >= 1.0 and d.min() > -0.004 * R, f"{nm}: smallest at {size.min():.4f} of its size, deepest overlap {-d.min() / R:.4f} R, {inf}")
+        said.append(f"{nm}: all {n} at their size, deepest overlap {max(-d.min() / (2 * R), 0.0) * 100:.2f} % of the diameter")
+    return "; ".join(said)
 
 
 def main():
